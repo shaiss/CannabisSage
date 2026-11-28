@@ -313,11 +313,15 @@ export default function PrivacyPage() {
           <ul>
             <li>
               <strong>On your device:</strong> cached product data (<code>csi_pdp:</code>) expires
-              after 6 hours and is removed automatically: the extension prunes expired entries when
-              it is installed or started and when a listing page loads, and drops an expired entry
-              when it is next read. Price-median snapshots (
+              after 6 hours. The extension deletes expired entries when it is installed or started,
+              when a listing page loads, and when it looks up a specific cached product. Listing
+              cached products skips expired entries but does not delete them; those entries stay on
+              the device until one of those cleanup events, until that product is fetched again, or
+              until you clear the extension’s data. Price-median snapshots (
               <code>csi_category_medians:&lt;host&gt;</code>) are valid for 2 hours, and an expired
-              snapshot is removed the next time it is looked up. Everything else (preferences, your
+              per-host snapshot is removed the next time that host is looked up. Older snapshots
+              stored under the shared <code>csi_category_medians</code> key are ignored once expired
+              but are not removed; they stay on the device until you clear the extension’s data. Everything else (preferences, your
               compare list, saved products and the digest, the taste profile, and license
               information) stays in <code>chrome.storage.local</code> until you remove it:
               uninstalling the extension or clearing its storage removes it, removing a saved

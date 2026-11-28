@@ -25,7 +25,7 @@ export default function PrivacyPage() {
         <article className="legal-article">
           <h1>Privacy Policy — CannabisSage</h1>
           <p className="legal-meta">
-            <strong>Last updated:</strong> September 20, 2026
+            <strong>Last updated:</strong> November 28, 2026
             <br />
             <strong>Extension version covered:</strong> 1.3.x
           </p>
@@ -57,20 +57,46 @@ export default function PrivacyPage() {
               hosts when chemistry details are missing.
             </li>
             <li>
-              <strong>Local extension storage (`chrome.storage.local`):</strong> Compare selections,
-              taste-map preferences, filters, TTL product cache, remote denylist cache, and (if you
-              activate Pro) license key + entitlement expiry.
+              <strong>
+                Local extension storage (<code>chrome.storage.local</code>):
+              </strong>{' '}
+              Compare selections, products you choose to save, a local restock/deal digest for those
+              saved products (listed price, sale, stock phrasing, and below-median state seen while
+              you browse — not a background refresh), taste-map preferences, an optional{' '}
+              <strong>taste profile</strong> (only after you turn it on: formats, package sizes,
+              shopping goals and time-of-use prefs, cannabinoid ratio / THC preference, liked/avoid
+              terpenes, minor cannabinoids, bought-before flags, optional trip budget range, watched
+              stores, brand/strain/family keep/skip lists, deal-listing preference, local JSON
+              export/import), filters, TTL product cache, remote denylist cache, remote
+              partner-registry cache, and (if you activate Pro) license key + entitlement expiry.
+              Saved products, the digest, and the taste profile never leave the browser: they are not
+              synced, not sent to CannabisSage servers, and not included in entitlement or
+              denylist/partners requests. CannabisSage does not poll menus in the background for
+              alerts.
             </li>
             <li>
               <strong>Bundled JSON:</strong> Default taste-map seeds, terpene glossary, and API base
               URL config.
             </li>
             <li>
-              <strong>CannabisSage site (network):</strong> Entitlement APIs and a small HTTPS{' '}
-              <strong>denylist JSON</strong> (<code>/denylist.json</code>) — configuration only,
-              never executable code. The website also publishes a public{' '}
-              <strong>partners JSON</strong> (<code>/partners.json</code>) for the landing Supported
-              list — configuration only.
+              <strong>CannabisSage site (network):</strong> Entitlement APIs, a small HTTPS{' '}
+              <strong>denylist JSON</strong> (<code>/denylist.json</code>), and a public{' '}
+              <strong>partners JSON</strong> (<code>/partners.json</code>) — configuration only,
+              never executable code. See{' '}
+              <a
+                href="https://github.com/shaiss/CannabisSage/blob/main/docs/DENYLIST.md"
+                rel="noopener noreferrer"
+              >
+                <code>docs/DENYLIST.md</code>
+              </a>{' '}
+              and{' '}
+              <a
+                href="https://github.com/shaiss/CannabisSage/blob/main/docs/PARTNERS.md"
+                rel="noopener noreferrer"
+              >
+                <code>docs/PARTNERS.md</code>
+              </a>
+              .
             </li>
           </ol>
 
@@ -131,6 +157,67 @@ export default function PrivacyPage() {
                   </td>
                 </tr>
                 <tr>
+                  <td>
+                    <code>https://curaleaf.com/*</code>, <code>https://www.curaleaf.com/*</code>
+                  </td>
+                  <td>
+                    Supported Curaleaf Sweed menus/PDPs and same-site product HTML (Wave 1: King of
+                    Prussia{' '}
+                    <code>/shop/pennsylvania/curaleaf-pa-king-of-prussia/…</code> only; content
+                    scripts path-scoped).
+                  </td>
+                </tr>
+                <tr>
+                  <td>
+                    <code>https://risecannabis.com/*</code>,{' '}
+                    <code>https://www.risecannabis.com/*</code>
+                  </td>
+                  <td>
+                    Supported retailer menus/PDPs and same-site product HTML on this host
+                    (iHeartJane-powered RISE medical menus).
+                  </td>
+                </tr>
+                <tr>
+                  <td>
+                    <code>https://beyond-hello.com/*</code>,{' '}
+                    <code>https://www.beyond-hello.com/*</code>
+                  </td>
+                  <td>
+                    Supported Beyond Hello Jane Boost menus/PDPs and same-site product HTML (Wave 1:
+                    West Chester medical-menu only; content scripts path-scoped).
+                  </td>
+                </tr>
+                <tr>
+                  <td>
+                    <code>https://dutchie.com/*</code>, <code>https://www.dutchie.com/*</code>
+                  </td>
+                  <td>
+                    Dutchie embedded-menu iframe documents for verified tenants (content scripts
+                    path-scoped to <code>/embedded-menu/*</code>; PDP HTML fetch allowlisted per
+                    verified slug).
+                  </td>
+                </tr>
+                <tr>
+                  <td>
+                    <code>https://libertycannabis.com/*</code>,{' '}
+                    <code>https://www.libertycannabis.com/*</code>
+                  </td>
+                  <td>
+                    Liberty Cannabis shop entry pages that host the Dutchie embed for Norristown
+                    (thin parent shell).
+                  </td>
+                </tr>
+                <tr>
+                  <td>
+                    <code>https://trulieve.com/*</code>, <code>https://www.trulieve.com/*</code>
+                  </td>
+                  <td>
+                    Trulieve shopd menus/PDPs under <code>/shopd/*</code> (Wave 1: Limerick PA) and
+                    the Limerick dispensary locator landing; same-site product HTML fetch allowlisted
+                    for <code>/shopd/product/…</code>.
+                  </td>
+                </tr>
+                <tr>
                   <td><code>https://cannabissage.app/*</code></td>
                   <td>
                     Primary production origin: entitlement activate/validate against the CannabisSage
@@ -139,14 +226,9 @@ export default function PrivacyPage() {
                 </tr>
                 <tr>
                   <td><code>https://cannabissage.vercel.app/*</code></td>
-                  <td>Vercel deployment fallback for the same APIs, deep links, and denylist.</td>
-                </tr>
-                <tr>
-                  <td><code>http://localhost:3000/*</code> (unpacked local/dev only)</td>
                   <td>
-                    Same entitlement APIs / denylist when running <code>web/</code> locally; keep for
-                    unpacked testing. Override via <code>chrome.storage.local.csi_api_base</code> or
-                    edit <code>data/config.json</code>.
+                    Vercel deployment fallback for the same APIs, deep links, denylist, and partners
+                    JSON.
                   </td>
                 </tr>
                 <tr>
@@ -156,13 +238,20 @@ export default function PrivacyPage() {
                 <tr>
                   <td><code>storage</code></td>
                   <td>
-                    Persist compare, prefs, filters, cache, denylist cache, and license entitlement
-                    on device.
+                    Persist compare, saved products and the on-device restock/deal digest, prefs,
+                    optional local taste profile, filters, cache, denylist cache, partners cache, and
+                    license entitlement on device.
                   </td>
                 </tr>
               </tbody>
             </table>
           </div>
+          <p>
+            The Chrome Web Store package does not include localhost host permissions. Unpacked local
+            development can add <code>http://localhost:3000/*</code> and{' '}
+            <code>https://localhost:3000/*</code> via <code>scripts/prepare-unpacked-dev.sh</code>{' '}
+            (dev overlay); that path is never used by the store pack step.
+          </p>
           <p>
             <strong>Not declared:</strong> <code>terravidahc.com</code> (not an ecommerce catalog).
           </p>
@@ -171,7 +260,10 @@ export default function PrivacyPage() {
           <ul>
             <li>
               Retailer hosts you already browse (<code>sunnyside.shop</code>,{' '}
-              <code>zenleafdispensaries.com</code>)
+              <code>zenleafdispensaries.com</code>, <code>curaleaf.com</code> Sweed menus,{' '}
+              <code>risecannabis.com</code>, <code>beyond-hello.com</code> Jane Boost menus,{' '}
+              <code>dutchie.com</code> embedded menus, <code>libertycannabis.com</code>,{' '}
+              <code>trulieve.com</code> shopd)
             </li>
             <li>
               <strong>Stripe</strong> (Checkout, Billing, Customer Portal) when you purchase or

@@ -7,15 +7,15 @@ CannabisSage is a Chrome extension that helps shoppers view cannabinoid and terp
 
 ## Summary
 
-CannabisSage does **not** sell personal data. The free extension does not require an account. Paid Pro uses Stripe-hosted Checkout on the CannabisSage website; the extension only stores a license key and entitlement status you activate locally.
+CannabisSage does **not** sell personal data. The free extension does not require an account. Paid Pro uses Stripe-hosted Checkout on the CannabisSage website; after you activate a license, the extension stores the license key, your entitlement status, and the purchaser email returned by the license API on your device, and the popup shows that email next to your Pro status.
 
 ## Data the extension accesses
 
 When you use CannabisSage on a supported store page:
 
-1. **Page content (local):** Product card and detail-page information already present in the page.
+1. **Page content (local):** Product card and detail-page information already present in the page. On one supported menu platform the extension also reads the page’s own `store_id` / `storeId` value from the page’s localStorage to confirm which verified store is open; that value stays on your device, is not sent to CannabisSage, and may appear as a `store_id` query parameter in the same-site product-page request to that store.
 2. **Product detail pages (network):** Same-site HTTPS fetches to retailer hosts when chemistry details are missing.
-3. **Local extension storage (`chrome.storage.local`):** Compare selections, products you choose to save, a local restock/deal digest for those saved products (listed price, sale, stock phrasing, and below-median state seen while you browse — not a background refresh), taste-map preferences, an optional **taste profile** (only after you turn it on: formats, package sizes, shopping goals and time-of-use prefs, cannabinoid ratio / THC preference, liked/avoid terpenes, minor cannabinoids, bought-before flags, optional trip budget range, watched stores, brand/strain/family keep/skip lists, deal-listing preference, local JSON export/import), filters, TTL product cache, remote denylist cache, remote partner-registry cache, and (if you activate Pro) license key + entitlement expiry. Saved products, the digest, and the taste profile never leave the browser: they are not synced, not sent to CannabisSage servers, and not included in entitlement or denylist/partners requests. CannabisSage does not poll menus in the background for alerts.
+3. **Local extension storage (`chrome.storage.local`):** Compare selections, products you choose to save, a local restock/deal digest for those saved products (listed price, sale, stock phrasing, and below-median state seen while you browse — not a background refresh), taste-map preferences, an optional **taste profile** (only after you turn it on: formats, package sizes, shopping goals and time-of-use prefs, cannabinoid ratio / THC preference, liked/avoid terpenes, minor cannabinoids, bought-before flags, optional trip budget range, watched stores, brand/strain/family keep/skip lists, deal-listing preference, local JSON export/import), filters, TTL product cache, remote denylist cache, remote partner-registry cache, and (if you activate Pro) your license key, entitlement status and expiry, and the purchaser email returned by the license API (`csi_entitlement`). Other keys include `csi_category_medians:<host>` (per-menu price medians computed from listing prices you browse), `csi_soft_unlock_dismissed` (a flag that you dismissed an on-page upgrade prompt), and `csi_api_base` (a developer override of the API base URL, present only if you or a developer set it). Saved products, the digest, and the taste profile never leave the browser: they are not synced, not sent to CannabisSage servers, and not included in entitlement or denylist/partners requests. CannabisSage does not poll menus in the background for alerts.
 4. **Bundled JSON:** Default taste-map seeds, terpene glossary, and API base URL config.
 5. **CannabisSage site (network):** Entitlement APIs, a small HTTPS **denylist JSON** (`/denylist.json`), and a public **partners JSON** (`/partners.json`) — configuration only, never executable code. See [`docs/DENYLIST.md`](docs/DENYLIST.md) and [`docs/PARTNERS.md`](docs/PARTNERS.md).
 
@@ -23,7 +23,7 @@ When you use CannabisSage on a supported store page:
 
 - **Cards are never collected in the extension UI.** Upgrade opens the CannabisSage website, which redirects to **Stripe Checkout** (hosted by Stripe).
 - After payment, Stripe may process your **email** and payment details under Stripe’s privacy policy. CannabisSage’s server may store license key, Stripe customer/subscription ids, subscription status, period end, and checkout email to fulfill entitlement.
-- The extension calls the CannabisSage HTTPS API (`/api/license/activate`, `/api/license/validate`) to activate or refresh Pro status. No remote extension code is downloaded.
+- The extension calls the CannabisSage HTTPS API (`/api/license/activate`, `/api/license/validate`) to activate or refresh Pro status. The request body is the license key only, sent over HTTPS to `cannabissage.app`: once when you activate a license, and again each time you open the toolbar popup while a license key is stored (that is when Pro status is refreshed). Taste data, saved products and page content are not included. The server’s reply includes the purchaser email, which the extension stores locally (see above). **Manage** opens the CannabisSage account page with the license key in the URL fragment (`#key=…`), which browsers do not send to the server. No remote extension code is downloaded.
 
 ## Data we do not collect
 
@@ -47,18 +47,26 @@ CannabisSage does **not**:
 | `https://libertycannabis.com/*`, `https://www.libertycannabis.com/*` | Liberty Cannabis shop entry pages that host the Dutchie embed for Norristown (thin parent shell). |
 | `https://trulieve.com/*`, `https://www.trulieve.com/*` | Trulieve shopd menus/PDPs under `/shopd/*` (Wave 1: Limerick PA) and the Limerick dispensary locator landing; same-site product HTML fetch allowlisted for `/shopd/product/…`. |
 | `https://cannabissage.app/*` | Primary production origin: entitlement activate/validate against the CannabisSage API; Upgrade/Manage deep links; remote denylist JSON; public partners JSON. |
-| `https://cannabissage.vercel.app/*` | Vercel deployment fallback for the same APIs, deep links, denylist, and partners JSON. |
-| Optional `https://*.vercel.app/*` | Optional preview deployments when you grant them. |
+| `https://cannabissage.vercel.app/*` | Declared as an alternate address for the same entitlement APIs, denylist JSON, and partners JSON. The extension does not use it by default: its API base is `https://cannabissage.app`, and requests go to another base only if `csi_api_base` is set to it. |
+| Optional `https://*.vercel.app/*` | Declared as an optional host permission for CannabisSage preview deployments. The extension never requests it at runtime (no code calls the permissions API), so it is not granted during normal use. |
 | `storage` | Persist compare, saved products and the on-device restock/deal digest, prefs, optional local taste profile, filters, cache, denylist cache, partners cache, and license entitlement on device. |
 
 The Chrome Web Store package does not include localhost host permissions. Unpacked local development can add `http://localhost:3000/*` and `https://localhost:3000/*` via `scripts/prepare-unpacked-dev.sh` (dev overlay); that path is never used by the store pack step.
 
 **Not declared:** `terravidahc.com` (not an ecommerce catalog).
 
-## Third parties
+## Third parties and service providers
 
 - Retailer hosts you already browse (`sunnyside.shop`, `zenleafdispensaries.com`, `curaleaf.com` Sweed menus, `risecannabis.com`, `beyond-hello.com` Jane Boost menus, `dutchie.com` embedded menus, `libertycannabis.com`, `trulieve.com` shopd)
 - **Stripe** (Checkout, Billing, Customer Portal) when you purchase or manage Pro — see [Stripe Privacy Policy](https://stripe.com/privacy)
+- **Vercel** hosts the CannabisSage website and API (`cannabissage.app`), so it handles those requests, including license activate/validate and the denylist and partners JSON.
+- **Neon** (Postgres) hosts the license database that holds license records (license key, status, Stripe customer and subscription ids, period end, and checkout email).
+
+## Retention and deletion
+
+- **On your device:** cached product data (`csi_pdp:`) expires after 6 hours. The extension deletes expired entries when it is installed or started, when a listing page loads, and when it looks up a specific cached product. Listing cached products skips expired entries but does not delete them; those entries stay on the device until one of those cleanup events, until that product is fetched again, or until you clear the extension’s data. Price-median snapshots (`csi_category_medians:<host>`) are valid for 2 hours, and an expired per-host snapshot is removed the next time that host is looked up. Older snapshots stored under the shared `csi_category_medians` key are ignored once expired but are not removed; they stay on the device until you clear the extension’s data. Everything else (preferences, your compare list, saved products and the digest, the taste profile, and license information) stays in `chrome.storage.local` until you remove it: uninstalling the extension or clearing its storage removes it, removing a saved product deletes that item, and the popup’s **Delete profile** button wipes the taste profile.
+- **On our server:** CannabisSage keeps the license record (license key, status, Stripe customer and subscription ids, period end, and checkout email) for as long as the license exists. The website code does not delete it automatically. You can ask for your license record to be deleted by opening an issue on the public repository (please do not post your license key or email there; ask for a private way to follow up). We do not state a deletion timeline here.
+- **Stripe** keeps its own payment records under its privacy policy.
 
 ## Children
 

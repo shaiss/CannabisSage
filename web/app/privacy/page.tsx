@@ -312,10 +312,17 @@ export default function PrivacyPage() {
           <h2>Retention and deletion</h2>
           <ul>
             <li>
-              <strong>On your device:</strong> extension data stays in{' '}
-              <code>chrome.storage.local</code> until you remove it. Uninstalling the extension or
-              clearing its storage removes it, and the popup’s <strong>Delete profile</strong>{' '}
-              button wipes the taste profile.
+              <strong>On your device:</strong> cached product data (<code>csi_pdp:</code>) expires
+              after 6 hours and is removed automatically: the extension prunes expired entries when
+              it is installed or started and when a listing page loads, and drops an expired entry
+              when it is next read. Price-median snapshots (
+              <code>csi_category_medians:&lt;host&gt;</code>) are valid for 2 hours, and an expired
+              snapshot is removed the next time it is looked up. Everything else (preferences, your
+              compare list, saved products and the digest, the taste profile, and license
+              information) stays in <code>chrome.storage.local</code> until you remove it:
+              uninstalling the extension or clearing its storage removes it, removing a saved
+              product deletes that item, and the popup’s <strong>Delete profile</strong> button
+              wipes the taste profile.
             </li>
             <li>
               <strong>On our server:</strong> CannabisSage keeps the license record (license key,

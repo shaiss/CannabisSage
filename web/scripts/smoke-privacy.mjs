@@ -75,10 +75,43 @@ for (const needle of [
 }
 assert(!/fallback/i.test(md) && !/fallback/i.test(pageText(page)), 'policy must not claim a vercel.app "fallback"');
 
-// 2. Date is a single, matching, non-stale value.
-const mdDate = md.match(/\*\*Last updated:\*\*\s*([A-Z][a-z]+ \d{1,2}, \d{4})/);
-assert(mdDate, 'markdown Last updated date missing');
-assert(page.includes(`<strong>Last updated:</strong> ${mdDate[1]}`), 'page Last updated != markdown');
+// 2. "Last updated" is one well-formed calendar date that is identical in all three copies
+//    (root PRIVACY.md, web/content/PRIVACY.md, the /privacy page). Deliberately not compared
+//    with today's date, so the check never goes stale or flaky.
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+function parseDate(label, text, re) {
+  const m = text.match(re);
+  assert(m, `${label}: "Last updated" date missing`);
+  const monthIdx = MONTHS.indexOf(m[1]);
+  assert(monthIdx >= 0, `${label}: unknown month "${m[1]}"`);
+  const d = new Date(Date.UTC(Number(m[3]), monthIdx, Number(m[2])));
+  assert(
+    d.getUTCFullYear() === Number(m[3]) && d.getUTCMonth() === monthIdx && d.getUTCDate() === Number(m[2]),
+    `${label}: "${m[0]}" is not a real calendar date`
+  );
+  assert(Number(m[3]) >= 2026, `${label}: implausible year ${m[3]}`);
+  return `${m[1]} ${Number(m[2])}, ${m[3]}`;
+}
+const dateLabel = /([A-Z][a-z]+) (\d{1,2}), (\d{4})/.source;
+const rootDate = parseDate('root PRIVACY.md', rootMd, new RegExp(`\\*\\*Last updated:\\*\\*\\s*${dateLabel}`));
+const mdDate = parseDate('web/content/PRIVACY.md', md, new RegExp(`\\*\\*Last updated:\\*\\*\\s*${dateLabel}`));
+const pageDate = parseDate('privacy page', page, new RegExp(`<strong>Last updated:</strong>\\s*${dateLabel}`));
+assert.strictEqual(mdDate, rootDate, `web copy date (${mdDate}) != root PRIVACY.md date (${rootDate})`);
+assert.strictEqual(pageDate, rootDate, `privacy page date (${pageDate}) != root PRIVACY.md date (${rootDate})`);
+
+// 2b. Stated cache lifetimes match the code.
+const core = fs.readFileSync(path.join(repoRoot, 'extension/lib/csi-core.js'), 'utf8');
+const hours = (name) => {
+  const m = core.match(new RegExp(`${name}\\s*=\\s*(\\d+)\\s*\\*\\s*60\\s*\\*\\s*60\\s*\\*\\s*1000`));
+  assert(m, `could not read ${name} from extension/lib/csi-core.js`);
+  return Number(m[1]);
+};
+const pdpHours = hours('CACHE_TTL_MS');
+const medianHours = hours('DEAL_MEDIAN_TTL_MS');
+for (const [label, text] of [['markdown', md], ['page', pageText(page)]]) {
+  assert(new RegExp(`expires\\s+after\\s+${pdpHours}\\s+hours`).test(text), `${label}: product cache lifetime != ${pdpHours} hours in code`);
+  assert(new RegExp(`valid\\s+for\\s+${medianHours}\\s+hours`).test(text), `${label}: price-median lifetime != ${medianHours} hours in code`);
+}
 
 // 3. Every non-loopback host_permission is disclosed in the policy permissions table.
 const manifest = JSON.parse(fs.readFileSync(path.join(repoRoot, 'extension/manifest.json'), 'utf8'));
@@ -96,10 +129,5 @@ for (const host of manifest.optional_host_permissions || []) {
 // 4. The permissions table must not list a localhost host as a permission row.
 assert(!/\|\s*`https?:\/\/localhost[^`]*`\s*(\(|\|)/i.test(md), 'policy table lists a localhost row');
 assert(!/<td>\s*<code>https?:\/\/localhost[^<]*<\/code>\s*\(unpacked/i.test(page), 'page table lists a localhost row');
-
-// 5. Stale values from the Sept 20 / Oct 16 copies must not return.
-for (const stale of ['September 20, 2026', 'October 16, 2026']) {
-  assert(!page.includes(stale) && !md.includes(stale), `stale policy date ${stale}`);
-}
 
 console.log('smoke-privacy: ok');

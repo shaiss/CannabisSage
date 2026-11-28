@@ -64,7 +64,7 @@ The Chrome Web Store package does not include localhost host permissions. Unpack
 
 ## Retention and deletion
 
-- **On your device:** extension data stays in `chrome.storage.local` until you remove it. Uninstalling the extension or clearing its storage removes it, and the popup’s **Delete profile** button wipes the taste profile.
+- **On your device:** cached product data (`csi_pdp:`) expires after 6 hours and is removed automatically: the extension prunes expired entries when it is installed or started and when a listing page loads, and drops an expired entry when it is next read. Price-median snapshots (`csi_category_medians:<host>`) are valid for 2 hours, and an expired snapshot is removed the next time it is looked up. Everything else (preferences, your compare list, saved products and the digest, the taste profile, and license information) stays in `chrome.storage.local` until you remove it: uninstalling the extension or clearing its storage removes it, removing a saved product deletes that item, and the popup’s **Delete profile** button wipes the taste profile.
 - **On our server:** CannabisSage keeps the license record (license key, status, Stripe customer and subscription ids, period end, and checkout email) for as long as the license exists. The website code does not delete it automatically. You can ask for your license record to be deleted by opening an issue on the public repository (please do not post your license key or email there; ask for a private way to follow up). We do not state a deletion timeline here.
 - **Stripe** keeps its own payment records under its privacy policy.
 

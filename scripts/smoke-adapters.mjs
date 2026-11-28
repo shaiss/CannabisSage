@@ -2215,6 +2215,21 @@ delete sandbox.CSI.features;
   assert(!/csi-badge-match">[^<]*%/.test(matchPanel), 'PDP chip carries no percent');
   delete sandbox.CSI.features;
 
+  // Compare exports carry the plain-words terpene names, never the match score.
+  const exportProducts = [{ name: 'A', url: 'https://example.test/a', ...matchProduct }, { name: 'B', url: 'https://example.test/b', terpenes: [{ name: 'Pinene', percentage: 0.1 }], matchScore: 0.4 }];
+  const exportCsv = CSI.ui.exportCompareCsv(exportProducts, matchMap);
+  const exportHeader = exportCsv.split('\n')[0].split(',');
+  assert(!exportHeader.some((h) => /match_?score/i.test(h)), 'csv export has no match_score column');
+  assert(exportHeader.includes('shared_preferred_terpenes'), 'csv export has the shared terpenes column');
+  const exportRows = exportCsv.split('\n');
+  assert(exportRows[1].includes('"Limonene, Beta-Myrcene"'), 'csv row holds the same names the reason shows');
+  assert(exportRows[2].split(',').length === exportHeader.length && !/Pinene/.test(exportRows[2].split(',')[7]), 'csv shared column is empty when none are shared');
+  const exportJson = JSON.parse(CSI.ui.exportCompareJson(exportProducts, matchMap));
+  assert(exportJson.every((row) => !('matchScore' in row) && !('match_score' in row)), 'json export has no match score key');
+  assert(exportJson[0].sharedPreferredTerpenes === 'Limonene, Beta-Myrcene', 'json field holds the same names the reason shows');
+  assert(exportJson[1].sharedPreferredTerpenes === '', 'json field is empty when none are shared');
+  assert(!/match_?score/i.test(CSI.ui.exportCompareCsv(exportProducts, matchMap) + CSI.ui.exportCompareJson(exportProducts, matchMap)), 'no match score key anywhere in either export');
+
   // Source guards: no render site may format a match score as a percent again.
   const picksSrcGuard = fs.readFileSync(path.join(ext, 'lib/csi-picks.js'), 'utf8');
   const listingSrcGuard = fs.readFileSync(path.join(ext, 'content-listing.js'), 'utf8');

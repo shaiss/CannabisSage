@@ -769,12 +769,16 @@
     )}</p><div class="csi-pref-match-chips">${chips}</div>${avoid}</section>`;
   }
 
-  function exportCompareJson(products) {
-    return JSON.stringify(products, null, 2);
+  function exportCompareJson(products, tasteMap) {
+    const rows = (Array.isArray(products) ? products : []).map((p) => {
+      const { matchScore, ...rest } = p || {};
+      return { ...rest, sharedPreferredTerpenes: sharedPreferredTerpenes(p, tasteMap).join(', ') };
+    });
+    return JSON.stringify(rows, null, 2);
   }
 
-  function exportCompareCsv(products) {
-    const rows = [['name', 'url', 'THC', 'THCA', 'CBD', 'top_terpene', 'total_terpenes', 'match_score', 'price', 'on_sale']];
+  function exportCompareCsv(products, tasteMap) {
+    const rows = [['name', 'url', 'THC', 'THCA', 'CBD', 'top_terpene', 'total_terpenes', 'shared_preferred_terpenes', 'price', 'on_sale']];
     products.forEach((p) => {
       const top = CSI.topTerpene(p.terpenes);
       rows.push([
@@ -785,7 +789,7 @@
         CSI.parsePercent(p.cannabinoids?.CBD ?? p.cannabinoids?.cbd) ?? '',
         top ? top.name : '',
         CSI.totalTerpenes(p.terpenes) ?? '',
-        p.matchScore != null ? p.matchScore : '',
+        sharedPreferredTerpenes(p, tasteMap).join(', '),
         p.price ?? '',
         p.onSale ? 'yes' : ''
       ]);
@@ -1074,12 +1078,12 @@
         const exportCsv = sidebar.querySelector('.csi-export-csv');
         const exportLocked = sidebar.querySelector('.csi-export-locked');
         exportJson?.addEventListener('click', async () => {
-          const ok = await copyText(exportCompareJson(productData));
+          const ok = await copyText(exportCompareJson(productData, state.tasteMap));
           exportJson.textContent = ok ? 'Copied' : 'Failed';
           setTimeout(() => (exportJson.textContent = 'JSON'), 1200);
         });
         exportCsv?.addEventListener('click', async () => {
-          const ok = await copyText(exportCompareCsv(productData));
+          const ok = await copyText(exportCompareCsv(productData, state.tasteMap));
           exportCsv.textContent = ok ? 'Copied' : 'Failed';
           setTimeout(() => (exportCsv.textContent = 'CSV'), 1200);
         });

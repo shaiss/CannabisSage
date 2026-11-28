@@ -2162,6 +2162,74 @@ assert(
 );
 delete sandbox.CSI.features;
 
+// Product rule: a taste-map match is explained in plain words, never shown as a percent.
+{
+  const matchProduct = {
+    cannabinoids: { THC: 24 },
+    terpenes: [
+      { name: 'Limonene', percentage: 0.55 },
+      { name: 'Myrcene', percentage: 0.2 },
+      { name: 'Pinene', percentage: 0.1 }
+    ],
+    matchScore: 0.51
+  };
+  const matchMap = {
+    preferredTerpenes: { Limonene: 0.95, 'Beta-Myrcene': 0.4, Linalool: 0.8 },
+    avoidTerpenes: [],
+    minMatchScore: 0.2,
+    preferHighTotalTerps: false
+  };
+  const noPct = (label, html) => {
+    const text = String(html).replace(/<[^>]*>/g, ' ');
+    assert(!/\d\s*%/.test(text), `${label}: no percent in the rendered text (${text.trim()})`);
+    assert(!/match[^<>"]{0,40}\d+\s*%|\d+\s*%[^<>"]{0,40}match/i.test(String(html)), `${label}: no match percent in markup`);
+  };
+  assert(
+    CSI.ui.describeTasteMatch(matchProduct, matchMap) === 'Shares your preferred terpenes: Limonene, Beta-Myrcene',
+    'reason names the shared preferred terpenes, most listed first'
+  );
+  assert(CSI.ui.describeTasteMatch(matchProduct, { preferredTerpenes: { Linalool: 1 } }) === '', 'no shared terpene, no reason');
+  assert(
+    !/medical|effect|relief|relax|calm|sleep|pain|anxiety|euphoria/i.test(CSI.ui.describeTasteMatch(matchProduct, matchMap)),
+    'reason carries no medical or effect claims'
+  );
+
+  sandbox.CSI.features = { can: (id) => id === 'tasteMap' };
+  const matchChips = CSI.ui
+    .buildListingBadgeChips({ product: matchProduct, status: 'ok', tasteMap: matchMap })
+    .join('');
+  assert(matchChips.includes('csi-badge-match'), 'listing renders the Map match badge');
+  assert(
+    matchChips.includes('title="Shares your preferred terpenes: Limonene, Beta-Myrcene"'),
+    'badge tooltip is the plain-words reason'
+  );
+  noPct('listing badge', matchChips.replace(/csi-badge-thc">[^<]*%</g, 'csi-badge-thc"><'));
+  assert(!/title="[^"]*%/.test(matchChips), 'badge title has no percent');
+  const matchTip = CSI.ui.buildTooltipContent(matchProduct, { matchScore: 0.51, tasteMap: matchMap });
+  assert(matchTip.includes('Why it matches:') && matchTip.includes('Limonene, Beta-Myrcene'), 'hover tooltip gives the reason');
+  assert(!/Taste-map match:/.test(matchTip), 'hover tooltip no longer prints a match score');
+  assert(!/match[^<]*\d+\s*%|<\/strong>[^<]*\d+\s*%[^<]*$/i.test(matchTip.split('Why it matches:')[1] || ''), 'hover reason has no percent');
+  const matchPanel = CSI.ui.buildPreferenceMatchPanel(matchProduct, matchMap);
+  assert(matchPanel.includes('Preference match') && matchPanel.includes('Shares your preferred terpenes'), 'PDP panel gives the reason');
+  assert(!/Preference match\s*\d/.test(matchPanel.replace(/<[^>]*>/g, ' ')), 'PDP chip carries no number');
+  assert(!/csi-badge-match">[^<]*%/.test(matchPanel), 'PDP chip carries no percent');
+  delete sandbox.CSI.features;
+
+  // Source guards: no render site may format a match score as a percent again.
+  const picksSrcGuard = fs.readFileSync(path.join(ext, 'lib/csi-picks.js'), 'utf8');
+  const listingSrcGuard = fs.readFileSync(path.join(ext, 'content-listing.js'), 'utf8');
+  const pdpSrcGuard = fs.readFileSync(path.join(ext, 'content-pdp.js'), 'utf8');
+  [['csi-ui.js', uiSrc], ['csi-picks.js', picksSrcGuard], ['content-listing.js', listingSrcGuard], ['content-pdp.js', pdpSrcGuard]].forEach(
+    ([name, src]) => {
+      assert(
+        !/Math\.round\([^)]*(match|score)[^)]*\*\s*100\)/i.test(src),
+        `${name}: no Math.round(match/score * 100) render`
+      );
+      assert(!/(Taste-map match|Chem match|Preference match)[^`'"\n]*\$\{[^}]*\}\s*%/.test(src), `${name}: no match label followed by a percent`);
+    }
+  );
+}
+
 const prefAttach = pdpSrc.slice(pdpSrc.indexOf('async function attachPreferenceMatch'), pdpSrc.indexOf('async function attachDealVsMedian'));
 assert(prefAttach.includes("can?.('tasteMap')"), 'pdp match uses tasteMap');
 assert(prefAttach.includes('loadTasteMap'), 'pdp reads saved taste map');
@@ -2486,7 +2554,11 @@ assert(
 assert(uiSrc.includes('fillChemOverStrainHeader(th, p)'), 'compare columns use chem-over-strain headers');
 assert(!uiSrc.includes('Product Comparison'), 'compare sidebar dropped product-title framing');
 assert(!/\bstrain\b/i.test(CSI.ui.PREFERENCE_MATCH_COPY.lead), 'preference lead is not strain-framed');
-assert(/listed chem/.test(CSI.ui.PREFERENCE_MATCH_COPY.lead), 'preference lead names listed chem');
+assert(
+  CSI.ui.PREFERENCE_MATCH_COPY.lead === 'Shares your preferred terpenes',
+  'preference lead is the plain-words reason'
+);
+assert(!/%/.test(Object.values(CSI.ui.PREFERENCE_MATCH_COPY).join(' ')), 'preference copy has no percent');
 
 // Soft Pro unlock mid-browse (v1.3.12) — after chem is visible, not a wall
 const softCopy = Object.values(CSI.ui.SOFT_UNLOCK_COPY).join(' ');

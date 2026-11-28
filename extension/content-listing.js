@@ -660,7 +660,8 @@
       event.pageX,
       event.pageY,
       CSI.ui.buildTooltipContent(product, {
-        matchScore: CSI.features?.can?.('tasteMap') ? product?.matchScore : null
+        matchScore: CSI.features?.can?.('tasteMap') ? product?.matchScore : null,
+        tasteMap: state.tasteMap
       })
     );
   }

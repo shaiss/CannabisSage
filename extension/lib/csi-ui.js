@@ -234,7 +234,9 @@
 
     if (CSI.features?.can?.('tasteMap') && match != null && match >= minMatch) {
       chips.push(
-        `<span class="csi-badge csi-badge-match" title="Taste-map match ${Math.round(match * 100)}%">Map match</span>`
+        `<span class="csi-badge csi-badge-match" title="${CSI.escapeHtml(
+          describeTasteMatch(product, tasteMap) || TASTE_MATCH_COPY.generic
+        )}">Map match</span>`
       );
     }
     if (CSI.features?.can?.('dealBadges') && product?.onSale) {
@@ -299,7 +301,8 @@
     }
     let html = `${formatCannabinoids(insights.cannabinoids)}<br><br>${formatTerpenes(insights.terpenes)}`;
     if (extra.matchScore != null) {
-      html += `<br><br><strong>Taste-map match:</strong> ${Math.round(extra.matchScore * 100)}%`;
+      const why = describeTasteMatch(insights, extra.tasteMap);
+      if (why) html += `<br><br><strong>Why it matches:</strong> ${CSI.escapeHtml(why)}`;
     }
     if (insights.onSale) html += `<br><span class="csi-deal">On sale</span>`;
     if (insights.dollarsPerMg != null) {
@@ -429,7 +432,7 @@
    */
   const PREFERENCE_MATCH_COPY = {
     chip: 'Preference match',
-    lead: 'Preferred terpenes in this listed chem',
+    lead: 'Shares your preferred terpenes',
     avoid: 'Also on your avoid list'
   };
 
@@ -440,14 +443,13 @@
   }
 
   /**
-   * Null when prefs are missing or no preferred terpene is actually listed.
-   * A total-terpene figure alone is not overlap. Score under the saved
-   * minimum is not a match.
+   * Preferred terpenes that are actually listed on this product, most listed first.
+   * A total-terpene figure alone is not overlap.
    */
-  function summarizePreferenceMatch(product, tasteMap) {
-    if (!product || !tasteMap) return null;
+  function preferredTerpeneOverlaps(product, tasteMap) {
+    if (!product || !tasteMap) return [];
     const prefs = preferredTerpeneEntries(tasteMap);
-    if (!prefs.length) return null;
+    if (!prefs.length) return [];
     const terpMap = CSI.normalizeTerpeneMap(product.terpenes);
     const overlaps = [];
     prefs.forEach(([rawName, weight]) => {
@@ -457,6 +459,42 @@
       if (!(pct > 0)) return;
       overlaps.push({ name, percentage: pct, weight: Number(weight) });
     });
+    return overlaps;
+  }
+
+  const TASTE_MATCH_COPY = {
+    lead: PREFERENCE_MATCH_COPY.lead,
+    generic: 'Based on the terpene preferences in your taste map'
+  };
+
+  function sharedPreferredTerpenes(product, tasteMap, max = 3) {
+    const names = [];
+    preferredTerpeneOverlaps(product, tasteMap)
+      .sort((a, b) => b.percentage - a.percentage || a.name.localeCompare(b.name))
+      .forEach((row) => {
+        if (!names.includes(row.name)) names.push(row.name);
+      });
+    return names.slice(0, max);
+  }
+
+  /**
+   * Plain-words reason for a taste-map match. Never a percent or a score.
+   * Built only from preferred terpenes the retailer actually lists. Empty when none are.
+   */
+  function describeTasteMatch(product, tasteMap, max = 3) {
+    const names = sharedPreferredTerpenes(product, tasteMap, max);
+    return names.length ? `${TASTE_MATCH_COPY.lead}: ${names.join(', ')}` : '';
+  }
+
+  /**
+   * Null when prefs are missing or no preferred terpene is actually listed.
+   * A total-terpene figure alone is not overlap. Score under the saved
+   * minimum is not a match.
+   */
+  function summarizePreferenceMatch(product, tasteMap) {
+    if (!product || !tasteMap) return null;
+    const terpMap = CSI.normalizeTerpeneMap(product.terpenes);
+    const overlaps = preferredTerpeneOverlaps(product, tasteMap);
     if (!overlaps.length) return null;
     const score = CSI.scoreTasteMatch(product, tasteMap);
     if (score == null || !(score > 0)) return null;
@@ -712,7 +750,6 @@
     const summary = summarizePreferenceMatch(product, tasteMap);
     if (!summary) return '';
     const COPY = PREFERENCE_MATCH_COPY;
-    const pct = Math.round(summary.score * 100);
     const chips = summary.overlaps
       .map((row) => {
         const shown = formatListedPercent(row.percentage);
@@ -727,7 +764,7 @@
       : '';
     return `<section class="csi-pref-match" data-csi-pref-match="1"><span class="csi-badge csi-badge-match">${CSI.escapeHtml(
       COPY.chip
-    )} ${pct}%</span><p class="csi-pref-match-lead">${CSI.escapeHtml(
+    )}</span><p class="csi-pref-match-lead">${CSI.escapeHtml(
       COPY.lead
     )}</p><div class="csi-pref-match-chips">${chips}</div>${avoid}</section>`;
   }
@@ -1155,10 +1192,11 @@
 
       addSection('Meta');
       addRow(
-        'Taste-map match',
-        productData.map((p) =>
-          p.matchScore != null ? `${Math.round(p.matchScore * 100)}%` : '—'
-        ),
+        'Shared preferred terpenes',
+        productData.map((p) => {
+          const names = p.matchScore != null ? sharedPreferredTerpenes(p, tasteMap) : [];
+          return names.length ? names.join(', ') : '—';
+        }),
         { always: true }
       );
       addRow(
@@ -1209,6 +1247,8 @@
     buildProvenanceStrip,
     buildProvenanceListingNote,
     buildPreferenceMatchPanel,
+    describeTasteMatch,
+    TASTE_MATCH_COPY,
     buildSimilarByChemPanel,
     buildCrossStoreMatchPanel,
     crossStoreHref,

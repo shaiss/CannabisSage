@@ -1073,17 +1073,19 @@
       const finalize = () => {
         const loading = sidebar.querySelector('#cannabis-sage-comparison-loading');
         if (loading) loading.remove();
-        renderTable(sidebar, productData, state.tasteMap);
+        // The map the table was drawn with. Exports must use this same map, even if prefs change while open.
+        const renderedTasteMap = state.tasteMap;
+        renderTable(sidebar, productData, renderedTasteMap);
         const exportJson = sidebar.querySelector('.csi-export-json');
         const exportCsv = sidebar.querySelector('.csi-export-csv');
         const exportLocked = sidebar.querySelector('.csi-export-locked');
         exportJson?.addEventListener('click', async () => {
-          const ok = await copyText(exportCompareJson(productData, state.tasteMap));
+          const ok = await copyText(exportCompareJson(productData, renderedTasteMap));
           exportJson.textContent = ok ? 'Copied' : 'Failed';
           setTimeout(() => (exportJson.textContent = 'JSON'), 1200);
         });
         exportCsv?.addEventListener('click', async () => {
-          const ok = await copyText(exportCompareCsv(productData, state.tasteMap));
+          const ok = await copyText(exportCompareCsv(productData, renderedTasteMap));
           exportCsv.textContent = ok ? 'Copied' : 'Failed';
           setTimeout(() => (exportCsv.textContent = 'CSV'), 1200);
         });

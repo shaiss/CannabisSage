@@ -2230,6 +2230,92 @@ delete sandbox.CSI.features;
   assert(exportJson[1].sharedPreferredTerpenes === '', 'json field is empty when none are shared');
   assert(!/match_?score/i.test(CSI.ui.exportCompareCsv(exportProducts, matchMap) + CSI.ui.exportCompareJson(exportProducts, matchMap)), 'no match score key anywhere in either export');
 
+  // Prefs change while the compare sidebar is open (no re-render): exports must match the table.
+  {
+    const makeEl = (tag) => {
+      const el = {
+        tag,
+        children: [],
+        style: {},
+        _text: '',
+        _html: '',
+        _q: {},
+        _on: {},
+        classList: { add() {}, remove() {}, contains: () => false },
+        setAttribute() {},
+        appendChild(c) {
+          this.children.push(c);
+          return c;
+        },
+        addEventListener(type, fn) {
+          this._on[type] = fn;
+        },
+        querySelector(sel) {
+          return (this._q[sel] ||= makeEl('q'));
+        },
+        querySelectorAll: () => [],
+        remove() {},
+        insertAdjacentHTML() {}
+      };
+      Object.defineProperty(el, 'textContent', { get: () => el._text, set: (v) => (el._text = String(v)) });
+      Object.defineProperty(el, 'innerHTML', { get: () => el._html, set: (v) => (el._html = String(v)) });
+      return el;
+    };
+    const tableCells = (root, label) => {
+      let found = null;
+      const walk = (n) => {
+        if (found || !n) return;
+        if (n.tag === 'tr' && n.children[0] && n.children[0]._text === label) {
+          found = n.children.slice(1).map((c) => c._text);
+          return;
+        }
+        (n.children || []).forEach(walk);
+      };
+      walk(root);
+      return found;
+    };
+    const copied = [];
+    const prevDocCompare = sandbox.document;
+    const prevNav = sandbox.navigator;
+    const prevTimeout = sandbox.setTimeout;
+    sandbox.setTimeout = () => 0; // swallow the button-label reset timers
+    const prevFetch = sandbox.CSI.fetchProductDetails;
+    const bodyEl = makeEl('body');
+    sandbox.document = { body: bodyEl, createElement: makeEl, querySelectorAll: () => [], querySelector: () => null };
+    sandbox.navigator = { clipboard: { writeText: async (t) => void copied.push(t) } };
+    sandbox.CSI.features = { can: () => true };
+    const oldMap = matchMap;
+    const newMap = { preferredTerpenes: { Pinene: 1 }, avoidTerpenes: [], minMatchScore: 0, preferHighTotalTerps: false };
+    const live = { tasteMap: oldMap };
+    const pick = { name: 'A', url: 'https://example.test/a', status: 'ok', cannabinoids: { THC: 24 }, terpenes: matchProduct.terpenes };
+    sandbox.CSI.fetchProductDetails = async () => ({ url: pick.url, name: 'A', status: 'ok', cannabinoids: pick.cannabinoids, terpenes: pick.terpenes });
+    const tray = CSI.ui.createCompareTrayController({
+      getSelection: () => [pick],
+      setSelection() {},
+      persist: async () => {},
+      get tasteMap() {
+        return live.tasteMap;
+      }
+    });
+    await tray.showSidebar();
+    await new Promise((r) => setTimeout(r, 20));
+    const sidebarEl = bodyEl.children.find((c) => c.id === 'cannabis-sage-comparison-sidebar');
+    assert(sidebarEl, 'compare sidebar mounted for the export-sync case');
+    const shownNames = tableCells(sidebarEl, 'Shared preferred terpenes');
+    assert(shownNames && shownNames[0] === 'Limonene, Beta-Myrcene', 'table shows the names for the map it was drawn with');
+    live.tasteMap = newMap; // storage listener swapped the map; table is not re-rendered
+    await sidebarEl.querySelector('.csi-export-csv')._on.click();
+    await sidebarEl.querySelector('.csi-export-json')._on.click();
+    assert(copied.length === 2, 'both exports copied');
+    assert(copied[0].includes('"Limonene, Beta-Myrcene"') && !/Pinene/.test(copied[0].split('\n')[1].split('"')[1] || ''), 'csv export keeps the names the table shows after a map change');
+    assert(JSON.parse(copied[1])[0].sharedPreferredTerpenes === shownNames[0], 'json export keeps the names the table shows after a map change');
+    sandbox.document = prevDocCompare;
+    sandbox.navigator = prevNav;
+    sandbox.setTimeout = prevTimeout;
+    sandbox.CSI.fetchProductDetails = prevFetch;
+    delete sandbox.CSI.features;
+  }
+
   // Source guards: no render site may format a match score as a percent again.
   const picksSrcGuard = fs.readFileSync(path.join(ext, 'lib/csi-picks.js'), 'utf8');
   const listingSrcGuard = fs.readFileSync(path.join(ext, 'content-listing.js'), 'utf8');

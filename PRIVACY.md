@@ -1,6 +1,6 @@
 # Privacy Policy — CannabisSage
 
-**Last updated:** October 16, 2026  
+**Last updated:** November 28, 2026  
 **Extension version covered:** 1.3.x
 
 CannabisSage is a Chrome extension that helps shoppers view cannabinoid and terpene information on supported retailer product listing and detail pages, compare a small number of products, filter/sort visible cards, and score products against a local taste preference map. Optional **Pro** features unlock after a subscription purchased on the CannabisSage website via **Stripe Checkout** (not inside the extension).

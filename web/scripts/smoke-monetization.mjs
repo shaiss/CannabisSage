@@ -10,8 +10,9 @@
 import assert from 'assert';
 import path from 'path';
 import { createRequire } from 'module';
-import { fileURLToPath } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
 import fs from 'fs';
+import os from 'os';
 import { randomBytes } from 'crypto';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -148,6 +149,21 @@ for (const [label, src] of [
 }
 assert(webhookSrc.includes("error: 'Invalid signature'"), 'webhook signature failure stays 400');
 
+assert(!portalSrc.includes('body.customerId'), 'portal does not read a customer id from the request body');
+assert(
+  !/pass a Stripe customer id/i.test(portalSrc),
+  'portal 400 message does not mention a customer id'
+);
+assert(
+  portalSrc.includes("Activate a license first."),
+  'portal missing license returns a fixed 400 message'
+);
+assert(
+  /JSON\.stringify\(\s*\{\s*licenseKey\s*\}\s*\)/.test(accountSrc),
+  'account portal call sends only the license key'
+);
+assert(!/customerId/.test(accountSrc), 'account page does not send a customer id');
+
 const nextConfigSrc = fs.readFileSync(path.join(webRoot, 'next.config.js'), 'utf8');
 assert(/Content-Security-Policy/.test(nextConfigSrc), 'account CSP present');
 
@@ -278,6 +294,176 @@ function promoEndsAt(launchDate = '2026-09-20', promoDays = 30) {
   return end;
 }
 assert(promoEndsAt().toISOString().slice(0, 10) === '2026-10-20', 'promo end date');
+
+const PORTAL_STUBS_SRC = `
+export const calls = {
+  getLicense: [],
+  lookupLicenseViaStripe: [],
+  getStripe: [],
+  billingPortalCreate: []
+};
+
+export const licenses = new Map();
+export const stripeLookups = new Map();
+
+export function resetStubs() {
+  for (const list of Object.values(calls)) list.length = 0;
+  licenses.clear();
+  stripeLookups.clear();
+}
+
+export async function getLicense(key) {
+  calls.getLicense.push(key);
+  return licenses.has(key) ? licenses.get(key) : null;
+}
+
+export async function lookupLicenseViaStripe(key) {
+  calls.lookupLicenseViaStripe.push(key);
+  return stripeLookups.has(key) ? stripeLookups.get(key) : null;
+}
+
+export function getStripe() {
+  calls.getStripe.push(true);
+  return {
+    billingPortal: {
+      sessions: {
+        create: async (args) => {
+          calls.billingPortalCreate.push(args);
+          return { url: 'https://billing.example.test/session' };
+        }
+      }
+    }
+  };
+}
+
+export function siteUrl() {
+  return 'http://localhost:3000';
+}
+
+export const GENERIC_API_ERROR = 'Something went wrong. Please try again.';
+
+export function logApiError() {}
+`;
+
+const NEXT_STUB_SRC = `
+export function NextResponse() {}
+NextResponse.json = function json(data, init = {}) {
+  return {
+    status: init.status ?? 200,
+    headers: init.headers || {},
+    json: async () => data
+  };
+};
+export class NextRequest {}
+`;
+
+async function loadPortalHandler() {
+  const requireFromWeb = createRequire(path.join(webRoot, 'package.json'));
+  const ts = requireFromWeb('typescript');
+  const importMap = [
+    ["from 'next/server'", "from './next-stub.mjs'"],
+    ['from "next/server"', "from './next-stub.mjs'"],
+    ["from '@/lib/stripe'", "from './portal-stubs.mjs'"],
+    ['from "@/lib/stripe"', "from './portal-stubs.mjs'"],
+    ["from '@/lib/licenses'", "from './portal-stubs.mjs'"],
+    ['from "@/lib/licenses"', "from './portal-stubs.mjs'"],
+    ["from '@/lib/fulfillment'", "from './portal-stubs.mjs'"],
+    ['from "@/lib/fulfillment"', "from './portal-stubs.mjs'"],
+    ["from '@/lib/api-errors'", "from './portal-stubs.mjs'"],
+    ['from "@/lib/api-errors"', "from './portal-stubs.mjs'"]
+  ];
+  let rewritten = portalSrc;
+  for (const [from, to] of importMap) {
+    rewritten = rewritten.split(from).join(to);
+  }
+  assert(
+    !rewritten.includes('next/server') && !rewritten.includes('@/lib/'),
+    'portal smoke rewrite left an original import'
+  );
+  const { outputText } = ts.transpileModule(rewritten, {
+    compilerOptions: {
+      module: ts.ModuleKind.ESNext,
+      target: ts.ScriptTarget.ES2022,
+      removeComments: false
+    },
+    fileName: 'portal-route.ts'
+  });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'csi-portal-'));
+  fs.writeFileSync(path.join(dir, 'portal-stubs.mjs'), PORTAL_STUBS_SRC);
+  fs.writeFileSync(path.join(dir, 'next-stub.mjs'), NEXT_STUB_SRC);
+  const out = path.join(dir, 'portal-route.mjs');
+  fs.writeFileSync(out, outputText);
+  const handler = await import(pathToFileURL(out).href);
+  const stubs = await import(pathToFileURL(path.join(dir, 'portal-stubs.mjs')).href);
+  return { handler, stubs };
+}
+
+function portalRequest(body) {
+  return { json: async () => body };
+}
+
+{
+  const { handler, stubs } = await loadPortalHandler();
+  assert(typeof handler.POST === 'function', 'portal POST loaded for smoke');
+
+  stubs.resetStubs();
+  const onlyCustomer = await handler.POST(portalRequest({ customerId: 'cus_only_in_body' }));
+  const onlyCustomerBody = await onlyCustomer.json();
+  assert.equal(onlyCustomer.status, 400, 'body with only customerId returns 400');
+  assert.equal(
+    onlyCustomerBody.error,
+    'Activate a license first.',
+    'body with only customerId returns the fixed message'
+  );
+  assert.equal(stubs.calls.getStripe.length, 0, 'body with only customerId does not call getStripe');
+  assert.equal(
+    stubs.calls.billingPortalCreate.length,
+    0,
+    'body with only customerId does not call billingPortal'
+  );
+  assert.equal(
+    stubs.calls.getLicense.length,
+    0,
+    'body with only customerId does not look up a license'
+  );
+
+  stubs.resetStubs();
+  const unknownKey = 'CSG-MISS-XXXX-YYYY';
+  const withUnknownKey = await handler.POST(
+    portalRequest({ licenseKey: unknownKey, customerId: 'cus_only_in_body' })
+  );
+  const withUnknownKeyBody = await withUnknownKey.json();
+  assert.equal(withUnknownKey.status, 400, 'unknown license plus customerId returns 400');
+  assert.equal(
+    withUnknownKeyBody.error,
+    'Activate a license first.',
+    'unknown license plus customerId returns the fixed message'
+  );
+  assert.equal(
+    stubs.calls.billingPortalCreate.length,
+    0,
+    'unknown license plus customerId does not call billingPortal'
+  );
+  assert.deepEqual(stubs.calls.getLicense, [unknownKey]);
+  assert.deepEqual(stubs.calls.lookupLicenseViaStripe, [unknownKey]);
+
+  stubs.resetStubs();
+  const knownKey = 'CSG-TEST-AAAA-BBBB';
+  stubs.licenses.set(knownKey, { stripeCustomerId: 'cus_from_record' });
+  const derived = await handler.POST(
+    portalRequest({ licenseKey: knownKey.toLowerCase(), customerId: 'cus_only_in_body' })
+  );
+  const derivedBody = await derived.json();
+  assert.equal(derived.status, 200, 'license record derives the customer');
+  assert.equal(derivedBody.url, 'https://billing.example.test/session');
+  assert.equal(stubs.calls.billingPortalCreate.length, 1, 'license record creates a portal session');
+  assert.equal(
+    stubs.calls.billingPortalCreate[0].customer,
+    'cus_from_record',
+    'portal session uses the customer from the license record'
+  );
+  assert.equal(stubs.calls.lookupLicenseViaStripe.length, 0, 'stripe lookup skipped when the record exists');
+}
 
 if (process.env.SMOKE_LIVE === '1') {
   const hasDb = !!(process.env.DATABASE_URL || process.env.POSTGRES_URL);

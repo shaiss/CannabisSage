@@ -4,22 +4,25 @@ import { getLicense } from '@/lib/licenses';
 import { lookupLicenseViaStripe } from '@/lib/fulfillment';
 import { GENERIC_API_ERROR, logApiError } from '@/lib/api-errors';
 
+const PORTAL_LICENSE_REQUIRED = 'Activate a license first.';
+
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json().catch(() => ({}));
     const licenseKey = String(body.licenseKey || '')
       .trim()
       .toUpperCase();
-    let record = licenseKey ? await getLicense(licenseKey) : null;
-    if (licenseKey && !record) {
+    if (!licenseKey) {
+      return NextResponse.json({ error: PORTAL_LICENSE_REQUIRED }, { status: 400 });
+    }
+
+    let record = await getLicense(licenseKey);
+    if (!record) {
       record = await lookupLicenseViaStripe(licenseKey);
     }
-    const customerId = record?.stripeCustomerId || body.customerId;
+    const customerId = record?.stripeCustomerId;
     if (!customerId) {
-      return NextResponse.json(
-        { error: 'Activate a license first, or pass a Stripe customer id.' },
-        { status: 400 }
-      );
+      return NextResponse.json({ error: PORTAL_LICENSE_REQUIRED }, { status: 400 });
     }
 
     const stripe = getStripe();

@@ -332,9 +332,9 @@ export default function PrivacyPage() {
               <strong>On our server:</strong> CannabisSage keeps the license record (license key,
               status, Stripe customer and subscription ids, period end, and checkout email) for as
               long as the license exists. The website code does not delete it automatically. You can
-              ask for your license record to be deleted by opening an issue on the public repository
-              (please do not post your license key or email there; ask for a private way to follow
-              up). We do not state a deletion timeline here.
+              ask for your license record to be deleted by emailing{' '}
+              <a href="mailto:support@cannabissage.app">support@cannabissage.app</a>. We do not state
+              a deletion timeline here.
             </li>
             <li>
               <strong>Stripe</strong> keeps its own payment records under its privacy policy.
@@ -355,9 +355,8 @@ export default function PrivacyPage() {
 
           <h2>Contact</h2>
           <p>
-            For privacy questions, open an issue on the public repository:{' '}
-            <a href="https://github.com/shaiss/CannabisSage">https://github.com/shaiss/CannabisSage</a>
-            .
+            For privacy questions, email{' '}
+            <a href="mailto:support@cannabissage.app">support@cannabissage.app</a>.
           </p>
 
           <p className="muted" style={{ marginTop: '2rem' }}>

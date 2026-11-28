@@ -127,10 +127,6 @@ Inject UI on Trulieve shopd listings/PDPs under `/shopd/*` (Wave 1: Limerick PA,
 
 Call entitlement activate/validate APIs and open Upgrade / Manage links on the production landing origin (`cannabissage.app`; `cannabissage.vercel.app` kept as Vercel fallback). Cards are never entered in the extension.
 
-### Host permission: localhost (unpacked local/dev)
-
-`http://localhost:3000/*` is kept so unpacked loads can talk to a local `web/` server. Production zip defaults (`data/config.json`) point at `https://cannabissage.app`. For local API override without editing the zip: set `chrome.storage.local.csi_api_base` to `http://localhost:3000`.
-
 ### Permission: `storage`
 
 Persist compare tray, saved products and the on-device restock/deal digest, taste-map prefs, filters, TTL cache, denylist/partners caches, and Pro license entitlement on device.
@@ -151,7 +147,7 @@ Enhance supported cannabis retailer listing and detail pages by displaying retai
 
 1. Chrome Web Store developer account.
 2. Deploy `web/` (Vercel), configure Stripe test→live, webhooks, Customer Portal.
-3. Confirm `extension/data/config.json` + manifest hosts for `https://cannabissage.app` and `https://cannabissage.vercel.app` (localhost kept for unpacked local/dev).
+3. Confirm `extension/data/config.json` + published manifest hosts for `https://cannabissage.app` and `https://cannabissage.vercel.app`. The store package has no localhost hosts. For local `web/` entitlement, run `scripts/prepare-unpacked-dev.sh` and load `dist/unpacked-dev`, then set `chrome.storage.local.csi_api_base` to `http://localhost:3000`.
 4. Upload `dist/cannabis-sage-1.3.32.zip` (includes Curaleaf KOP Sweed + iHeartJane RISE + Beyond Hello West Chester + Dutchie Liberty + Trulieve shopd Limerick).
 5. Paste copy + permission justifications; host `PRIVACY.md` on HTTPS.
 6. Screenshots; privacy questionnaire; submit (age-restricted vertical; no medical claims).

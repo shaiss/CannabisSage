@@ -6,6 +6,7 @@
 import fs from 'fs';
 import path from 'path';
 import vm from 'vm';
+import { execFileSync } from 'child_process';
 import { fileURLToPath } from 'url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -2613,11 +2614,57 @@ assert(
       'https://trulieve.com/*',
       'https://www.trulieve.com/*',
       'https://cannabissage.app/*',
-      'https://cannabissage.vercel.app/*',
-      'http://localhost:3000/*',
-      'https://localhost:3000/*'
+      'https://cannabissage.vercel.app/*'
     ]),
-  'host permissions include Curaleaf + RISE + Beyond Hello + Dutchie + Liberty + Trulieve + prior retailers'
+  'host permissions include Curaleaf + RISE + Beyond Hello + Dutchie + Liberty + Trulieve + prior retailers + API hosts'
+);
+function collectManifestMatches(m) {
+  const out = [];
+  for (const cs of m.content_scripts || []) {
+    out.push(...(cs.matches || []));
+  }
+  const connectable = m.externally_connectable || {};
+  if (connectable && typeof connectable === 'object') {
+    out.push(...(connectable.matches || []));
+  }
+  return out;
+}
+function hasLoopbackHost(value) {
+  return /localhost|127\.0\.0\.1/i.test(value);
+}
+assert(
+  !manifest.host_permissions.some(hasLoopbackHost),
+  'published manifest host_permissions have no localhost'
+);
+assert(
+  !(manifest.optional_host_permissions || []).some(hasLoopbackHost),
+  'published manifest optional_host_permissions have no localhost'
+);
+assert(
+  !collectManifestMatches(manifest).some(hasLoopbackHost),
+  'published manifest content_scripts/externally_connectable have no localhost'
+);
+
+execFileSync('bash', [path.join(root, 'scripts/pack-extension.sh')], {
+  cwd: root,
+  stdio: 'pipe'
+});
+const packedZip = path.join(root, 'dist', `cannabis-sage-${manifest.version}.zip`);
+assert(fs.existsSync(packedZip), 'pack-extension.sh wrote the versioned zip');
+const packedManifest = JSON.parse(
+  execFileSync('unzip', ['-p', packedZip, 'manifest.json'], { encoding: 'utf8' })
+);
+assert(
+  JSON.stringify(packedManifest.host_permissions) === JSON.stringify(manifest.host_permissions),
+  'packed zip host_permissions match the published manifest'
+);
+assert(
+  !packedManifest.host_permissions.some(hasLoopbackHost),
+  'packed manifest.json host_permissions have no localhost'
+);
+assert(
+  !collectManifestMatches(packedManifest).some(hasLoopbackHost),
+  'packed manifest.json content_scripts/externally_connectable have no localhost'
 );
 assert(
   (manifest.content_scripts || []).some(

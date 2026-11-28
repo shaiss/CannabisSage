@@ -142,14 +142,6 @@ export default function PrivacyPage() {
                   <td>Vercel deployment fallback for the same APIs, deep links, and denylist.</td>
                 </tr>
                 <tr>
-                  <td><code>http://localhost:3000/*</code> (unpacked local/dev only)</td>
-                  <td>
-                    Same entitlement APIs / denylist when running <code>web/</code> locally; keep for
-                    unpacked testing. Override via <code>chrome.storage.local.csi_api_base</code> or
-                    edit <code>data/config.json</code>.
-                  </td>
-                </tr>
-                <tr>
                   <td>Optional <code>https://*.vercel.app/*</code></td>
                   <td>Optional preview deployments when you grant them.</td>
                 </tr>
@@ -163,6 +155,12 @@ export default function PrivacyPage() {
               </tbody>
             </table>
           </div>
+          <p>
+            The Chrome Web Store package does not include localhost host permissions. Unpacked
+            local development can add <code>http://localhost:3000/*</code> and{' '}
+            <code>https://localhost:3000/*</code> via <code>scripts/prepare-unpacked-dev.sh</code>{' '}
+            (dev overlay); that path is never used by the store pack step.
+          </p>
           <p>
             <strong>Not declared:</strong> <code>terravidahc.com</code> (not an ecommerce catalog).
           </p>

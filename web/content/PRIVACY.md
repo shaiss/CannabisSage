@@ -42,9 +42,10 @@ CannabisSage does **not**:
 | `https://zenleafdispensaries.com/*`, `https://www.zenleafdispensaries.com/*` | Supported retailer menus/PDPs and same-site product HTML on this host (including location path aliases). |
 | `https://cannabissage.app/*` | Primary production origin: entitlement activate/validate against the CannabisSage API; Upgrade/Manage deep links; remote denylist JSON; public partners JSON. |
 | `https://cannabissage.vercel.app/*` | Vercel deployment fallback for the same APIs, deep links, denylist, and partners JSON. |
-| `http://localhost:3000/*` (unpacked local/dev only) | Same entitlement APIs / denylist / partners JSON when running `web/` locally; keep for unpacked testing. Override via `chrome.storage.local.csi_api_base` or edit `data/config.json`. |
 | Optional `https://*.vercel.app/*` | Optional preview deployments when you grant them. |
 | `storage` | Persist compare, saved products and the on-device restock/deal digest, prefs, optional local taste profile, filters, cache, denylist cache, partners cache, and license entitlement on device. |
+
+The Chrome Web Store package does not include localhost host permissions. Unpacked local development can add `http://localhost:3000/*` and `https://localhost:3000/*` via `scripts/prepare-unpacked-dev.sh` (dev overlay); that path is never used by the store pack step.
 
 **Not declared:** `terravidahc.com` (not an ecommerce catalog).
 

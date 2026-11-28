@@ -74,3 +74,49 @@ done
 
 echo "Packed ${OUT_ZIP}"
 unzip -l "${OUT_ZIP}"
+
+# Fail closed: the published zip must never ship localhost / loopback hosts.
+# The CWS publish workflow packs with this script and never uses the dev overlay.
+python3 - "${OUT_ZIP}" <<'PY'
+import json
+import sys
+import zipfile
+
+zip_path = sys.argv[1]
+with zipfile.ZipFile(zip_path) as zf:
+    try:
+        raw = zf.read("manifest.json")
+    except KeyError:
+        print("error: packed zip is missing manifest.json", file=sys.stderr)
+        sys.exit(1)
+    manifest = json.loads(raw)
+
+def is_loopback(value: str) -> bool:
+    lower = value.lower()
+    return "localhost" in lower or "127.0.0.1" in lower
+
+errors = []
+for field in ("host_permissions", "optional_host_permissions"):
+    for entry in manifest.get(field) or []:
+        if is_loopback(entry):
+            errors.append(f"{field}: {entry}")
+
+for i, script in enumerate(manifest.get("content_scripts") or []):
+    for entry in script.get("matches") or []:
+        if is_loopback(entry):
+            errors.append(f"content_scripts[{i}].matches: {entry}")
+
+connectable = manifest.get("externally_connectable") or {}
+if isinstance(connectable, dict):
+    for entry in connectable.get("matches") or []:
+        if is_loopback(entry):
+            errors.append(f"externally_connectable.matches: {entry}")
+
+if errors:
+    print("error: packed manifest.json contains localhost / loopback entries:", file=sys.stderr)
+    for err in errors:
+        print(f"  {err}", file=sys.stderr)
+    sys.exit(1)
+
+print("Packed manifest.json has no localhost / loopback host entries")
+PY

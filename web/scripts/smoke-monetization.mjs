@@ -129,6 +129,25 @@ const validateSrc = fs.readFileSync(path.join(webRoot, 'app/api/license/validate
 assert(/status:\s*405/.test(validateSrc), 'validate GET returns 405');
 assert(!/searchParams\.get\(\s*['"]key['"]\s*\)/.test(validateSrc), 'validate has no GET ?key= path');
 
+const apiErrorSrc = fs.readFileSync(path.join(webRoot, 'lib/api-errors.ts'), 'utf8');
+assert(apiErrorSrc.includes('Something went wrong. Please try again.'), 'generic API 500 message');
+assert(apiErrorSrc.includes('console.error'), 'API errors log server-side');
+const activateSrc = fs.readFileSync(path.join(webRoot, 'app/api/license/activate/route.ts'), 'utf8');
+const portalSrc = fs.readFileSync(path.join(webRoot, 'app/api/portal/route.ts'), 'utf8');
+const sessionSrc = fs.readFileSync(path.join(webRoot, 'app/api/checkout/session/route.ts'), 'utf8');
+for (const [label, src] of [
+  ['checkout', checkoutSrc],
+  ['checkout/session', sessionSrc],
+  ['portal', portalSrc],
+  ['activate', activateSrc],
+  ['validate', validateSrc],
+  ['webhook', webhookSrc]
+]) {
+  assert(src.includes('GENERIC_API_ERROR'), `${label} returns generic 500 message`);
+  assert(!/error:\s*message/.test(src), `${label} does not return err.message to clients`);
+}
+assert(webhookSrc.includes("error: 'Invalid signature'"), 'webhook signature failure stays 400');
+
 const nextConfigSrc = fs.readFileSync(path.join(webRoot, 'next.config.js'), 'utf8');
 assert(/Content-Security-Policy/.test(nextConfigSrc), 'account CSP present');
 

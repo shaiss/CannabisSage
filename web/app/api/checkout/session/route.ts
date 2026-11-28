@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getStripe } from '@/lib/stripe';
 import { ensureLicenseForSubscription } from '@/lib/fulfillment';
 import { toEntitlementResponse } from '@/lib/licenses';
+import { GENERIC_API_ERROR, logApiError } from '@/lib/api-errors';
 
 /** Success page helper: resolve license for a Checkout session id. */
 export async function GET(req: NextRequest) {
@@ -24,7 +25,7 @@ export async function GET(req: NextRequest) {
       email: record.email || session.customer_details?.email || null
     });
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Lookup failed';
-    return NextResponse.json({ error: message }, { status: 500 });
+    logApiError('checkout/session', err);
+    return NextResponse.json({ error: GENERIC_API_ERROR }, { status: 500 });
   }
 }

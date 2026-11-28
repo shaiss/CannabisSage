@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import type Stripe from 'stripe';
 import { getStripe } from '@/lib/stripe';
 import { ensureLicenseForSubscription, syncSubscription } from '@/lib/fulfillment';
+import { GENERIC_API_ERROR, logApiError } from '@/lib/api-errors';
 
 export const runtime = 'nodejs';
 
@@ -12,14 +13,15 @@ export async function POST(req: NextRequest) {
   const signature = req.headers.get('stripe-signature') || '';
 
   let event: Stripe.Event;
+  if (!secret) {
+    logApiError('webhook', new Error('STRIPE_WEBHOOK_SECRET is not configured'));
+    return NextResponse.json({ error: GENERIC_API_ERROR }, { status: 500 });
+  }
   try {
-    if (!secret) {
-      throw new Error('STRIPE_WEBHOOK_SECRET is not configured');
-    }
     event = stripe.webhooks.constructEvent(body, signature, secret);
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Invalid signature';
-    return NextResponse.json({ error: message }, { status: 400 });
+    logApiError('webhook signature', err);
+    return NextResponse.json({ error: 'Invalid signature' }, { status: 400 });
   }
 
   // Log event type only — never dump secrets, signatures, or full payloads.
@@ -49,9 +51,8 @@ export async function POST(req: NextRequest) {
         break;
     }
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Webhook handler failed';
-    console.error('webhook error', message);
-    return NextResponse.json({ error: message }, { status: 500 });
+    logApiError('webhook handler', err);
+    return NextResponse.json({ error: GENERIC_API_ERROR }, { status: 500 });
   }
 
   return NextResponse.json({ received: true, type: event.type });

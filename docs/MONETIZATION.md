@@ -107,11 +107,11 @@ npm run dev                  # http://localhost:3000
 stripe listen --forward-to localhost:3000/api/webhook
 ```
 
-Extension `data/config.json` defaults `apiBaseUrl` / `upgradeUrl` / `accountUrl` to **`https://cannabissage.app`** (CWS production). Manifest `host_permissions` includes that origin, **`https://cannabissage.vercel.app/*`** (fallback), plus `http://localhost:3000/*` for unpacked local/dev.
+Extension `data/config.json` defaults `apiBaseUrl` / `upgradeUrl` / `accountUrl` to **`https://cannabissage.app`** (CWS production). The published manifest `host_permissions` includes that origin and **`https://cannabissage.vercel.app/*`** (fallback). It does not include localhost. For unpacked local/dev, run `scripts/prepare-unpacked-dev.sh` and load `dist/unpacked-dev`.
 
 **Local/dev override (pick one):**
 
-1. Unpacked: set `chrome.storage.local.csi_api_base` to `http://localhost:3000` (popup/devtools), or temporarily edit `extension/data/config.json` to localhost before load.
+1. Run `scripts/prepare-unpacked-dev.sh`, load unpacked from `dist/unpacked-dev`, and set `chrome.storage.local.csi_api_base` to `http://localhost:3000` (popup/devtools), or temporarily edit that copy's `data/config.json` to localhost before load.
 2. Keep `npm run dev` on port 3000; activate/validate then hit your local API.
 
 Optional mock license without Stripe:
@@ -129,7 +129,7 @@ curl -X POST http://localhost:3000/api/license/activate \
 1. Deploy `web/` to Vercel project **cannabissage** (custom domain `https://cannabissage.app`, alias `https://cannabissage.vercel.app`); Marketplace already attaches Neon (`cannabissage-db`) + Stripe sandbox (`cannabissage-stripe`).
 2. Confirm env: `DATABASE_URL` / `POSTGRES_URL`, `STRIPE_SECRET_KEY`, `NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_ID_PROMO`, `STRIPE_PRICE_ID_PROMO_MONTHLY`, `STRIPE_PRICE_ID_REGULAR_ANNUAL`, `STRIPE_PRICE_ID_REGULAR_MONTHLY`, `NEXT_PUBLIC_SITE_URL=https://cannabissage.app`, `LAUNCH_DATE`. Do **not** set `ALLOW_DEV_MOCK` in prod.
 3. Point Stripe webhook (test mode until Cipher CLEAR) to `https://cannabissage.app/api/webhook` (Vercel alias URL also works).
-4. Extension defaults to `cannabissage.app` in `data/config.json` (v1.3.3+); manifest keeps Vercel + localhost in `host_permissions` for fallback/unpacked dev.
+4. Extension defaults to `cannabissage.app` in `data/config.json` (v1.3.3+); the published manifest keeps the Vercel fallback in `host_permissions`. Localhost hosts live only in the dev overlay (`scripts/prepare-unpacked-dev.sh`).
 5. Rebuild extension zip (`./scripts/pack-extension.sh`) → `dist/cannabis-sage-1.3.3.zip`.
 
 License rows live in Neon (`licenses`); Stripe subscription metadata remains the entitlement source of truth (`web/lib/licenses.ts`, `web/lib/fulfillment.ts`).

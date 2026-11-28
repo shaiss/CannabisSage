@@ -25,7 +25,9 @@ function (global) {
       cachedConfig = {};
     }
     // Local/dev override: chrome.storage.local.csi_api_base = 'http://localhost:3000'
-    // (or edit data/config.json when loading unpacked). Production default is cannabissage.app (Vercel alias fallback in manifest).
+    // (or edit data/config.json when loading unpacked). The published manifest has no
+    // localhost hosts; use scripts/prepare-unpacked-dev.sh and load dist/unpacked-dev.
+    // Production default is cannabissage.app (Vercel alias fallback in manifest).
     try {
       const local = await chrome.storage.local.get(['csi_api_base']);
       if (local.csi_api_base) cachedConfig.apiBaseUrl = local.csi_api_base;

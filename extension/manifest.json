@@ -166,9 +166,7 @@
     "https://trulieve.com/*",
     "https://www.trulieve.com/*",
     "https://cannabissage.app/*",
-    "https://cannabissage.vercel.app/*",
-    "http://localhost:3000/*",
-    "https://localhost:3000/*"
+    "https://cannabissage.vercel.app/*"
   ],
   "optional_host_permissions": [
     "https://*.vercel.app/*"

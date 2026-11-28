@@ -74,3 +74,10 @@ done
 
 echo "Packed ${OUT_ZIP}"
 unzip -l "${OUT_ZIP}"
+
+# Fail closed: the published zip must never ship localhost / loopback hosts.
+# The CWS publish workflow packs with this script and never uses the dev overlay.
+# Rejects localhost, *.localhost, 127.0.0.0/8, 0.0.0.0, and ::1 with any
+# scheme or port, in host_permissions, optional_host_permissions,
+# content_scripts matches, and externally_connectable.
+python3 "${ROOT}/scripts/lib/loopback_manifest.py" --zip "${OUT_ZIP}"

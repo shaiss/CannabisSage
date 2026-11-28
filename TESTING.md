@@ -477,7 +477,7 @@ Extension fetches `/partners.json` (same origin/TTL as denylist). Calm chip on l
 
 ## P3 — Monetization (Stripe test mode)
 
-Prereq: `cd web && npm i && npm run dev` with `.env.local` Stripe test keys; `stripe listen --forward-to localhost:3000/api/webhook`.
+Prereq: `cd web && npm i && npm run dev` with `.env.local` Stripe test keys; `stripe listen --forward-to localhost:3000/api/webhook`. For entitlement against that local server, run `scripts/prepare-unpacked-dev.sh` and load unpacked from `dist/unpacked-dev` (the published `extension/` manifest has no localhost hosts), then set `chrome.storage.local.csi_api_base` to `http://localhost:3000`.
 
 | Step | Pass? |
 | --- | --- |

@@ -213,7 +213,24 @@ const manifest = JSON.parse(fs.readFileSync(path.join(extRoot, 'manifest.json'),
 assert(manifest.version === '1.3.32', 'extension 1.3.32');
 assert(manifest.host_permissions.includes('https://cannabissage.app/*'), 'prod API host (custom domain)');
 assert(manifest.host_permissions.includes('https://cannabissage.vercel.app/*'), 'prod API host (vercel fallback)');
-assert(manifest.host_permissions.includes('http://localhost:3000/*'), 'localhost API host (unpacked local/dev)');
+assert(
+  !manifest.host_permissions.some((h) => /localhost|127\.0\.0\.1/i.test(h)),
+  'published manifest has no localhost API host'
+);
+{
+  const repoRoot = path.resolve(webRoot, '..');
+  const overlay = JSON.parse(
+    fs.readFileSync(path.join(repoRoot, 'dev/manifest-localhost-overlay.json'), 'utf8')
+  );
+  assert(
+    overlay.host_permissions.includes('http://localhost:3000/*'),
+    'dev overlay http localhost'
+  );
+  assert(
+    overlay.host_permissions.includes('https://localhost:3000/*'),
+    'dev overlay https localhost'
+  );
+}
 assert(
   !JSON.stringify(manifest.web_accessible_resources || []).includes('data/config.json'),
   'config not in WAR (loaded via CSI_FETCH_PACKAGED)'

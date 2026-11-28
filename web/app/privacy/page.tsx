@@ -25,7 +25,7 @@ export default function PrivacyPage() {
         <article className="legal-article">
           <h1>Privacy Policy — CannabisSage</h1>
           <p className="legal-meta">
-            <strong>Last updated:</strong> September 20, 2026
+            <strong>Last updated:</strong> November 28, 2026
             <br />
             <strong>Extension version covered:</strong> 1.3.x
           </p>
@@ -42,7 +42,9 @@ export default function PrivacyPage() {
           <p>
             CannabisSage does <strong>not</strong> sell personal data. The free extension does not
             require an account. Paid Pro uses Stripe-hosted Checkout on the CannabisSage website;
-            the extension only stores a license key and entitlement status you activate locally.
+            after you activate a license, the extension stores the license key, your entitlement status,
+            and the purchaser email returned by the license API on your device, and the popup shows
+            that email next to your Pro status.
           </p>
 
           <h2>Data the extension accesses</h2>
@@ -50,27 +52,63 @@ export default function PrivacyPage() {
           <ol>
             <li>
               <strong>Page content (local):</strong> Product card and detail-page information
-              already present in the page.
+              already present in the page. On one supported menu platform the extension also reads
+              the page’s own <code>store_id</code> / <code>storeId</code> value from the page’s
+              localStorage to confirm which verified store is open; that value stays on your device,
+              is not sent to CannabisSage, and may appear as a <code>store_id</code> query parameter
+              in the same-site product-page request to that store.
             </li>
             <li>
               <strong>Product detail pages (network):</strong> Same-site HTTPS fetches to retailer
               hosts when chemistry details are missing.
             </li>
             <li>
-              <strong>Local extension storage (`chrome.storage.local`):</strong> Compare selections,
-              taste-map preferences, filters, TTL product cache, remote denylist cache, and (if you
-              activate Pro) license key + entitlement expiry.
+              <strong>
+                Local extension storage (<code>chrome.storage.local</code>):
+              </strong>{' '}
+              Compare selections, products you choose to save, a local restock/deal digest for those
+              saved products (listed price, sale, stock phrasing, and below-median state seen while
+              you browse — not a background refresh), taste-map preferences, an optional{' '}
+              <strong>taste profile</strong> (only after you turn it on: formats, package sizes,
+              shopping goals and time-of-use prefs, cannabinoid ratio / THC preference, liked/avoid
+              terpenes, minor cannabinoids, bought-before flags, optional trip budget range, watched
+              stores, brand/strain/family keep/skip lists, deal-listing preference, local JSON
+              export/import), filters, TTL product cache, remote denylist cache, remote
+              partner-registry cache, and (if you activate Pro) your license key, entitlement status
+              and expiry, and the purchaser email returned by the license API (
+              <code>csi_entitlement</code>). Other keys include{' '}
+              <code>csi_category_medians:&lt;host&gt;</code> (per-menu price medians computed from
+              listing prices you browse), <code>csi_soft_unlock_dismissed</code> (a flag that you
+              dismissed an on-page upgrade prompt), and <code>csi_api_base</code> (a developer
+              override of the API base URL, present only if you or a developer set it). Saved
+              products, the digest, and the taste profile never leave the browser: they are not
+              synced, not sent to CannabisSage servers, and not included in entitlement or
+              denylist/partners requests. CannabisSage does not poll menus in the background for
+              alerts.
             </li>
             <li>
               <strong>Bundled JSON:</strong> Default taste-map seeds, terpene glossary, and API base
               URL config.
             </li>
             <li>
-              <strong>CannabisSage site (network):</strong> Entitlement APIs and a small HTTPS{' '}
-              <strong>denylist JSON</strong> (<code>/denylist.json</code>) — configuration only,
-              never executable code. The website also publishes a public{' '}
-              <strong>partners JSON</strong> (<code>/partners.json</code>) for the landing Supported
-              list — configuration only.
+              <strong>CannabisSage site (network):</strong> Entitlement APIs, a small HTTPS{' '}
+              <strong>denylist JSON</strong> (<code>/denylist.json</code>), and a public{' '}
+              <strong>partners JSON</strong> (<code>/partners.json</code>) — configuration only,
+              never executable code. See{' '}
+              <a
+                href="https://github.com/shaiss/CannabisSage/blob/main/docs/DENYLIST.md"
+                rel="noopener noreferrer"
+              >
+                <code>docs/DENYLIST.md</code>
+              </a>{' '}
+              and{' '}
+              <a
+                href="https://github.com/shaiss/CannabisSage/blob/main/docs/PARTNERS.md"
+                rel="noopener noreferrer"
+              >
+                <code>docs/PARTNERS.md</code>
+              </a>
+              .
             </li>
           </ol>
 
@@ -90,7 +128,14 @@ export default function PrivacyPage() {
             <li>
               The extension calls the CannabisSage HTTPS API (
               <code>/api/license/activate</code>, <code>/api/license/validate</code>) to activate or
-              refresh Pro status. No remote extension code is downloaded.
+              refresh Pro status. The request body is the license key only, sent over HTTPS to{' '}
+              <code>cannabissage.app</code>: once when you activate a license, and again each time
+              you open the toolbar popup while a license key is stored (that is when Pro status is
+              refreshed). Taste data, saved products and page content are not included. The
+              server’s reply includes the purchaser email, which the extension stores locally (see
+              above). <strong>Manage</strong> opens the CannabisSage account page with the license
+              key in the URL fragment (<code>#key=…</code>), which browsers do not send to the
+              server. No remote extension code is downloaded.
             </li>
           </ul>
 
@@ -131,6 +176,67 @@ export default function PrivacyPage() {
                   </td>
                 </tr>
                 <tr>
+                  <td>
+                    <code>https://curaleaf.com/*</code>, <code>https://www.curaleaf.com/*</code>
+                  </td>
+                  <td>
+                    Supported Curaleaf Sweed menus/PDPs and same-site product HTML (Wave 1: King of
+                    Prussia{' '}
+                    <code>/shop/pennsylvania/curaleaf-pa-king-of-prussia/…</code> only; content
+                    scripts path-scoped).
+                  </td>
+                </tr>
+                <tr>
+                  <td>
+                    <code>https://risecannabis.com/*</code>,{' '}
+                    <code>https://www.risecannabis.com/*</code>
+                  </td>
+                  <td>
+                    Supported retailer menus/PDPs and same-site product HTML on this host
+                    (iHeartJane-powered RISE medical menus).
+                  </td>
+                </tr>
+                <tr>
+                  <td>
+                    <code>https://beyond-hello.com/*</code>,{' '}
+                    <code>https://www.beyond-hello.com/*</code>
+                  </td>
+                  <td>
+                    Supported Beyond Hello Jane Boost menus/PDPs and same-site product HTML (Wave 1:
+                    West Chester medical-menu only; content scripts path-scoped).
+                  </td>
+                </tr>
+                <tr>
+                  <td>
+                    <code>https://dutchie.com/*</code>, <code>https://www.dutchie.com/*</code>
+                  </td>
+                  <td>
+                    Dutchie embedded-menu iframe documents for verified tenants (content scripts
+                    path-scoped to <code>/embedded-menu/*</code>; PDP HTML fetch allowlisted per
+                    verified slug).
+                  </td>
+                </tr>
+                <tr>
+                  <td>
+                    <code>https://libertycannabis.com/*</code>,{' '}
+                    <code>https://www.libertycannabis.com/*</code>
+                  </td>
+                  <td>
+                    Liberty Cannabis shop entry pages that host the Dutchie embed for Norristown
+                    (thin parent shell).
+                  </td>
+                </tr>
+                <tr>
+                  <td>
+                    <code>https://trulieve.com/*</code>, <code>https://www.trulieve.com/*</code>
+                  </td>
+                  <td>
+                    Trulieve shopd menus/PDPs under <code>/shopd/*</code> (Wave 1: Limerick PA) and
+                    the Limerick dispensary locator landing; same-site product HTML fetch allowlisted
+                    for <code>/shopd/product/…</code>.
+                  </td>
+                </tr>
+                <tr>
                   <td><code>https://cannabissage.app/*</code></td>
                   <td>
                     Primary production origin: entitlement activate/validate against the CannabisSage
@@ -139,25 +245,35 @@ export default function PrivacyPage() {
                 </tr>
                 <tr>
                   <td><code>https://cannabissage.vercel.app/*</code></td>
-                  <td>Vercel deployment fallback for the same APIs, deep links, and denylist.</td>
+                  <td>
+                    Declared as an alternate address for the same entitlement APIs, denylist JSON,
+                    and partners JSON. The extension does not use it by default: its API base is{' '}
+                    <code>https://cannabissage.app</code>, and requests go to another base only if{' '}
+                    <code>csi_api_base</code> is set to it.
+                  </td>
                 </tr>
                 <tr>
                   <td>Optional <code>https://*.vercel.app/*</code></td>
-                  <td>Optional preview deployments when you grant them.</td>
+                  <td>
+                    Declared as an optional host permission for CannabisSage preview deployments. The
+                    extension never requests it at runtime (no code calls the permissions API), so it
+                    is not granted during normal use.
+                  </td>
                 </tr>
                 <tr>
                   <td><code>storage</code></td>
                   <td>
-                    Persist compare, prefs, filters, cache, denylist cache, and license entitlement
-                    on device.
+                    Persist compare, saved products and the on-device restock/deal digest, prefs,
+                    optional local taste profile, filters, cache, denylist cache, partners cache, and
+                    license entitlement on device.
                   </td>
                 </tr>
               </tbody>
             </table>
           </div>
           <p>
-            The Chrome Web Store package does not include localhost host permissions. Unpacked
-            local development can add <code>http://localhost:3000/*</code> and{' '}
+            The Chrome Web Store package does not include localhost host permissions. Unpacked local
+            development can add <code>http://localhost:3000/*</code> and{' '}
             <code>https://localhost:3000/*</code> via <code>scripts/prepare-unpacked-dev.sh</code>{' '}
             (dev overlay); that path is never used by the store pack step.
           </p>
@@ -165,11 +281,14 @@ export default function PrivacyPage() {
             <strong>Not declared:</strong> <code>terravidahc.com</code> (not an ecommerce catalog).
           </p>
 
-          <h2>Third parties</h2>
+          <h2>Third parties and service providers</h2>
           <ul>
             <li>
               Retailer hosts you already browse (<code>sunnyside.shop</code>,{' '}
-              <code>zenleafdispensaries.com</code>)
+              <code>zenleafdispensaries.com</code>, <code>curaleaf.com</code> Sweed menus,{' '}
+              <code>risecannabis.com</code>, <code>beyond-hello.com</code> Jane Boost menus,{' '}
+              <code>dutchie.com</code> embedded menus, <code>libertycannabis.com</code>,{' '}
+              <code>trulieve.com</code> shopd)
             </li>
             <li>
               <strong>Stripe</strong> (Checkout, Billing, Customer Portal) when you purchase or
@@ -177,6 +296,37 @@ export default function PrivacyPage() {
               <a href="https://stripe.com/privacy" rel="noopener noreferrer">
                 Stripe Privacy Policy
               </a>
+            </li>
+            <li>
+              <strong>Vercel</strong> hosts the CannabisSage website and API (
+              <code>cannabissage.app</code>), so it handles those requests, including license
+              activate/validate and the denylist and partners JSON.
+            </li>
+            <li>
+              <strong>Neon</strong> (Postgres) hosts the license database that holds license records
+              (license key, status, Stripe customer and subscription ids, period end, and checkout
+              email).
+            </li>
+          </ul>
+
+          <h2>Retention and deletion</h2>
+          <ul>
+            <li>
+              <strong>On your device:</strong> extension data stays in{' '}
+              <code>chrome.storage.local</code> until you remove it. Uninstalling the extension or
+              clearing its storage removes it, and the popup’s <strong>Delete profile</strong>{' '}
+              button wipes the taste profile.
+            </li>
+            <li>
+              <strong>On our server:</strong> CannabisSage keeps the license record (license key,
+              status, Stripe customer and subscription ids, period end, and checkout email) for as
+              long as the license exists. The website code does not delete it automatically. You can
+              ask for your license record to be deleted by opening an issue on the public repository
+              (please do not post your license key or email there; ask for a private way to follow
+              up). We do not state a deletion timeline here.
+            </li>
+            <li>
+              <strong>Stripe</strong> keeps its own payment records under its privacy policy.
             </li>
           </ul>
 

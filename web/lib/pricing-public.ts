@@ -51,7 +51,7 @@ export const FEATURE_GATES = {
   ],
   /** Pro bullets lead with money-savers: match, $/mg, cached cross-store tools. */
   proLabels: [
-    'Taste-map match on listings',
+    'Taste-profile match on listings',
     'Cached cross-store matches + store switcher (menus you already opened)',
     '$/mg and deal badges',
     'Listing filters & sort',

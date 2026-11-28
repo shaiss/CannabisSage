@@ -3,8 +3,8 @@ import { CheckoutButton } from '@/components/CheckoutButton';
 import { getPricingCatalog, FEATURE_GATES } from '@/lib/pricing-public';
 import { getVisibleSupportedPartners } from '@/lib/partners';
 
-const CHROME_STORE_SEARCH =
-  'https://chrome.google.com/webstore/search/CannabisSage';
+const CHROME_STORE_URL =
+  'https://chromewebstore.google.com/detail/cannabissage/nnpeckcecchfpjiligofcpmmmmpoofok';
 
 export default function HomePage() {
   const pricing = getPricingCatalog();
@@ -32,27 +32,26 @@ export default function HomePage() {
           <h1 className="brand-hero">Shop menus with chemistry on the page—not buried in every PDP.</h1>
           <p>
             CannabisSage surfaces retailer-published cannabinoid and terpene data while you browse.
-            Compare picks, spot value badges, and (with Pro) filter and match your taste map—without
+            Compare picks, spot value badges, and (with Pro) filter and rank by your taste profile—without
             opening ten product tabs.
           </p>
           <div className="cta-row">
             <a
               className="btn btn-primary"
-              href={CHROME_STORE_SEARCH}
+              href={CHROME_STORE_URL}
               target="_blank"
               rel="noopener noreferrer"
             >
               Get the extension
             </a>
             <CheckoutButton
-              label="Try Pro — launch promo"
+              label="Try Pro"
               className="btn btn-ghost"
               defaultInterval="year"
             />
           </div>
           <p className="hero-footnote muted-on-dark">
-            Chrome Web Store listing coming soon — search link above until publish. Already subscribed?{' '}
-            <a href="/account">Activate your key</a> in the popup.
+            Already subscribed? <a href="/account">Activate your key</a> in the popup.
           </p>
         </div>
       </section>
@@ -143,22 +142,24 @@ export default function HomePage() {
       <section className="section" id="why-pro">
         <h2>Why shoppers upgrade to Pro</h2>
         <p>
-          Pro money-savers first: match what you like, cover more of the stores you shop, and spot
-          $/mg value—not fluff.
+          Pro money-savers first: rank menus by the terpenes you like, see close matches from other
+          supported menus you have browsed, and spot $/mg value—not fluff.
         </p>
         <div className="why-grid">
           <article className="why-card">
             <h3>Match what you will pick</h3>
             <p>
-              Taste-map match scores listings against terpene weights you set on your device. Free
-              still gives hover tooltips, badges, compare, and PDP panels on supported menus.
+              Taste-profile match ranks listings by which of your preferred terpenes they share, using
+              preferences you set on your device. Free still gives hover tooltips, badges, compare,
+              and PDP panels on every supported menu.
             </p>
           </article>
           <article className="why-card">
-            <h3>Across stores you shop</h3>
+            <h3>Close matches elsewhere</h3>
             <p>
-              Pro extends chem badges across more supported dispensary menus—so insights travel with
-              you, not just one site.
+              Free and Pro both work on every supported menu. Pro adds close matches from other
+              supported menus you have already browsed, so a good pick can follow you from one
+              menu to the next.
             </p>
           </article>
           <article className="why-card">
@@ -212,40 +213,18 @@ export default function HomePage() {
       </section>
 
       <section className="section" id="pricing">
-        <h2>Launch pricing</h2>
+        <h2>Pricing</h2>
         <div className="price-card price-card-wide">
-          {pricing.promo ? (
-            <>
-              <div className="price-duo">
-                <div>
-                  <span className="price-duo-label">Annual promo</span>
-                  <div className="amount">{pricing.promoPlans.year.label}</div>
-                </div>
-                <div>
-                  <span className="price-duo-label">Monthly promo</span>
-                  <div className="amount amount-sm">{pricing.promoPlans.month.label}</div>
-                </div>
-              </div>
-              <span className="promo">
-                Launch promo through {pricing.promoEndsAt} ({pricing.promoHeadline}).{' '}
-                <strong>{pricing.fomoLine}</strong> after the window.
-              </span>
-            </>
-          ) : (
-            <>
-              <div className="price-duo">
-                <div>
-                  <span className="price-duo-label">Annual</span>
-                  <div className="amount">{pricing.regularPlans.year.label}</div>
-                </div>
-                <div>
-                  <span className="price-duo-label">Monthly</span>
-                  <div className="amount amount-sm">{pricing.regularPlans.month.label}</div>
-                </div>
-              </div>
-              <span className="muted">Launch promo ended {pricing.promoEndsAt}. Standard pricing applies.</span>
-            </>
-          )}
+          <div className="price-duo">
+            <div>
+              <span className="price-duo-label">Annual</span>
+              <div className="amount">{pricing.regularPlans.year.label}</div>
+            </div>
+            <div>
+              <span className="price-duo-label">Monthly</span>
+              <div className="amount amount-sm">{pricing.regularPlans.month.label}</div>
+            </div>
+          </div>
           <p className="muted" style={{ marginTop: '0.75rem' }}>
             Subscriptions on cannabissage.app (Stripe-hosted checkout). Cancel anytime in the Stripe
             Customer Portal.
@@ -261,8 +240,8 @@ export default function HomePage() {
             <CheckoutButton
               label="Subscribe with Stripe Checkout"
               showPlanPicker
-              promoYearLabel={pricing.promo ? pricing.promoPlans.year.label : pricing.regularPlans.year.label}
-              promoMonthLabel={pricing.promo ? pricing.promoPlans.month.label : pricing.regularPlans.month.label}
+              promoYearLabel={pricing.regularPlans.year.label}
+              promoMonthLabel={pricing.regularPlans.month.label}
             />
             <a className="btn btn-outline" href="/account">
               I have a key — activate

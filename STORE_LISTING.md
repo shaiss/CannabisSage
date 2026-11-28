@@ -14,7 +14,7 @@ Use this copy when submitting **v1.3+** to the Chrome Web Store. Keep claims fac
 
 ## Release notes (v1.3.32)
 
-Local taste profile schema v2 with a one-time on-device migration, watched stores, trip budget range, and local JSON export/import with a confirm step. No new permissions and no network changes.
+Local taste profile schema v2 with a one-time on-device migration, watched stores, optional trip budget limit, and local JSON export/import with a confirm step. No new permissions and no network changes.
 
 ## Release notes (v1.3.31)
 

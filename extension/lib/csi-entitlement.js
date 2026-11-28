@@ -2,7 +2,11 @@
  * Entitlement — license activate/validate against CannabisSage web API.
  * No card collection in the extension; upgrade deep-links to Stripe Checkout on the site.
  */
-(function (global) {
+(/**
+ * License storage and Pro checks shared by the popup and the service worker.
+ * @param {typeof globalThis} global Realm that holds `CSI`.
+ */
+function (global) {
   'use strict';
   const CSI = global.CSI;
   if (!CSI) throw new Error('CSI core missing');
@@ -36,8 +40,20 @@
     return cachedConfig;
   }
 
+  /**
+   * Return the cached entitlement, loading chrome.storage when the cache is empty.
+   * @returns {Promise<object|null>}
+   */
   async function readStored() {
     if (cachedEntitlement) return cachedEntitlement;
+    return reloadStored();
+  }
+
+  /**
+   * Always re-read chrome.storage. The in-memory cache is per JS context.
+   * @returns {Promise<object|null>}
+   */
+  async function reloadStored() {
     try {
       const data = await chrome.storage.local.get([STORAGE_KEY]);
       cachedEntitlement = data[STORAGE_KEY] || null;
@@ -57,12 +73,20 @@
     await chrome.storage.local.remove([STORAGE_KEY]);
   }
 
+  /**
+   * Pro when active and not expired. Missing/empty expiresAt is lifetime (kept).
+   * Fail closed: a present but non-string or unparseable expiresAt is expired.
+   * @param {object|null|undefined} rec
+   * @param {number} [now]
+   * @returns {boolean}
+   */
   function isProFromRecord(rec, now = Date.now()) {
     if (!rec || !rec.active) return false;
-    if (rec.expiresAt) {
-      const t = Date.parse(rec.expiresAt);
-      if (!Number.isNaN(t) && t < now) return false;
-    }
+    const exp = rec.expiresAt;
+    if (exp == null || exp === '') return true;
+    if (typeof exp !== 'string') return false;
+    const t = Date.parse(exp);
+    if (Number.isNaN(t) || t < now) return false;
     return true;
   }
 
@@ -70,8 +94,13 @@
     return isProFromRecord(cachedEntitlement);
   }
 
+  /**
+   * Reload the stored license and report whether it is Pro.
+   * Saved-digest commit uses this so a license written in another context is visible.
+   * @returns {Promise<boolean>}
+   */
   async function refreshIsPro() {
-    await readStored();
+    await reloadStored();
     return isPro();
   }
 
@@ -144,9 +173,10 @@
   async function openManage() {
     const config = await loadConfig();
     const rec = await readStored();
-    // Prefer site account page (portal needs server session with license)
+    // Hand the key in the URL fragment so it never hits server/CDN/Referer/logs.
+    // The account page reads location.hash client-side, then clears it.
     const url = rec?.licenseKey
-      ? `${config.accountUrl}?key=${encodeURIComponent(rec.licenseKey)}`
+      ? `${config.accountUrl}#key=${encodeURIComponent(rec.licenseKey)}`
       : config.accountUrl;
     chrome.tabs?.create?.({ url }) || window.open(url, '_blank');
   }
@@ -161,6 +191,7 @@
     writeStored,
     clearStored,
     isPro,
+    isProFromRecord,
     refreshIsPro,
     activate,
     validateRemote,

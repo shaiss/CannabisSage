@@ -6,7 +6,67 @@
  * never remote code. Adapters stay in-package.
  */
 
-importScripts('lib/csi-packaged-paths.js');
+importScripts(
+  'lib/csi-packaged-paths.js',
+  'lib/csi-core.js',
+  'adapters/interface.js',
+  'adapters/sunnyside.js',
+  'adapters/zenleaf.js',
+  'adapters/terravida.js',
+  'adapters/curaleaf.js',
+  'adapters/iheartjane.js',
+  'adapters/dutchie.js',
+  'adapters/shopd.js',
+  'adapters/registry.js',
+  'lib/csi-profile.js',
+  'lib/csi-entitlement.js',
+  'lib/csi-features.js',
+  'lib/csi-digest.js',
+  'lib/csi-storage.js'
+);
+
+/**
+ * Saved-watch writes from content scripts and the popup run here.
+ * Modules are imported at worker startup. MV3 rejects importScripts() later.
+ */
+function ensureSavedWatchModules() {
+  if (
+    !self.CSI?.storage?.toggleSavedItem ||
+    !self.CSI?.digest?.FEATURE_ID ||
+    typeof self.CSI?.features?.can !== 'function' ||
+    typeof self.CSI?.entitlement?.refreshIsPro !== 'function'
+  ) {
+    throw new Error('saved watch modules missing');
+  }
+}
+
+/**
+ * Taste-profile mutations from content scripts and the popup run here so one
+ * serialized writer owns csi_taste_profile across heaps.
+ */
+function ensureTasteProfileModules() {
+  if (
+    !self.CSI?.storage?.saveTasteProfile ||
+    !self.CSI?.storage?.deleteTasteProfile ||
+    !self.CSI?.storage?.importTasteProfile ||
+    !self.CSI?.storage?.setBoughtBeforeFlag ||
+    !self.CSI?.storage?.migrateTasteProfileWrite ||
+    !self.CSI?.profile?.normalize
+  ) {
+    throw new Error('taste profile modules missing');
+  }
+}
+
+/**
+ * Pro for a saved digest is the stored license, same gate as the popup
+ * (CSI.features.can(savedItemDigest) after CSI.entitlement.refreshIsPro).
+ * Message payload isPro is not an input.
+ * @returns {Promise<boolean>}
+ */
+async function savedDigestIsProFromLicense() {
+  await self.CSI.entitlement.refreshIsPro();
+  return self.CSI.features.can(self.CSI.digest.FEATURE_ID) === true;
+}
 
 /** Exact packaged paths content scripts may request (no page-origin WAR). */
 const PACKAGED_RESOURCE_ALLOWLIST = self.CSI_PACKAGED_RESOURCE_ALLOWLIST;
@@ -405,7 +465,15 @@ chrome.runtime.onStartup?.addListener?.(() => {
   getPartnersRecord(true).catch(() => {});
 });
 
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+chrome.runtime.onMessage.addListener(
+  /**
+   * Route same-extension messages, including saved-watch writes.
+   * @param {object} message
+   * @param {chrome.runtime.MessageSender} sender
+   * @param {function} sendResponse
+   * @returns {boolean|undefined} True when the reply is sent asynchronously.
+   */
+  (message, sender, sendResponse) => {
   if (!message || !message.type) return false;
 
   if (message.type === 'CSI_DENYLIST_CHECK') {
@@ -505,6 +573,111 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         });
       }
     })();
+    return true;
+  }
+
+  if (message.type === 'CSI_SAVED_WATCH') {
+    if (!sender || sender.id !== chrome.runtime.id) {
+      sendResponse({ ok: false, error: 'Blocked: unauthorized sender.' });
+      return false;
+    }
+    (/**
+     * Run a CSI_SAVED_WATCH op. Commit derives Pro from the stored license
+     * via CSI.entitlement.refreshIsPro and CSI.features.can, and ignores any payload isPro.
+     * @returns {Promise<void>}
+     */
+    async () => {
+      try {
+        ensureSavedWatchModules();
+        const payload = message.payload || {};
+        let result;
+        if (message.op === 'toggle') result = await self.CSI.storage.toggleSavedItem(payload);
+        else if (message.op === 'remove') result = await self.CSI.storage.removeSavedItem(payload.url);
+        else if (message.op === 'record') {
+          result = await self.CSI.storage.recordSavedObservation(payload.url, payload.observation);
+        } else if (message.op === 'commit') {
+          const isPro = await savedDigestIsProFromLicense();
+          result = await self.CSI.storage.commitSavedDigest(payload.now, { isPro });
+        } else result = { ok: false, error: 'unknown watch op' };
+        sendResponse(result);
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: err && err.message ? err.message : 'watch update failed'
+        });
+      }
+    })();
+    return true;
+  }
+
+  if (message.type === 'CSI_TASTE_PROFILE') {
+    if (!sender || sender.id !== chrome.runtime.id) {
+      sendResponse({ ok: false, error: 'Blocked: unauthorized sender.' });
+      return false;
+    }
+    // Content scripts (sender.tab set) may only flag bought-before or run the
+    // one-time v1→v2 migrateWrite. Save / delete / import stay extension-page only.
+    const contentSafeOps = message.op === 'boughtBefore' || message.op === 'migrateWrite';
+    if (sender.tab && !contentSafeOps) {
+      sendResponse({
+        ok: false,
+        error: 'Blocked: content script cannot mutate profile this way.'
+      });
+      return false;
+    }
+    (/**
+     * Run a CSI_TASTE_PROFILE mutation on the worker's single writer queue.
+     * @returns {Promise<void>}
+     */
+    async () => {
+      try {
+        ensureTasteProfileModules();
+        const payload = message.payload || {};
+        let result;
+        if (message.op === 'save') result = await self.CSI.storage.saveTasteProfile(payload.raw);
+        else if (message.op === 'delete') result = await self.CSI.storage.deleteTasteProfile();
+        else if (message.op === 'import') {
+          result = await self.CSI.storage.importTasteProfile(payload.raw, payload.opts);
+        } else if (message.op === 'boughtBefore') {
+          result = await self.CSI.storage.setBoughtBeforeFlag(payload.url, payload.flag);
+        } else if (message.op === 'migrateWrite') {
+          const value = payload.value;
+          if (value == null || typeof value !== 'object' || Array.isArray(value)) {
+            result = { ok: false, error: 'invalid migration payload' };
+          } else {
+            result = await self.CSI.storage.migrateTasteProfileWrite(value);
+          }
+        } else result = { ok: false, error: 'unknown profile op' };
+        sendResponse(result);
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: err && err.message ? err.message : 'profile update failed'
+        });
+      }
+    })();
+    return true;
+  }
+
+  if (message.type === 'CSI_SET_DIGEST_BADGE') {
+    if (!sender || sender.id !== chrome.runtime.id) {
+      sendResponse({ ok: false, error: 'Blocked: unauthorized sender.' });
+      return false;
+    }
+    const count = Number(message.count);
+    const text = Number.isFinite(count) && count > 0 ? (count > 9 ? '9+' : String(Math.floor(count))) : '';
+    const done = () => sendResponse({ ok: true, text });
+    try {
+      chrome.action.setBadgeBackgroundColor({ color: '#FF6B35' }, () => {
+        void chrome.runtime.lastError;
+        chrome.action.setBadgeText({ text }, () => {
+          void chrome.runtime.lastError;
+          done();
+        });
+      });
+    } catch {
+      done();
+    }
     return true;
   }
 

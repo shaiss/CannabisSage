@@ -601,6 +601,80 @@ assert(
 );
 assert(dutchieParsed.onSale === true, 'dutchie sale from % off');
 
+// Menu-home carousels (Liberty shop embed, 2026-10): price is on the wrapper,
+// not the card-link anchor. Anchors alone fail isLikelyProductCard.
+{
+  const carouselLink = {
+    getAttribute: (n) =>
+      n === 'href' ? '/embedded-menu/liberty-norristown/product/mule-fuel-1g' : n === 'data-testid' ? 'card-link' : null,
+    href: 'https://dutchie.com/embedded-menu/liberty-norristown/product/mule-fuel-1g',
+    matches: () => false,
+    closest(sel) {
+      return String(sel).includes('carousel-product-card') ? carouselCard : null;
+    },
+    querySelector: () => null,
+    textContent: 'Mule Fuel | 1g Strane Indica THC: 87.39% TERPS: 6.48%'
+  };
+  const carouselCard = {
+    getAttribute: (n) => (n === 'data-testid' ? 'carousel-product-card' : null),
+    matches: (sel) => String(sel).includes('carousel-product-card'),
+    closest(sel) {
+      return String(sel).includes('carousel-product-card') ? this : null;
+    },
+    querySelector(sel) {
+      return String(sel).includes('/product/') ? carouselLink : null;
+    },
+    textContent: 'Mule Fuel | 1g THC: 87.39% TERPS: 6.48% $31.50 $45.00 30% off'
+  };
+  const gridCard = {
+    getAttribute: (n) => (n === 'data-testid' ? 'product-list-item' : null),
+    matches: (sel) => String(sel).includes('product-list-item'),
+    closest(sel) {
+      return String(sel).includes('product-list-item') ? this : null;
+    },
+    querySelector: () => null,
+    textContent: 'THC: 30% $26.00'
+  };
+  const prevDoc = sandbox.document;
+  sandbox.document = {
+    querySelectorAll(sel) {
+      const s = String(sel);
+      if (s.includes('product-list-item') && s.includes('carousel-product-card')) return [gridCard, carouselCard];
+      if (s.includes('carousel-product-card')) return [carouselCard];
+      if (s.includes('product-list-item')) return [];
+      if (s.includes('/embedded-menu/') && s.includes('/product/')) return [carouselLink];
+      return [];
+    },
+    querySelector: () => null,
+    body: null
+  };
+  const homeCards = CSI.adapters.dutchie.findProductCards();
+  assert(homeCards.length === 1 && homeCards[0] === carouselCard, 'dutchie homepage carousel uses wrapper not anchor');
+  assert(CSI.adapters.dutchie.isLikelyProductCard(carouselCard), 'carousel wrapper is a product card');
+  assert(
+    CSI.adapters.dutchie.cardHost(carouselLink) === carouselCard,
+    'cardHost climbs to carousel-product-card'
+  );
+  assert(
+    CSI.adapters.dutchie.resolveProductUrlFromDom(carouselCard) ===
+      'https://dutchie.com/embedded-menu/liberty-norristown/product/mule-fuel-1g',
+    'carousel card resolves embed PDP url'
+  );
+  sandbox.document = {
+    querySelectorAll(sel) {
+      const s = String(sel);
+      if (s.includes('product-list-item')) return [gridCard];
+      if (s.includes('carousel-product-card')) return [];
+      return [];
+    },
+    querySelector: () => null,
+    body: null
+  };
+  const gridCards = CSI.adapters.dutchie.findProductCards();
+  assert(gridCards.length === 1 && gridCards[0] === gridCard, 'dutchie grid still uses product-list-item');
+  sandbox.document = prevDoc;
+}
+
 const dutchiePdpHtml = `
 <html><body>
 <span data-testid="info-chip"><b>THC:</b> 32.09%</span>
@@ -1379,29 +1453,29 @@ assert(
 
 // Manifest hosts
 const manifest = JSON.parse(fs.readFileSync(path.join(ext, 'manifest.json'), 'utf8'));
-assert(manifest.version === '1.3.30', 'version bump');
+assert(manifest.version === '1.3.32', 'version bump');
 {
   const listingMd = fs.readFileSync(path.join(root, 'STORE_LISTING.md'), 'utf8');
   const notesMatch = listingMd.match(
-    /## Release notes \(v1\.3\.30\)\s*\n\n([\s\S]*?)\n\n## Release notes/
+    /## Release notes \(v1\.3\.32\)\s*\n\n([\s\S]*?)\n\n## Release notes/
   );
-  assert(notesMatch, 'STORE_LISTING has v1.3.30 release notes');
+  assert(notesMatch, 'STORE_LISTING has v1.3.32 release notes');
   const notes = notesMatch[1];
   assert(
     !/sunnyside|zen\s*leaf|zenleaf|terravida|rise|beyond\s*hello|iheartjane|dutchie|liberty|trulieve|shopd|curaleaf/i.test(
       notes
     ),
-    'v1.3.30 public notes have no store names'
+    'v1.3.32 public notes have no store names'
   );
   assert(
     !/\b(medical|effects?|cure|cures|treat|treats|treatment|relief|pain|anxiety|euphoria)\b/i.test(
       notes
     ),
-    'v1.3.30 public notes have no medical claims'
+    'v1.3.32 public notes have no medical claims'
   );
   assert(
-    /packaged|allowlist|popup/i.test(notes),
-    'notes mention packaged assets / allowlist / popup fix'
+    /profile|schema|import|export|migrat/i.test(notes),
+    'notes mention the profile schema / import work'
   );
 }
 
@@ -1535,7 +1609,7 @@ assert(
     'shared packaged-path allowlist lists JSON + content.css'
   );
   assert(
-    /importScripts\(\s*['"]lib\/csi-packaged-paths\.js['"]\s*\)/.test(bgSrcPackaged),
+    /importScripts\([^)]*['"]lib\/csi-packaged-paths\.js['"]\s*[,)]/.test(bgSrcPackaged),
     'SW importScripts shared packaged-path allowlist'
   );
   assert(
@@ -1652,7 +1726,7 @@ assert(
 
 // What CannabisSage adds chip (v1.3.7) — listing chrome + PDP header, not per-card
 loadScripts(['lib/csi-ui.js'], sandbox);
-assert(CSI.VERSION === '1.3.30', 'core version 1.3.30');
+assert(CSI.VERSION === '1.3.32', 'core version 1.3.32');
 const adds = CSI.ui.WHAT_SAGE_ADDS;
 const addsCopy = `${adds.summary} ${adds.detail}`;
 assert(/chem badges/i.test(addsCopy) && /compare/i.test(addsCopy), 'chip mentions badges and compare');
@@ -2351,9 +2425,10 @@ assert(
   'landing Roadmap Now copy includes cross-store match, local profile, and Pro picks'
 );
 assert(
-  landingSrc.includes('Restock and deal alerts') &&
+  landingSrc.includes('once-a-day restock and deal digest') &&
+    landingSrc.includes('listed batch chemistry shifts') &&
     !landingSrc.includes('Picks that match that profile across nearby supported menus, and restock'),
-  'landing Roadmap Next copy is restock/deal alerts after picks shipped'
+  'landing Roadmap Now includes the digest; Next is batch chemistry and menu age'
 );
 assert(
   landingSrc.includes('Ask Sage, a chat guide that') &&

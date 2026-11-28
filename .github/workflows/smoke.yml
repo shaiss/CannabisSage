@@ -25,6 +25,13 @@ jobs:
         with:
           # Match CWS publish / @types/node ^22 in web/
           node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      # scripts/smoke-license-handoff.mjs loads typescript from web/node_modules.
+      - name: Install web dependencies
+        working-directory: web
+        run: npm ci
 
       - name: Run smoke scripts
         run: |

@@ -6,7 +6,7 @@
 import fs from 'fs';
 import path from 'path';
 import vm from 'vm';
-import { execFileSync } from 'child_process';
+import { execFileSync, spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -2618,32 +2618,51 @@ assert(
     ]),
   'host permissions include Curaleaf + RISE + Beyond Hello + Dutchie + Liberty + Trulieve + prior retailers + API hosts'
 );
-function collectManifestMatches(m) {
-  const out = [];
-  for (const cs of m.content_scripts || []) {
-    out.push(...(cs.matches || []));
-  }
-  const connectable = m.externally_connectable || {};
-  if (connectable && typeof connectable === 'object') {
-    out.push(...(connectable.matches || []));
-  }
-  return out;
+const loopbackChecker = path.join(root, 'scripts/lib/loopback_manifest.py');
+function checkManifestLoopback(manifestObj) {
+  const result = spawnSync(
+    'python3',
+    [loopbackChecker, '--manifest', '-', '--json'],
+    { input: JSON.stringify(manifestObj), encoding: 'utf8' }
+  );
+  if (result.error) throw result.error;
+  const parsed = JSON.parse(result.stdout || '{}');
+  return {
+    ok: result.status === 0 && parsed.ok === true,
+    status: result.status,
+    errors: parsed.errors || [],
+    stderr: result.stderr || ''
+  };
 }
-function hasLoopbackHost(value) {
-  return /localhost|127\.0\.0\.1/i.test(value);
+function injectLoopback(base, field, pattern) {
+  const next = JSON.parse(JSON.stringify(base));
+  if (field === 'host_permissions') {
+    next.host_permissions = [...(next.host_permissions || []), pattern];
+  } else if (field === 'optional_host_permissions') {
+    next.optional_host_permissions = [...(next.optional_host_permissions || []), pattern];
+  } else if (field === 'content_scripts.matches') {
+    const scripts = next.content_scripts && next.content_scripts.length
+      ? next.content_scripts
+      : [{ matches: [] }];
+    scripts[0] = { ...scripts[0], matches: [...(scripts[0].matches || []), pattern] };
+    next.content_scripts = scripts;
+  } else if (field === 'externally_connectable.matches') {
+    const connectable =
+      next.externally_connectable && typeof next.externally_connectable === 'object'
+        ? next.externally_connectable
+        : {};
+    next.externally_connectable = {
+      ...connectable,
+      matches: [...(connectable.matches || []), pattern]
+    };
+  } else {
+    throw new Error(`unknown field ${field}`);
+  }
+  return next;
 }
-assert(
-  !manifest.host_permissions.some(hasLoopbackHost),
-  'published manifest host_permissions have no localhost'
-);
-assert(
-  !(manifest.optional_host_permissions || []).some(hasLoopbackHost),
-  'published manifest optional_host_permissions have no localhost'
-);
-assert(
-  !collectManifestMatches(manifest).some(hasLoopbackHost),
-  'published manifest content_scripts/externally_connectable have no localhost'
-);
+
+const publishedLoopback = checkManifestLoopback(manifest);
+assert(publishedLoopback.ok, 'published 18-host manifest has no loopback hosts');
 
 execFileSync('bash', [path.join(root, 'scripts/pack-extension.sh')], {
   cwd: root,
@@ -2658,14 +2677,64 @@ assert(
   JSON.stringify(packedManifest.host_permissions) === JSON.stringify(manifest.host_permissions),
   'packed zip host_permissions match the published manifest'
 );
-assert(
-  !packedManifest.host_permissions.some(hasLoopbackHost),
-  'packed manifest.json host_permissions have no localhost'
+const packedLoopback = spawnSync(
+  'python3',
+  [loopbackChecker, '--zip', packedZip, '--json'],
+  { encoding: 'utf8' }
 );
+assert(!packedLoopback.error, 'loopback zip check ran');
+const packedLoopbackResult = JSON.parse(packedLoopback.stdout || '{}');
 assert(
-  !collectManifestMatches(packedManifest).some(hasLoopbackHost),
-  'packed manifest.json content_scripts/externally_connectable have no localhost'
+  packedLoopback.status === 0 && packedLoopbackResult.ok === true,
+  'packed manifest.json has no loopback hosts'
 );
+
+// Pack script must use the shared checker (same predicate the cases below exercise).
+assert(
+  fs.readFileSync(path.join(root, 'scripts/pack-extension.sh'), 'utf8').includes(
+    'scripts/lib/loopback_manifest.py'
+  ),
+  'pack-extension.sh invokes the shared loopback checker'
+);
+
+const loopbackPatterns = [
+  'http://localhost:3000/*',
+  'https://localhost:3000/*',
+  'HTTPS://LOCALHOST:3000/*',
+  'http://foo.localhost/*',
+  'http://bar.foo.localhost:3000/*',
+  'http://127.0.0.1:3000/*',
+  'http://127.0.0.2/*',
+  'http://127.255.255.255/*',
+  'http://0.0.0.0:3000/*',
+  'http://[::1]:3000/*',
+  'http://::1/*',
+  'https://[0:0:0:0:0:0:0:1]/*'
+];
+const loopbackFields = [
+  'host_permissions',
+  'optional_host_permissions',
+  'content_scripts.matches',
+  'externally_connectable.matches'
+];
+for (const field of loopbackFields) {
+  for (const pattern of loopbackPatterns) {
+    const injected = checkManifestLoopback(injectLoopback(manifest, field, pattern));
+    assert(
+      !injected.ok && injected.errors.length > 0,
+      `${pattern} in ${field} must fail the loopback check`
+    );
+  }
+}
+const allowedControl = checkManifestLoopback({
+  ...manifest,
+  host_permissions: [
+    ...(manifest.host_permissions || []),
+    'https://example.com/127.0.0.1/*',
+    'https://notlocalhost.com/*'
+  ]
+});
+assert(allowedControl.ok, 'path or hostname lookalikes are not treated as loopback');
 assert(
   (manifest.content_scripts || []).some(
     (cs) => (cs.world === 'ISOLATED' || !cs.world) && (cs.js || []).includes('adapters/iheartjane.js')

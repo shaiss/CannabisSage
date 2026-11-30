@@ -10,6 +10,7 @@ Use this copy when submitting **v1.3+** to the Chrome Web Store. Keep claims fac
 | **Version** | 1.3.32 |
 | **Category** | Shopping (or Productivity) |
 | **Language** | English |
+| **Support email** | support@cannabissage.app |
 | **Single purpose** | Surface cannabinoid/terpene details on supported dispensary listings and product pages; compare and optionally unlock Pro tools (filters, taste-map, multi-store) after website Stripe Checkout. |
 
 ## Release notes (v1.3.32)

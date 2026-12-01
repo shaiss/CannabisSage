@@ -343,8 +343,16 @@ const idxB = urls.indexOf(flowerB);
 assert(idxA >= 0 && idxB >= 0, 'both chem candidates present');
 assert(idxA < idxB, 'higher chem match ranks first');
 assert(
-  ranked.picks[idxA].reasons.some((r) => /Limonene|Chem match|Re-buy|re-buy/i.test(r)),
+  ranked.picks[idxA].reasons.some((r) => /Limonene|Re-buy|re-buy/i.test(r)),
   'pick explains chem / rebuy reasons'
+);
+assert(
+  ranked.picks.every((pick) => (pick.reasons || []).every((r) => !/\bmatch\b[^\d]{0,12}\d+\s*%/i.test(r))),
+  'no pick reason renders a match percent'
+);
+assert(
+  ranked.picks.every((pick) => (pick.reasons || []).every((r) => !/chem match/i.test(r))),
+  'no pick reason prints a chem-match score'
 );
 
 function boostFlower(url, name, limonenePct, extra = {}) {

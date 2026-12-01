@@ -2163,6 +2163,175 @@ assert(
 );
 delete sandbox.CSI.features;
 
+// Product rule: a taste-map match is explained in plain words, never shown as a percent.
+{
+  const matchProduct = {
+    cannabinoids: { THC: 24 },
+    terpenes: [
+      { name: 'Limonene', percentage: 0.55 },
+      { name: 'Myrcene', percentage: 0.2 },
+      { name: 'Pinene', percentage: 0.1 }
+    ],
+    matchScore: 0.51
+  };
+  const matchMap = {
+    preferredTerpenes: { Limonene: 0.95, 'Beta-Myrcene': 0.4, Linalool: 0.8 },
+    avoidTerpenes: [],
+    minMatchScore: 0.2,
+    preferHighTotalTerps: false
+  };
+  const noPct = (label, html) => {
+    const text = String(html).replace(/<[^>]*>/g, ' ');
+    assert(!/\d\s*%/.test(text), `${label}: no percent in the rendered text (${text.trim()})`);
+    assert(!/match[^<>"]{0,40}\d+\s*%|\d+\s*%[^<>"]{0,40}match/i.test(String(html)), `${label}: no match percent in markup`);
+  };
+  assert(
+    CSI.ui.describeTasteMatch(matchProduct, matchMap) === 'Shares your preferred terpenes: Limonene, Beta-Myrcene',
+    'reason names the shared preferred terpenes, most listed first'
+  );
+  assert(CSI.ui.describeTasteMatch(matchProduct, { preferredTerpenes: { Linalool: 1 } }) === '', 'no shared terpene, no reason');
+  assert(
+    !/medical|effect|relief|relax|calm|sleep|pain|anxiety|euphoria/i.test(CSI.ui.describeTasteMatch(matchProduct, matchMap)),
+    'reason carries no medical or effect claims'
+  );
+
+  sandbox.CSI.features = { can: (id) => id === 'tasteMap' };
+  const matchChips = CSI.ui
+    .buildListingBadgeChips({ product: matchProduct, status: 'ok', tasteMap: matchMap })
+    .join('');
+  assert(matchChips.includes('csi-badge-match'), 'listing renders the Map match badge');
+  assert(
+    matchChips.includes('title="Shares your preferred terpenes: Limonene, Beta-Myrcene"'),
+    'badge tooltip is the plain-words reason'
+  );
+  noPct('listing badge', matchChips.replace(/csi-badge-thc">[^<]*%</g, 'csi-badge-thc"><'));
+  assert(!/title="[^"]*%/.test(matchChips), 'badge title has no percent');
+  const matchTip = CSI.ui.buildTooltipContent(matchProduct, { matchScore: 0.51, tasteMap: matchMap });
+  assert(matchTip.includes('Why it matches:') && matchTip.includes('Limonene, Beta-Myrcene'), 'hover tooltip gives the reason');
+  assert(!/Taste-map match:/.test(matchTip), 'hover tooltip no longer prints a match score');
+  assert(!/match[^<]*\d+\s*%|<\/strong>[^<]*\d+\s*%[^<]*$/i.test(matchTip.split('Why it matches:')[1] || ''), 'hover reason has no percent');
+  const matchPanel = CSI.ui.buildPreferenceMatchPanel(matchProduct, matchMap);
+  assert(matchPanel.includes('Preference match') && matchPanel.includes('Shares your preferred terpenes'), 'PDP panel gives the reason');
+  assert(!/Preference match\s*\d/.test(matchPanel.replace(/<[^>]*>/g, ' ')), 'PDP chip carries no number');
+  assert(!/csi-badge-match">[^<]*%/.test(matchPanel), 'PDP chip carries no percent');
+  delete sandbox.CSI.features;
+
+  // Compare exports carry the plain-words terpene names, never the match score.
+  const exportProducts = [{ name: 'A', url: 'https://example.test/a', ...matchProduct }, { name: 'B', url: 'https://example.test/b', terpenes: [{ name: 'Pinene', percentage: 0.1 }], matchScore: 0.4 }];
+  const exportCsv = CSI.ui.exportCompareCsv(exportProducts, matchMap);
+  const exportHeader = exportCsv.split('\n')[0].split(',');
+  assert(!exportHeader.some((h) => /match_?score/i.test(h)), 'csv export has no match_score column');
+  assert(exportHeader.includes('shared_preferred_terpenes'), 'csv export has the shared terpenes column');
+  const exportRows = exportCsv.split('\n');
+  assert(exportRows[1].includes('"Limonene, Beta-Myrcene"'), 'csv row holds the same names the reason shows');
+  assert(exportRows[2].split(',').length === exportHeader.length && !/Pinene/.test(exportRows[2].split(',')[7]), 'csv shared column is empty when none are shared');
+  const exportJson = JSON.parse(CSI.ui.exportCompareJson(exportProducts, matchMap));
+  assert(exportJson.every((row) => !('matchScore' in row) && !('match_score' in row)), 'json export has no match score key');
+  assert(exportJson[0].sharedPreferredTerpenes === 'Limonene, Beta-Myrcene', 'json field holds the same names the reason shows');
+  assert(exportJson[1].sharedPreferredTerpenes === '', 'json field is empty when none are shared');
+  assert(!/match_?score/i.test(CSI.ui.exportCompareCsv(exportProducts, matchMap) + CSI.ui.exportCompareJson(exportProducts, matchMap)), 'no match score key anywhere in either export');
+
+  // Prefs change while the compare sidebar is open (no re-render): exports must match the table.
+  {
+    const makeEl = (tag) => {
+      const el = {
+        tag,
+        children: [],
+        style: {},
+        _text: '',
+        _html: '',
+        _q: {},
+        _on: {},
+        classList: { add() {}, remove() {}, contains: () => false },
+        setAttribute() {},
+        appendChild(c) {
+          this.children.push(c);
+          return c;
+        },
+        addEventListener(type, fn) {
+          this._on[type] = fn;
+        },
+        querySelector(sel) {
+          return (this._q[sel] ||= makeEl('q'));
+        },
+        querySelectorAll: () => [],
+        remove() {},
+        insertAdjacentHTML() {}
+      };
+      Object.defineProperty(el, 'textContent', { get: () => el._text, set: (v) => (el._text = String(v)) });
+      Object.defineProperty(el, 'innerHTML', { get: () => el._html, set: (v) => (el._html = String(v)) });
+      return el;
+    };
+    const tableCells = (root, label) => {
+      let found = null;
+      const walk = (n) => {
+        if (found || !n) return;
+        if (n.tag === 'tr' && n.children[0] && n.children[0]._text === label) {
+          found = n.children.slice(1).map((c) => c._text);
+          return;
+        }
+        (n.children || []).forEach(walk);
+      };
+      walk(root);
+      return found;
+    };
+    const copied = [];
+    const prevDocCompare = sandbox.document;
+    const prevNav = sandbox.navigator;
+    const prevTimeout = sandbox.setTimeout;
+    sandbox.setTimeout = () => 0; // swallow the button-label reset timers
+    const prevFetch = sandbox.CSI.fetchProductDetails;
+    const bodyEl = makeEl('body');
+    sandbox.document = { body: bodyEl, createElement: makeEl, querySelectorAll: () => [], querySelector: () => null };
+    sandbox.navigator = { clipboard: { writeText: async (t) => void copied.push(t) } };
+    sandbox.CSI.features = { can: () => true };
+    const oldMap = matchMap;
+    const newMap = { preferredTerpenes: { Pinene: 1 }, avoidTerpenes: [], minMatchScore: 0, preferHighTotalTerps: false };
+    const live = { tasteMap: oldMap };
+    const pick = { name: 'A', url: 'https://example.test/a', status: 'ok', cannabinoids: { THC: 24 }, terpenes: matchProduct.terpenes };
+    sandbox.CSI.fetchProductDetails = async () => ({ url: pick.url, name: 'A', status: 'ok', cannabinoids: pick.cannabinoids, terpenes: pick.terpenes });
+    const tray = CSI.ui.createCompareTrayController({
+      getSelection: () => [pick],
+      setSelection() {},
+      persist: async () => {},
+      get tasteMap() {
+        return live.tasteMap;
+      }
+    });
+    await tray.showSidebar();
+    await new Promise((r) => setTimeout(r, 20));
+    const sidebarEl = bodyEl.children.find((c) => c.id === 'cannabis-sage-comparison-sidebar');
+    assert(sidebarEl, 'compare sidebar mounted for the export-sync case');
+    const shownNames = tableCells(sidebarEl, 'Shared preferred terpenes');
+    assert(shownNames && shownNames[0] === 'Limonene, Beta-Myrcene', 'table shows the names for the map it was drawn with');
+    live.tasteMap = newMap; // storage listener swapped the map; table is not re-rendered
+    await sidebarEl.querySelector('.csi-export-csv')._on.click();
+    await sidebarEl.querySelector('.csi-export-json')._on.click();
+    assert(copied.length === 2, 'both exports copied');
+    assert(copied[0].includes('"Limonene, Beta-Myrcene"') && !/Pinene/.test(copied[0].split('\n')[1].split('"')[1] || ''), 'csv export keeps the names the table shows after a map change');
+    assert(JSON.parse(copied[1])[0].sharedPreferredTerpenes === shownNames[0], 'json export keeps the names the table shows after a map change');
+    sandbox.document = prevDocCompare;
+    sandbox.navigator = prevNav;
+    sandbox.setTimeout = prevTimeout;
+    sandbox.CSI.fetchProductDetails = prevFetch;
+    delete sandbox.CSI.features;
+  }
+
+  // Source guards: no render site may format a match score as a percent again.
+  const picksSrcGuard = fs.readFileSync(path.join(ext, 'lib/csi-picks.js'), 'utf8');
+  const listingSrcGuard = fs.readFileSync(path.join(ext, 'content-listing.js'), 'utf8');
+  const pdpSrcGuard = fs.readFileSync(path.join(ext, 'content-pdp.js'), 'utf8');
+  [['csi-ui.js', uiSrc], ['csi-picks.js', picksSrcGuard], ['content-listing.js', listingSrcGuard], ['content-pdp.js', pdpSrcGuard]].forEach(
+    ([name, src]) => {
+      assert(
+        !/Math\.round\([^)]*(match|score)[^)]*\*\s*100\)/i.test(src),
+        `${name}: no Math.round(match/score * 100) render`
+      );
+      assert(!/(Taste-map match|Chem match|Preference match)[^`'"\n]*\$\{[^}]*\}\s*%/.test(src), `${name}: no match label followed by a percent`);
+    }
+  );
+}
+
 const prefAttach = pdpSrc.slice(pdpSrc.indexOf('async function attachPreferenceMatch'), pdpSrc.indexOf('async function attachDealVsMedian'));
 assert(prefAttach.includes("can?.('tasteMap')"), 'pdp match uses tasteMap');
 assert(prefAttach.includes('loadTasteMap'), 'pdp reads saved taste map');
@@ -2487,7 +2656,11 @@ assert(
 assert(uiSrc.includes('fillChemOverStrainHeader(th, p)'), 'compare columns use chem-over-strain headers');
 assert(!uiSrc.includes('Product Comparison'), 'compare sidebar dropped product-title framing');
 assert(!/\bstrain\b/i.test(CSI.ui.PREFERENCE_MATCH_COPY.lead), 'preference lead is not strain-framed');
-assert(/listed chem/.test(CSI.ui.PREFERENCE_MATCH_COPY.lead), 'preference lead names listed chem');
+assert(
+  CSI.ui.PREFERENCE_MATCH_COPY.lead === 'Shares your preferred terpenes',
+  'preference lead is the plain-words reason'
+);
+assert(!/%/.test(Object.values(CSI.ui.PREFERENCE_MATCH_COPY).join(' ')), 'preference copy has no percent');
 
 // Soft Pro unlock mid-browse (v1.3.12) — after chem is visible, not a wall
 const softCopy = Object.values(CSI.ui.SOFT_UNLOCK_COPY).join(' ');

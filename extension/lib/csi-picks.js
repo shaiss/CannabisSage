@@ -231,7 +231,7 @@
     };
   }
 
-  function chemReasons(product, profile, chemScore) {
+  function chemReasons(product, profile) {
     const reasons = [];
     const terpMap = CSI.normalizeTerpeneMap?.(product.terpenes) || {};
     const likedHit = [];
@@ -251,9 +251,6 @@
       reasons.push(`${COPY.chemAvoidHit}: ${avoidHit.join(', ')}`);
     } else if ((profile.avoidTerpenes || []).length) {
       reasons.push(COPY.chemAvoidClear);
-    }
-    if (chemScore != null && Number.isFinite(chemScore)) {
-      reasons.push(`Chem match ${Math.round(chemScore * 100)}%`);
     }
     return reasons;
   }
@@ -425,7 +422,7 @@
 
       const reasons = [
         ...filterReasons,
-        ...chemReasons(product, profile, chemScore),
+        ...chemReasons(product, profile),
         ...priceReasons(product, profile, medianInfo, price)
       ];
 

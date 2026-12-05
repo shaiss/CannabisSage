@@ -57,15 +57,24 @@
 
   function labValue(node) {
     if (!node) return null;
+    const unitAbbr = String(node.unitAbbr || node.unit || '').trim();
+    const isMg = /^mg$/i.test(unitAbbr);
     const v = node.value;
+    let num = null;
     if (Array.isArray(v) && v.length) {
       const nums = v.map(Number).filter((n) => !Number.isNaN(n));
       if (!nums.length) return null;
-      return midRange(Math.min(...nums), Math.max(...nums));
+      num = midRange(Math.min(...nums), Math.max(...nums));
+    } else if (typeof v === 'number') {
+      num = Number.isNaN(v) ? null : v;
+    } else if (v != null) {
+      const m = String(v).trim().match(/([0-9]+(?:\.[0-9]+)?)/);
+      num = m ? parseFloat(m[1]) : null;
+      if (num != null && Number.isNaN(num)) num = null;
     }
-    if (typeof v === 'number') return v;
-    const n = parseFloat(v);
-    return Number.isNaN(n) ? null : n;
+    if (num == null) return null;
+    if (isMg) return `${num}mg`;
+    return num;
   }
 
   function provenanceRaw(product) {

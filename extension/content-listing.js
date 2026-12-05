@@ -74,18 +74,19 @@
   let listingCssText = null;
   let listingCssPromise = null;
   const FALLBACK_LISTING_CSS = `
-.csi-badge-row{display:flex;flex-wrap:wrap;gap:4px;justify-content:center;margin:6px 4px 0;position:relative;z-index:15}
-.csi-badge{display:inline-block;font-size:10px;font-weight:700;padding:2px 6px;border-radius:3px;background:#fff;border:1px solid #ddd;color:#2c3e50;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif}
+.csi-badge-row{display:flex;flex-wrap:wrap;gap:4px;justify-content:center;align-items:center;margin:6px 4px 0;position:relative;z-index:15;flex:0 0 auto;align-self:stretch;height:auto;min-height:0;width:auto;max-width:100%;box-sizing:border-box}
+.csi-badge{display:inline-block;font-size:10px;font-weight:700;padding:2px 6px;border-radius:3px;background:#fff;border:1px solid #ddd;color:#2c3e50;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;flex:0 0 auto;align-self:flex-start;height:auto;min-height:0;width:auto;box-sizing:border-box}
 .csi-badge-thc{border-color:#ff6b35;color:#ff6b35}
 .csi-badge-terp{border-color:#6e7781;cursor:pointer}
 .csi-badge-match{background:#e8f5e9;border-color:#1f883d;color:#1f883d}
 .csi-badge-deal{background:#fff3e0;border-color:#ef6c00;color:#ef6c00}
 .csi-badge-loading{color:#666}
 .csi-badge-empty,.csi-badge-error{color:#b45309;border-color:#f0c36d}
-.cannabis-sage-select-btn{margin:8px auto;padding:6px 12px;background:#ff6b35;color:#fff;border:2px solid #2c3e50;border-radius:4px;cursor:pointer;font-size:11px;font-weight:600;display:block;width:auto;position:relative;z-index:20;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;box-shadow:0 2px 6px rgba(0,0,0,.2)}
+.cannabis-sage-select-btn{margin:0;padding:2px 8px;background:#ff6b35;color:#fff;border:2px solid #2c3e50;border-radius:4px;cursor:pointer;font-size:10px;font-weight:600;display:inline-block;width:auto;height:auto;min-height:0;flex:0 0 auto;align-self:center;position:relative;z-index:20;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;box-shadow:0 2px 6px rgba(0,0,0,.2);box-sizing:border-box;white-space:nowrap;line-height:1.2}
 .cannabis-sage-select-btn:hover:not(:disabled){background:#e55a2b}
 .cannabis-sage-select-btn.is-selected{background:#28a745;border-color:#1f883d}
-.csi-listing-mount{flex:1 1 100%;width:100%;max-width:100%;box-sizing:border-box}
+.cannabis-sage-save-btn{margin:0;padding:2px 8px;background:#fff;color:#2c3e50;border:2px solid #2c3e50;border-radius:4px;cursor:pointer;font-size:10px;font-weight:600;display:inline-block;width:auto;height:auto;min-height:0;flex:0 0 auto;align-self:center;position:relative;z-index:20;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;box-sizing:border-box;white-space:nowrap;line-height:1.2}
+.csi-listing-mount{flex:0 0 auto;width:100%;max-width:100%;box-sizing:border-box;display:block;align-self:stretch;height:auto;min-height:0}
 `.trim();
 
   function loadListingCss() {
@@ -159,6 +160,14 @@
     });
   }
 
+  /** Undo height:auto we set so in-card chrome can expand h-full cells. */
+  function revertHeightAutoPatches() {
+    querySelectorAllDeep('[data-csi-height-auto]').forEach((el) => {
+      if (el.style?.height === 'auto') el.style.height = '';
+      el.removeAttribute?.('data-csi-height-auto');
+    });
+  }
+
   function ensureBadgeRow(cardEl) {
     const host = chromeMount(cardEl);
     ensureListingStylesFor(host);
@@ -171,6 +180,32 @@
     return row;
   }
 
+  /** Keep Compare/Save across badge redraws; prefer one compact row (overflow-hidden hosts). */
+  function detachListingActionButtons(cardEl) {
+    const host = chromeMount(cardEl);
+    const row = host?.querySelector?.(':scope > .csi-badge-row');
+    const out = [];
+    for (const sel of ['.cannabis-sage-select-btn', '.cannabis-sage-save-btn']) {
+      const el =
+        row?.querySelector?.(sel) ||
+        host?.querySelector?.(`:scope > ${sel}`) ||
+        host?.querySelector?.(sel);
+      if (el) {
+        el.remove();
+        out.push(el);
+      }
+    }
+    return out;
+  }
+
+  function restoreListingActionButtons(cardEl, buttons) {
+    if (!buttons?.length) return;
+    const row = ensureBadgeRow(cardEl);
+    buttons.forEach((btn) => {
+      if (!row.contains(btn)) row.appendChild(btn);
+    });
+  }
+
   async function refreshTasteMap() {
     if (!CSI.features?.can?.('tasteMap')) {
       state.tasteMap = null;
@@ -180,7 +215,24 @@
     state.tasteMap = CSI.profile?.applyToTasteMap?.(taste, state.profile) || taste;
   }
 
+  /** Deepest focused node — document.activeElement stops at open shadow hosts. */
+  function deepestActiveElement() {
+    let active = typeof document !== 'undefined' ? document.activeElement : null;
+    while (active?.shadowRoot?.activeElement) {
+      active = active.shadowRoot.activeElement;
+    }
+    return active;
+  }
+
   function renderBadges(cardEl, product, status) {
+    const active = deepestActiveElement();
+    const restoreFocus =
+      active &&
+      (active.classList?.contains('cannabis-sage-select-btn') ||
+        active.classList?.contains('cannabis-sage-save-btn'))
+        ? active
+        : null;
+    const actions = detachListingActionButtons(cardEl);
     const row = ensureBadgeRow(cardEl);
     const adapter = CSI.registry?.getActiveAdapter?.();
     const minMatch = state.tasteMap?.minMatchScore ?? 0.35;
@@ -196,6 +248,14 @@
     row.innerHTML = chips.join('');
     const note = CSI.ui.buildProvenanceListingNote?.(product?.provenance);
     if (note) row.insertAdjacentHTML('beforeend', note);
+    restoreListingActionButtons(cardEl, actions);
+    if (restoreFocus && actions.includes(restoreFocus)) {
+      try {
+        restoreFocus.focus({ preventScroll: true });
+      } catch {
+        /* ignore */
+      }
+    }
     CSI.glossary?.wireTerpeneClicks(row);
     wireBoughtBefore(row);
   }
@@ -450,7 +510,7 @@
 
   function addSelectionButton(cardEl) {
     const host = chromeMount(cardEl);
-    ensureListingStylesFor(host);
+    const row = ensureBadgeRow(cardEl);
     if (host.querySelector('.cannabis-sage-select-btn')) {
       syncSelectButtonForCard(cardEl);
       return;
@@ -510,7 +570,7 @@
       tray?.updateTrayButton();
     });
 
-    host.appendChild(btn);
+    row.appendChild(btn);
   }
 
   function canonicalSavedUrl(raw) {
@@ -576,7 +636,7 @@
   function addSaveButton(cardEl) {
     if (!CSI.storage?.toggleSavedItem || !CSI.digest) return;
     const host = chromeMount(cardEl);
-    ensureListingStylesFor(host);
+    const row = ensureBadgeRow(cardEl);
     if (host.querySelector('.cannabis-sage-save-btn')) {
       syncSaveButtonForCard(cardEl);
       return;
@@ -616,7 +676,7 @@
       await refreshSavedUrls();
       await refreshDigestBadge();
     });
-    host.appendChild(btn);
+    row.appendChild(btn);
   }
 
   async function noteSavedObservations(keyed) {
@@ -900,6 +960,7 @@
         n.remove()
       );
       revertFlexWrapPatches();
+      revertHeightAutoPatches();
     }
     scheduleEnhance();
   }
@@ -923,6 +984,7 @@
       n.remove()
     );
     revertFlexWrapPatches();
+    revertHeightAutoPatches();
     querySelectorAllDeep('[data-csi-enhanced="true"]').forEach((el) => {
       delete el.dataset.csiEnhanced;
     });

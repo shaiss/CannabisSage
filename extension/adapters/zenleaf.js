@@ -92,12 +92,137 @@
     );
   }
 
+  function hasClassToken(el, token) {
+    if (!el || !token) return false;
+    if (el.classList?.contains?.(token)) return true;
+    const raw = typeof el.className === 'string' ? el.className : '';
+    return new RegExp(`(?:^|\\s)${token}(?:\\s|$)`).test(raw);
+  }
+
+  /** Tailwind / computed flex-column under a Sweed product card. */
+  function isFlexColumn(el) {
+    if (!el) return false;
+    if (hasClassToken(el, 'flex-col') || hasClassToken(el, 'flex-col-reverse')) return true;
+    try {
+      if (typeof getComputedStyle !== 'function') return false;
+      const cs = getComputedStyle(el);
+      return (
+        (cs.display === 'flex' || cs.display === 'inline-flex') &&
+        (cs.flexDirection === 'column' || cs.flexDirection === 'column-reverse')
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  function isOverflowHidden(el) {
+    if (!el) return false;
+    if (hasClassToken(el, 'overflow-hidden')) return true;
+    try {
+      if (typeof getComputedStyle !== 'function') return false;
+      const cs = getComputedStyle(el);
+      return cs.overflow === 'hidden' || cs.overflowY === 'hidden' || cs.overflowX === 'hidden';
+    } catch {
+      return false;
+    }
+  }
+
+  function isFlexRow(el) {
+    if (!el) return false;
+    // Prefer computed direction when available — do not fall through to class
+    // heuristics after observing a column, or flex-col-reverse / style-only
+    // columns get the row-wrap mount path and stretch again.
+    try {
+      const cs = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
+      if (cs && (cs.display === 'flex' || cs.display === 'inline-flex')) {
+        return cs.flexDirection === 'row' || cs.flexDirection === 'row-reverse';
+      }
+    } catch {
+      /* fall through to class heuristic */
+    }
+    if (isFlexColumn(el)) return false;
+    return (
+      (el.classList?.contains?.('flex') || hasClassToken(el, 'flex')) &&
+      !hasClassToken(el, 'flex-col') &&
+      !hasClassToken(el, 'flex-col-reverse')
+    );
+  }
+
+  function ensureRowFlexWrap(el) {
+    if (!el?.style) return;
+    try {
+      if (isFlexRow(el) && !el.style.flexWrap) {
+        el.style.flexWrap = 'wrap';
+        el.setAttribute('data-csi-flex-wrap', '1');
+      }
+    } catch {
+      if (!el.style.flexWrap) {
+        el.style.flexWrap = 'wrap';
+        el.setAttribute('data-csi-flex-wrap', '1');
+      }
+    }
+  }
+
+  /** Let h-full / overflow-hidden ancestors size to content so in-card chrome is not clipped. */
+  function allowHeightAuto(el) {
+    if (!el?.style) return;
+    el.style.height = 'auto';
+    el.setAttribute('data-csi-height-auto', '1');
+  }
+
+  function allowCardChainGrow(fromEl, root) {
+    let node = fromEl;
+    while (node) {
+      if (isOverflowHidden(node) || hasClassToken(node, 'h-full') || node === root) {
+        allowHeightAuto(node);
+      }
+      if (node === root) break;
+      node = node.parentElement;
+    }
+    const item =
+      (root && root.closest?.('[role="listitem"]')) ||
+      fromEl?.closest?.('[role="listitem"]');
+    if (item) allowHeightAuto(item);
+  }
+
+  // Inside a flex-col content stack (preferred).
+  const LISTING_MOUNT_IN_COL_CSS =
+    'flex:0 0 auto;width:100%;max-width:100%;box-sizing:border-box;display:block;align-self:stretch;height:auto;min-height:0;';
+  // Fallback when parent is still a flex-row card root.
+  const LISTING_MOUNT_ROW_WRAP_CSS =
+    'flex:1 0 100%;flex-basis:100%;min-width:100%;width:100%;max-width:100%;box-sizing:border-box;display:block;align-self:stretch;height:auto;min-height:0;';
+
+  function ensureListingMount(parent, afterSibling) {
+    if (!parent) return null;
+    let mount =
+      (afterSibling?.nextElementSibling?.classList?.contains?.('csi-listing-mount') &&
+        afterSibling.nextElementSibling) ||
+      parent.querySelector?.(':scope > .csi-listing-mount');
+    const rowParent = isFlexRow(parent);
+    const css = rowParent ? LISTING_MOUNT_ROW_WRAP_CSS : LISTING_MOUNT_IN_COL_CSS;
+    if (!mount) {
+      mount = document.createElement('div');
+      mount.className = 'csi-listing-mount';
+      mount.style.cssText = css;
+      if (rowParent) ensureRowFlexWrap(parent);
+      if (afterSibling && afterSibling.parentElement === parent) {
+        afterSibling.insertAdjacentElement('afterend', mount);
+      } else {
+        parent.appendChild(mount);
+      }
+    } else {
+      mount.style.cssText = css;
+      if (rowParent) ensureRowFlexWrap(parent);
+    }
+    return mount;
+  }
+
   /**
    * Mount point for badge row + Compare Select.
-   * Sweed product-card roots are often `display:flex; flex-direction:row`
-   * (`relative flex h-full w-full`). Appending chrome as a direct child turns
-   * it into a tall narrow column. Prefer the inner content column (title/price
-   * / ATC); otherwise use a full-width flex-basis:100% mount with wrap.
+   * Sweed cards nest a flex-row root → flex-col `overflow-hidden` + `h-full` card →
+   * grow flex-col content. Mount chrome **inside** the content column (and loosen
+   * `h-full` on the chain) so the grid cell grows with the chrome — mounting as a
+   * wrapped sibling below the card paints into the next row.
    */
   function listingMount(cardEl) {
     const root = cardHost(cardEl);
@@ -107,41 +232,40 @@
       root.querySelector?.('a[data-testid="product-card-title-link"]') ||
       root.querySelector?.('a[href*="/menu/"]');
     if (title) {
+      let growCol = null;
+      let outerCol = null;
+      let clipCol = null;
+      let node = title.parentElement;
+      while (node && node !== root) {
+        if (isFlexColumn(node)) {
+          if (!growCol && hasClassToken(node, 'grow')) growCol = node;
+          outerCol = node;
+          if (!clipCol && isOverflowHidden(node)) clipCol = node;
+        }
+        node = node.parentElement;
+      }
+
+      const preferred = growCol || outerCol;
+      if (preferred && preferred !== root && root.contains?.(preferred)) {
+        allowCardChainGrow(clipCol || preferred, root);
+        const mount = ensureListingMount(preferred, null);
+        if (mount) return mount;
+        return preferred;
+      }
+
+      // Legacy: direct child of card root (pre-wrapper markup).
       let col = title.parentElement;
       while (col && col.parentElement && col.parentElement !== root) {
         col = col.parentElement;
       }
-      if (col && col !== root && root.contains?.(col)) {
-        return col;
+      if (col && col !== root && root.contains?.(col) && isFlexColumn(col)) {
+        allowCardChainGrow(col, root);
+        return ensureListingMount(col, null) || col;
       }
     }
 
-    let mount = root.querySelector?.(':scope > .csi-listing-mount');
-    if (!mount) {
-      mount = document.createElement('div');
-      mount.className = 'csi-listing-mount';
-      mount.style.cssText =
-        'flex:1 1 100%;flex-basis:100%;width:100%;max-width:100%;box-sizing:border-box;display:block;';
-      try {
-        const cs = typeof getComputedStyle === 'function' ? getComputedStyle(root) : null;
-        const rowFlex =
-          (cs &&
-            cs.display === 'flex' &&
-            (cs.flexDirection === 'row' || cs.flexDirection === 'row-reverse')) ||
-          (root.classList?.contains('flex') && !root.classList.contains('flex-col'));
-        if (rowFlex && !root.style.flexWrap) {
-          root.style.flexWrap = 'wrap';
-          root.setAttribute('data-csi-flex-wrap', '1');
-        }
-      } catch {
-        if (!root.style.flexWrap) {
-          root.style.flexWrap = 'wrap';
-          root.setAttribute('data-csi-flex-wrap', '1');
-        }
-      }
-      root.appendChild(mount);
-    }
-    return mount;
+    allowCardChainGrow(root, root);
+    return ensureListingMount(root, null) || root;
   }
 
   function resolveProductUrlFromDom(cardEl) {

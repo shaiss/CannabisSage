@@ -1704,6 +1704,10 @@ assert(manifest.version === '1.3.33', 'version bump');
     /stretch|overlap|listing cards/i.test(notes),
     'notes mention listing card stretch / overlap fix'
   );
+  assert(
+    /\bmg\b|milligram/i.test(notes),
+    'notes mention milligrams'
+  );
 }
 
 const mockCard = {

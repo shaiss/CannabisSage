@@ -15,7 +15,7 @@ Use this copy when submitting **v1.3+** to the Chrome Web Store. Keep claims fac
 
 ## Release notes (v1.3.33)
 
-Listing cards no longer stretch or overlap the next row. No new permissions and no network changes.
+Listing cards no longer stretch or overlap the next row. Products labeled in milligrams, such as edibles and troches, now show THC and CBD in mg instead of as a percentage. No new permissions and no network changes.
 
 ## Release notes (v1.3.32)
 

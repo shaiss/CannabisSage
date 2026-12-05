@@ -17,6 +17,7 @@
   let panelDismissed = false;
   let tabPlaceTimer = null;
   let tabResizeHandler = null;
+  let tabScrollHandler = null;
   let tabMutationObserver = null;
 
   function requestPdpBridge(timeoutMs = 1000) {
@@ -364,6 +365,10 @@
       window.removeEventListener('resize', tabResizeHandler);
       tabResizeHandler = null;
     }
+    if (tabScrollHandler) {
+      window.removeEventListener('scroll', tabScrollHandler, true);
+      tabScrollHandler = null;
+    }
     if (tabMutationObserver) {
       tabMutationObserver.disconnect();
       tabMutationObserver = null;
@@ -423,6 +428,7 @@
       viewport: { width: window.innerWidth, height: window.innerHeight },
       obstacles: collectHostObstacleRects(),
       margin: 12,
+      bottomInset: 16,
       headerClear: 72
     });
     if (slot && slot.name) panel.setAttribute('data-csi-tab-slot', slot.name);
@@ -441,7 +447,10 @@
     disconnectCollapsedTabPlacement();
     placeCollapsedTab(panel);
     tabResizeHandler = () => scheduleCollapsedTabPlacement(panel);
+    tabScrollHandler = () => scheduleCollapsedTabPlacement(panel);
     window.addEventListener('resize', tabResizeHandler, { passive: true });
+    // Capture phase so nested scroll containers also re-place the fixed tab.
+    window.addEventListener('scroll', tabScrollHandler, { passive: true, capture: true });
     if (typeof MutationObserver !== 'undefined' && document.body) {
       tabMutationObserver = new MutationObserver(() => scheduleCollapsedTabPlacement(panel));
       tabMutationObserver.observe(document.body, {

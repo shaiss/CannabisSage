@@ -643,6 +643,14 @@
   left: auto !important;
 }
 
+#csi-pdp-panel.csi-pdp-tab[data-csi-tab-slot='top-left'],
+#csi-pdp-panel[data-csi-pdp-tab='1'][data-csi-tab-slot='top-left'] {
+  top: 72px !important;
+  bottom: auto !important;
+  left: 12px !important;
+  right: auto !important;
+}
+
 .csi-pdp-tab-brand {
   font-weight: 700;
   color: #ff6b35;

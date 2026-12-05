@@ -1893,11 +1893,12 @@ assert(pdpSrc.includes('clearPdpBuyboxChemInject'), 'PDP still refuses buy-colum
     const tabW = 320;
     const tabH = 44;
     const margin = 12;
+    const bottomInset = 16;
     const br = {
       left: viewport.width - margin - tabW,
-      top: viewport.height - margin - tabH,
+      top: viewport.height - bottomInset - tabH,
       right: viewport.width - margin,
-      bottom: viewport.height - margin
+      bottom: viewport.height - bottomInset
     };
     // Stack of Add to Cart / price / title rects covering the default bottom-right corner.
     const obstacles = [
@@ -1912,6 +1913,7 @@ assert(pdpSrc.includes('clearPdpBuyboxChemInject'), 'PDP still refuses buy-colum
       viewport,
       obstacles,
       margin,
+      bottomInset,
       headerClear: 72
     });
     assert(picked.name === 'bottom-left', `ATC stack moves tab off bottom-right, got ${picked.name}`);
@@ -1923,8 +1925,38 @@ assert(pdpSrc.includes('clearPdpBuyboxChemInject'), 'PDP still refuses buy-colum
     };
     const overlap = obstacles.reduce((sum, o) => sum + CSI.ui.rectIntersectionArea(placed, o), 0);
     assert(overlap === 0, `chosen slot must clear host controls, overlap=${overlap}`);
+
+    // Bottoms blocked + top-right title blocked → clear top-left (not min-overlap onto title).
+    const crowded = CSI.ui.pickCollapsedTabSlot({
+      tabW,
+      tabH,
+      viewport,
+      obstacles: [
+        { left: 0, top: 700, right: 1280, bottom: 800 },
+        { left: 1000, top: 72, right: 1200, bottom: 116 }
+      ],
+      margin,
+      bottomInset,
+      headerClear: 72
+    });
+    assert(crowded.name === 'top-left', `crowded viewport prefers top-left, got ${crowded.name}`);
+    assert(
+      CSI.ui.rectIntersectionArea(
+        {
+          left: crowded.left,
+          top: crowded.top,
+          right: crowded.left + tabW,
+          bottom: crowded.top + tabH
+        },
+        { left: 1000, top: 72, right: 1200, bottom: 116 }
+      ) === 0,
+      'top-left clears the top-right title'
+    );
+
     assert(pdpSrc.includes('collectHostObstacleRects'), 'PDP collects generic host CTA/title/price rects');
     assert(pdpSrc.includes('watchCollapsedTabPlacement'), 'PDP rechecks placement on resize/DOM');
+    assert(pdpSrc.includes("scroll', tabScrollHandler") || pdpSrc.includes('tabScrollHandler'), 'PDP rechecks on scroll');
+    assert(pdpSrc.includes('bottomInset: 16'), 'placement uses CSS-matching bottom inset');
     assert(pdpSrc.includes('add to') || pdpSrc.includes('add\\s+to'), 'obstacle scan matches add to cart/bag');
   }
 
@@ -1974,6 +2006,7 @@ assert(pdpSrc.includes('clearPdpBuyboxChemInject'), 'PDP still refuses buy-colum
   assert(cssSrc.includes('#csi-pdp-panel.csi-pdp-tab') || cssSrc.includes("[data-csi-pdp-tab='1']"), 'CSS styles collapsed tab');
   assert(cssSrc.includes("data-csi-tab-slot='bottom-left'"), 'CSS supports bottom-left slot');
   assert(cssSrc.includes("data-csi-tab-slot='top-right'"), 'CSS supports top-right slot');
+  assert(cssSrc.includes("data-csi-tab-slot='top-left'"), 'CSS supports top-left slot');
   assert(cssSrc.includes('.csi-pdp-tab-lead'), 'CSS keeps lead untruncated');
   assert(cssSrc.includes('.csi-pdp-tab-terp'), 'CSS allows terpene ellipsis');
   assert(cssSrc.includes('max-height: calc(100vh - 96px)'), 'CSS caps expanded height under top offset');

@@ -242,8 +242,9 @@
 
   /**
    * Pick a collapsed-tab corner that clears host title / ATC / price rects.
-   * Tries bottom-right, bottom-left, then top-right below headerClear.
+   * Tries bottom-right, bottom-left, top-right, then top-left (below headerClear).
    * Prefers zero overlap; otherwise the slot with the smallest overlap area.
+   * bottomInset must match rendered CSS bottom (16px); margin is the side inset (12px).
    */
   function pickCollapsedTabSlot({
     tabW,
@@ -251,6 +252,7 @@
     viewport,
     obstacles = [],
     margin = 12,
+    bottomInset = 16,
     headerClear = 72
   } = {}) {
     const vw = Math.max(0, Number(viewport && viewport.width) || 0);
@@ -258,11 +260,13 @@
     const w = Math.max(1, Number(tabW) || 1);
     const h = Math.max(1, Number(tabH) || 1);
     const m = Math.max(0, Number(margin) || 0);
+    const b = Math.max(0, Number(bottomInset) || 0);
     const topClear = Math.max(0, Number(headerClear) || 0);
     const slots = [
-      { name: 'bottom-right', left: vw - m - w, top: vh - m - h },
-      { name: 'bottom-left', left: m, top: vh - m - h },
-      { name: 'top-right', left: vw - m - w, top: topClear }
+      { name: 'bottom-right', left: vw - m - w, top: vh - b - h },
+      { name: 'bottom-left', left: m, top: vh - b - h },
+      { name: 'top-right', left: vw - m - w, top: topClear },
+      { name: 'top-left', left: m, top: topClear }
     ];
     let best = null;
     for (const slot of slots) {
@@ -278,7 +282,7 @@
         best = { name: slot.name, left: slot.left, top: slot.top, overlap };
       }
     }
-    return best || { name: 'bottom-left', left: m, top: Math.max(0, vh - m - h), overlap: 0 };
+    return best || { name: 'bottom-left', left: m, top: Math.max(0, vh - b - h), overlap: 0 };
   }
 
   /**

@@ -213,6 +213,13 @@
     return KEYS.CACHE_PREFIX + url;
   }
 
+  /** True when cache chem matches labeled-`%` provenance (`"N%"` strings). */
+  function hasCurrentChemRep(data) {
+    const expectedRep = CSI.PDP_CACHE_CHEM_REP;
+    if (expectedRep == null) return true;
+    return !!(data && data.chemRep === expectedRep);
+  }
+
   async function getPdpCache(url) {
     if (!url) return null;
     const key = cacheKey(url);
@@ -225,8 +232,7 @@
     }
     // Drop pre-labeled-% caches: bare numeric host % (e.g. 0.5) is indistinguishable
     // from fiber weight-% and can be wrongly dropped beside sibling mg on merge.
-    const expectedRep = CSI.PDP_CACHE_CHEM_REP;
-    if (expectedRep != null && entry.data.chemRep !== expectedRep) {
+    if (!hasCurrentChemRep(entry.data)) {
       await storageRemove([key]);
       return null;
     }
@@ -299,10 +305,15 @@
     try {
       const all = await new Promise((resolve) => chrome.storage.local.get(null, resolve));
       const out = [];
+      const staleKeys = [];
       Object.entries(all || {}).forEach(([k, v]) => {
         if (!k.startsWith(KEYS.CACHE_PREFIX)) return;
         if (!v || !v.data || !v.fetchedAt) return;
         if (Date.now() - v.fetchedAt > CSI.CACHE_TTL_MS) return;
+        if (!hasCurrentChemRep(v.data)) {
+          staleKeys.push(k);
+          return;
+        }
         const url = k.slice(KEYS.CACHE_PREFIX.length);
         if (host && !cacheEntryHostMatches(url, host)) return;
         const adapterId =
@@ -311,6 +322,7 @@
         if (excludeAdapterId && adapterId === excludeAdapterId) return;
         out.push({ url, data: v.data, fetchedAt: v.fetchedAt, adapterId: adapterId || null });
       });
+      if (staleKeys.length) await storageRemove(staleKeys);
       return out;
     } catch (e) {
       CSI.log('listPdpCache skipped', e);
@@ -324,7 +336,11 @@
       const toRemove = [];
       Object.entries(all || {}).forEach(([k, v]) => {
         if (!k.startsWith(KEYS.CACHE_PREFIX)) return;
-        if (!v || !v.fetchedAt || Date.now() - v.fetchedAt > CSI.CACHE_TTL_MS) toRemove.push(k);
+        if (!v || !v.fetchedAt || Date.now() - v.fetchedAt > CSI.CACHE_TTL_MS) {
+          toRemove.push(k);
+          return;
+        }
+        if (!hasCurrentChemRep(v.data)) toRemove.push(k);
       });
       if (toRemove.length) await storageRemove(toRemove);
     } catch (e) {

@@ -4043,6 +4043,21 @@ assert(chemRepRec?.chemRep === CSI.PDP_CACHE_CHEM_REP, 'cache record stamps chem
   const staleMiss = await CSI.storage.getPdpCache(staleKeyUrl);
   assert(staleMiss == null, 'pre-chemRep numeric host % cache misses');
   assert(!Object.prototype.hasOwnProperty.call(mem, staleStorageKey), 'stale chemRep entry removed');
+  // Re-inject stale entry and confirm listPdpCache also skips/removes it
+  mem[staleStorageKey] = {
+    fetchedAt: Date.now(),
+    data: { url: staleKeyUrl, name: 'Stale', cannabinoids: { THC: 0.5 }, status: 'ok' }
+  };
+  const listed = await CSI.storage.listPdpCache({ host: 'www.sunnyside.shop' });
+  assert(
+    Array.isArray(listed) && listed.every((row) => row.data?.chemRep === CSI.PDP_CACHE_CHEM_REP),
+    'listPdpCache only returns current chemRep'
+  );
+  assert(
+    !listed.some((row) => /stale-pct/.test(row.url || '')),
+    'listPdpCache omits pre-chemRep entries'
+  );
+  assert(!Object.prototype.hasOwnProperty.call(mem, staleStorageKey), 'listPdpCache removes stale chemRep');
   sandbox.chrome.storage = prevChromeStorage;
   CSI.storage = prevStorage;
 }

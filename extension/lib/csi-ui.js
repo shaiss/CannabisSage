@@ -6,6 +6,12 @@
   const CSI = global.CSI;
   if (!CSI) throw new Error('CSI core missing');
 
+  function formatPotencyAmount(pot) {
+    if (!pot || !(pot.value > 0)) return '';
+    if (pot.unit === 'mg') return `${pot.value.toFixed(2)}mg`;
+    return `${pot.value.toFixed(2)}%`;
+  }
+
   function formatCannabinoids(data) {
     if (!data || Object.keys(data).length === 0) {
       return '<strong>Cannabinoids:</strong><br><span class="csi-muted">Not listed on this page</span>';
@@ -14,10 +20,10 @@
     const entries = [];
     const add = (label, value) => {
       if (value == null) return;
-      const num = CSI.parsePercent(value);
-      if (num !== null) {
-        if (num <= 0) return;
-        entries.push(`${CSI.escapeHtml(label)}: ${num.toFixed(2)}%`);
+      const pot = CSI.parsePotency ? CSI.parsePotency(value) : null;
+      if (pot) {
+        if (!(pot.value > 0)) return;
+        entries.push(`${CSI.escapeHtml(label)}: ${formatPotencyAmount(pot)}`);
         return;
       }
       const str = String(value).trim();
@@ -96,25 +102,37 @@
   }
 
   /**
-   * Lead label Sage adds: primary listed terp + listed THC-family %.
+   * Lead label Sage adds: primary listed terp + listed THC-family potency.
    * Labels the cannabinoid the menu published (THC / Total THC / THCA).
-   * Omits missing numbers. Product/strain names are not part of the lead.
+   * Keeps mg as mg — never invents a percent. Omits missing numbers.
+   * Product/strain names are not part of the lead.
    */
   function formatListedThcLead(cannabinoids) {
     const listed = CSI.readListedThcDisplay
       ? CSI.readListedThcDisplay(cannabinoids)
       : null;
     if (!listed) return '';
+    if (listed.unit === 'mg' && listed.mg != null && listed.mg > 0) {
+      return `${listed.label} ${listed.mg.toFixed(1)}mg`;
+    }
+    if (listed.percent == null || !(listed.percent > 0)) return '';
     return `${listed.label} ${listed.percent.toFixed(1)}%`;
   }
 
-  function readDelta9ThcPercent(cannabinoids) {
+  function readDelta9ThcDisplay(cannabinoids) {
     if (!cannabinoids) return null;
     for (const raw of [cannabinoids.THC, cannabinoids.thc]) {
+      const pot = CSI.parsePotency ? CSI.parsePotency(raw) : null;
+      if (pot && pot.value > 0) return pot;
       const n = CSI.parsePercent(raw);
-      if (n != null && n > 0) return n;
+      if (n != null && n > 0) return { value: n, unit: 'percent' };
     }
     return null;
+  }
+
+  function readDelta9ThcPercent(cannabinoids) {
+    const pot = readDelta9ThcDisplay(cannabinoids);
+    return pot && pot.unit === 'percent' ? pot.value : null;
   }
 
   function formatChemLead(row) {
@@ -199,7 +217,16 @@
   function buildListingBadgeChips({ product, status, cardEl, adapter, tasteMap, minMatch = 0.35, tasteProfile } = {}) {
     const chips = [];
     const thcLead = formatListedThcLead(product?.cannabinoids);
-    const cbd = CSI.parsePercent(product?.cannabinoids?.CBD ?? product?.cannabinoids?.cbd);
+    const cbdPot = CSI.parsePotency
+      ? CSI.parsePotency(product?.cannabinoids?.CBD ?? product?.cannabinoids?.cbd)
+      : null;
+    const cbd =
+      cbdPot && cbdPot.value > 0
+        ? cbdPot
+        : (() => {
+            const n = CSI.parsePercent(product?.cannabinoids?.CBD ?? product?.cannabinoids?.cbd);
+            return n != null && n > 0 ? { value: n, unit: 'percent' } : null;
+          })();
     const top = CSI.topTerpene(product?.terpenes);
     const suppressCann = shouldSuppressListingCannabinoidBadges(adapter, cardEl);
     const match = product?.matchScore;
@@ -211,8 +238,7 @@
         `<span class="csi-badge csi-badge-error" title="${CSI.escapeHtml(product?.error || 'Fetch failed')}">Chem unavailable</span>`
       );
     } else {
-      const hasVisibleChem =
-        !!top || (!suppressCann && (thcLead || (cbd != null && cbd > 0)));
+      const hasVisibleChem = !!top || (!suppressCann && (thcLead || cbd));
       if (status === 'empty' || !hasVisibleChem) {
         chips.push(`<span class="csi-badge csi-badge-empty">No chem data</span>`);
       } else {
@@ -220,8 +246,10 @@
           if (thcLead) {
             chips.push(`<span class="csi-badge csi-badge-thc">${CSI.escapeHtml(thcLead)}</span>`);
           }
-          if (cbd != null && cbd > 0) {
-            chips.push(`<span class="csi-badge csi-badge-thc">CBD ${cbd.toFixed(1)}%</span>`);
+          if (cbd) {
+            const cbdLabel =
+              cbd.unit === 'mg' ? `CBD ${cbd.value.toFixed(1)}mg` : `CBD ${cbd.value.toFixed(1)}%`;
+            chips.push(`<span class="csi-badge csi-badge-thc">${cbdLabel}</span>`);
           }
         }
         if (top) {
@@ -1123,13 +1151,26 @@
         addRow(
           key,
           productData.map((p) => {
-            const raw =
-              key === 'THC'
-                ? readDelta9ThcPercent(p.cannabinoids)
-                : key === 'THCA'
-                  ? CSI.readThcaPercent(p.cannabinoids)
-                  : CSI.parsePercent(p.cannabinoids?.[key] ?? p.cannabinoids?.[key.toLowerCase()]);
-            return raw != null ? `${raw}%` : '—';
+            let pot = null;
+            if (key === 'THC') {
+              pot = readDelta9ThcDisplay(p.cannabinoids);
+            } else if (key === 'THCA') {
+              const raw = p.cannabinoids?.THCA ?? p.cannabinoids?.thca ?? p.cannabinoids?.totalTHCA;
+              pot = CSI.parsePotency ? CSI.parsePotency(raw) : null;
+              if (!pot) {
+                const n = CSI.readThcaPercent(p.cannabinoids);
+                pot = n != null && n > 0 ? { value: n, unit: 'percent' } : null;
+              }
+            } else {
+              const raw = p.cannabinoids?.[key] ?? p.cannabinoids?.[key.toLowerCase()];
+              pot = CSI.parsePotency ? CSI.parsePotency(raw) : null;
+              if (!pot) {
+                const n = CSI.parsePercent(raw);
+                pot = n != null && n > 0 ? { value: n, unit: 'percent' } : null;
+              }
+            }
+            if (!pot || !(pot.value > 0)) return '—';
+            return pot.unit === 'mg' ? `${pot.value}mg` : `${pot.value}%`;
           })
         );
       });

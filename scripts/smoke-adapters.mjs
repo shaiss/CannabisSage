@@ -1142,6 +1142,31 @@ assert(parsed.price === 32.5 || parsed.price === 45, `price ${parsed.price}`);
 assert(parsed.onSale === true, 'sale from promoPrice');
 assert(!parsed.provenance, 'zenleaf potency sample has no provenance');
 
+// Zen Leaf mg-denominated potency (troches / edibles) — never invent %
+const mgLabHtml = `
+<script>self.__next_f.push([1,"labTests\\":{\\"thc\\":{\\"value\\":[100],\\"unitAbbr\\":\\"MG\\",\\"text\\":null},\\"cbd\\":{\\"value\\":[200],\\"unitAbbr\\":\\"MG\\",\\"text\\":null},\\"displayThc\\":null,\\"terpenes\\":{\\"value\\":[0.009],\\"unitAbbr\\":\\"%\\"},\\"tac\\":null},\\"saleType\\":\\"Both\\",\\"price\\":26,\\"unitSize\\":{\\"value\\":10,\\"unitAbbr\\":\\"MG\\"}"])</script>
+<h1>Concord Grape RSO Troches</h1>
+<p>THC: 100.00MG</p>
+`;
+const mgParsed = CSI.adapters.zenleaf.parseProductHtml(
+  mgLabHtml,
+  'https://zenleafdispensaries.com/locations/abington/medical-menu/menu/troches-3291/verano-concord-grape-rso-troches-rso-sweet-troches-100mg-10pk-79866'
+);
+assert(mgParsed.cannabinoids?.THC === '100mg', `mg thc carried as string, got ${mgParsed.cannabinoids?.THC}`);
+assert(mgParsed.cannabinoids?.CBD === '200mg', `mg cbd carried as string, got ${mgParsed.cannabinoids?.CBD}`);
+assert(CSI.parsePercent(mgParsed.cannabinoids.THC) == null, 'parsePercent rejects mg THC');
+assert(CSI.readListedThcPercent(mgParsed.cannabinoids) == null, 'listed THC% omitted for mg products');
+assert(CSI.readThcMg(mgParsed.cannabinoids) === 100, 'readThcMg reads total-mg THC');
+assert(
+  Math.abs(CSI.dollarsPerMgThc(26, mgParsed.cannabinoids, 0.01) - 0.26) < 1e-9,
+  '$/mg from total-mg THC is price/mg'
+);
+const mgTerravida = CSI.adapters.terravida.parseProductHtml(
+  mgLabHtml,
+  'https://zenleafdispensaries.com/locations/malvern/medical-menu/menu/troches-3291/x-1'
+);
+assert(mgTerravida.cannabinoids?.THC === '100mg', 'TerraVida alias shares mg labValue');
+
 // Sunnyside HTML scrape
 const syHtml = `<html><body><h1>Widget</h1><p>THC: 25.5%</p><h3>Terpenes</h3><div>Limonene 0.55% Beta-Myrcene 0.22%</div></body></html>`;
 const syParsed = CSI.adapters.sunnyside.parseProductHtml(
@@ -2382,6 +2407,46 @@ assert(
     CSI.readListedThcDisplay({ THCA: 30 }).label === 'THCA',
   'listed display labels match the published cannabinoid'
 );
+
+// Potency unit parse/format (#90) — mg stays mg; % stays %; never invent %
+{
+  const potMgUpper = CSI.parsePotency('100.00MG');
+  assert(potMgUpper && potMgUpper.unit === 'mg' && potMgUpper.value === 100, 'parse 100.00MG');
+  const potMgLower = CSI.parsePotency('250mg');
+  assert(potMgLower && potMgLower.unit === 'mg' && potMgLower.value === 250, 'parse 250mg');
+  const potPct = CSI.parsePotency('22.5%');
+  assert(potPct && potPct.unit === 'percent' && potPct.value === 22.5, 'parse 22.5%');
+  assert(CSI.parsePercent('100.00MG') == null, 'parsePercent drops mg (100.00MG)');
+  assert(CSI.parsePercent('250mg') == null, 'parsePercent drops mg (250mg)');
+  assert(CSI.parsePercent('22.5%') === 22.5, 'parsePercent keeps percent');
+  assert(CSI.parsePercent(22.5) === 22.5, 'parsePercent keeps bare number as percent');
+  const mixed = { THC: '100.00MG', CBD: '1.5%', CBN: '250mg', CBG: 0.4 };
+  assert(CSI.parsePercent(mixed.THC) == null && CSI.parsePotency(mixed.THC).unit === 'mg', 'mixed THC is mg');
+  assert(CSI.parsePercent(mixed.CBD) === 1.5, 'mixed CBD stays percent');
+  assert(CSI.parsePotency(mixed.CBN).unit === 'mg' && CSI.parsePotency(mixed.CBN).value === 250, 'mixed CBN is mg');
+  assert(CSI.parsePercent(mixed.CBG) === 0.4, 'mixed bare CBG is percent');
+  const fmtMg = CSI.ui.formatCannabinoids({ THC: '100.00MG', CBD: '200mg' });
+  assert(/THC:\s*100\.00mg/.test(fmtMg) && !/THC:[^<]*%/.test(fmtMg), 'formatCannabinoids shows mg not %');
+  assert(/CBD:\s*200\.00mg/.test(fmtMg), 'formatCannabinoids CBD mg');
+  const fmtPct = CSI.ui.formatCannabinoids({ THC: '22.5%', CBD: 1.2 });
+  assert(/THC:\s*22\.50%/.test(fmtPct) && /CBD:\s*1\.20%/.test(fmtPct), 'formatCannabinoids keeps percent');
+  assert(
+    CSI.ui.formatChemLead({ cannabinoids: { THC: '100mg' } }) === 'THC 100.0mg',
+    'chem lead shows mg unit'
+  );
+  assert(
+    CSI.ui.formatChemLead({ cannabinoids: { THC: 22.5 } }) === 'THC 22.5%',
+    'chem lead keeps percent'
+  );
+  const mgBadge = CSI.ui
+    .buildListingBadgeChips({ product: { cannabinoids: { THC: '100mg', CBD: '200mg' } }, status: 'ok' })
+    .join('');
+  assert(mgBadge.includes('THC 100.0mg') && !mgBadge.includes('100.0%'), 'listing badge uses mg not %');
+  assert(mgBadge.includes('CBD 200.0mg') && !mgBadge.includes('200.0%'), 'listing CBD badge uses mg');
+  const mgVec = CSI.chemSimilarityVector({ cannabinoids: { THC: '100mg', CBD: '200mg' } });
+  assert(!('THC' in mgVec) && !('CBD' in mgVec), 'mg potency omitted from percent similarity vector');
+}
+
 const thcaBadge = CSI.ui.buildListingBadgeChips({ product: { cannabinoids: { THCA: 28 } }, status: 'ok' }).join('');
 assert(thcaBadge.includes('THCA 28.0%') && !thcaBadge.includes('THC 28.0%'), 'listing badge does not label THCA as THC');
 const mixedBadge = CSI.ui.buildListingBadgeChips({

@@ -147,13 +147,33 @@
     return null;
   }
 
-  function parsePercent(value) {
+  /**
+   * Parse a listed potency figure and its unit.
+   * Bare numbers and `%` → percent. Explicit `mg`/`MG` → milligrams.
+   * Never converts mg↔%. Returns null when no number is found.
+   */
+  function parsePotency(value) {
     if (value === null || value === undefined) return null;
-    if (typeof value === 'number') return Number.isNaN(value) ? null : value;
-    const m = String(value).trim().match(/([0-9]+(?:\.[0-9]+)?)/);
-    if (!m) return null;
-    const num = parseFloat(m[1]);
-    return Number.isNaN(num) ? null : num;
+    if (typeof value === 'number') {
+      return Number.isNaN(value) ? null : { value, unit: 'percent' };
+    }
+    const s = String(value).trim();
+    if (!s) return null;
+    const withUnit = s.match(/([0-9]+(?:\.[0-9]+)?)\s*(%|mg)\b/i);
+    const bare = withUnit || s.match(/([0-9]+(?:\.[0-9]+)?)/);
+    if (!bare) return null;
+    const num = parseFloat(bare[1]);
+    if (Number.isNaN(num)) return null;
+    const unitTok = String((withUnit && withUnit[2]) || '').toLowerCase();
+    if (unitTok === 'mg') return { value: num, unit: 'mg' };
+    return { value: num, unit: 'percent' };
+  }
+
+  /** Percent-only parse. Explicit mg figures return null (not converted). */
+  function parsePercent(value) {
+    const pot = parsePotency(value);
+    if (!pot || pot.unit !== 'percent') return null;
+    return pot.value;
   }
 
   function parsePrice(text) {
@@ -323,6 +343,7 @@
    * Listed THC-family value for UI labels. Prefers delta-9 THC, then totalTHC,
    * then THCA. The returned label is what the menu published — THCA is never
    * named THC. Distinct from readThcPercent (THCA-first for $/mg).
+   * `unit` is `percent` or `mg`; percent math callers must use readListedThcPercent.
    */
   function readListedThcDisplay(cannabinoids) {
     if (!cannabinoids) return null;
@@ -335,8 +356,12 @@
       ['THCA', cannabinoids.thca]
     ];
     for (const [label, raw] of candidates) {
-      const n = parsePercent(raw);
-      if (n !== null && n > 0) return { label, percent: n };
+      const pot = parsePotency(raw);
+      if (!pot || !(pot.value > 0)) continue;
+      if (pot.unit === 'mg') {
+        return { label, unit: 'mg', mg: pot.value, percent: null };
+      }
+      return { label, unit: 'percent', percent: pot.value, mg: null };
     }
     return null;
   }
@@ -344,10 +369,29 @@
   /**
    * Numeric listed THC% (same preference as readListedThcDisplay) for
    * similarity math. Distinct from readThcPercent (THCA-first for $/mg).
+   * mg-denominated figures are omitted (not converted to percent).
    */
   function readListedThcPercent(cannabinoids) {
     const listed = readListedThcDisplay(cannabinoids);
-    return listed ? listed.percent : null;
+    return listed && listed.unit === 'percent' ? listed.percent : null;
+  }
+
+  /** Total-mg THC when the listing published milligrams (not percent-of-weight). */
+  function readThcMg(cannabinoids) {
+    if (!cannabinoids) return null;
+    const candidates = [
+      cannabinoids.THC,
+      cannabinoids.thc,
+      cannabinoids.totalTHC,
+      cannabinoids.total_thc,
+      cannabinoids.THCA,
+      cannabinoids.thca
+    ];
+    for (const c of candidates) {
+      const pot = parsePotency(c);
+      if (pot && pot.unit === 'mg' && pot.value > 0) return pot.value;
+    }
+    return null;
   }
 
   function activeAdapter() {
@@ -992,6 +1036,12 @@
 
   function dollarsPerMgThc(price, cannabinoids, weightGrams) {
     if (price == null || price <= 0) return null;
+    // Genuine total-mg THC (edibles / troches / vapes) — price ÷ listed mg.
+    const thcMgListed = readThcMg(cannabinoids);
+    if (thcMgListed != null && thcMgListed > 0) {
+      return price / thcMgListed;
+    }
+    // Percent-of-weight × package grams (flower / concentrate semantics).
     const thcPct = readThcPercent(cannabinoids);
     if (thcPct == null || thcPct <= 0) return null;
     const grams = weightGrams != null && weightGrams > 0 ? weightGrams : 1;
@@ -1414,6 +1464,7 @@
     escapeRegExp,
     querySelectorAllDeep,
     canonicalizeTerpeneName,
+    parsePotency,
     parsePercent,
     parsePrice,
     hasCannabinoidInfo,
@@ -1427,6 +1478,7 @@
     readThcaPercent,
     readListedThcDisplay,
     readListedThcPercent,
+    readThcMg,
     buildProductUrl,
     extractProductData,
     scoreTasteMatch,

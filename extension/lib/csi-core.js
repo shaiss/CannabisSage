@@ -187,23 +187,28 @@
     const src = String(text || '');
     const esc = escapeRegExp(String(label || ''));
     if (!esc) return null;
+    // Allow comma grouping (e.g. 1,000mg / 1,250.5%).
+    const num = '(\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?)';
+    const toNum = (raw) => {
+      const n = parseFloat(String(raw).replace(/,/g, ''));
+      return Number.isNaN(n) ? null : n;
+    };
     const range = src.match(
-      new RegExp(`${esc}\\s*:?\\s*(\\d+(?:\\.\\d+)?)\\s*(?:-|–|to)\\s*(\\d+(?:\\.\\d+)?)\\s*%`, 'i')
+      new RegExp(`${esc}\\s*:?\\s*${num}\\s*(?:-|–|to)\\s*${num}\\s*%`, 'i')
     );
     if (range) {
-      const a = parseFloat(range[1]);
-      const b = parseFloat(range[2]);
-      if (!Number.isNaN(a) && !Number.isNaN(b)) return (a + b) / 2;
+      const a = toNum(range[1]);
+      const b = toNum(range[2]);
+      if (a != null && b != null) return (a + b) / 2;
     }
-    const single = src.match(new RegExp(`${esc}\\s*:?\\s*(\\d+(?:\\.\\d+)?)\\s*%`, 'i'));
+    const single = src.match(new RegExp(`${esc}\\s*:?\\s*${num}\\s*%`, 'i'));
     if (single) {
-      const n = parseFloat(single[1]);
-      return Number.isNaN(n) ? null : n;
+      return toNum(single[1]);
     }
-    const mg = src.match(new RegExp(`${esc}\\s*:?\\s*(\\d+(?:\\.\\d+)?)\\s*mg\\b`, 'i'));
+    const mg = src.match(new RegExp(`${esc}\\s*:?\\s*${num}\\s*mg\\b`, 'i'));
     if (!mg) return null;
-    const n = parseFloat(mg[1]);
-    return Number.isNaN(n) ? null : `${n}mg`;
+    const n = toNum(mg[1]);
+    return n == null ? null : `${n}mg`;
   }
 
   function parsePrice(text) {

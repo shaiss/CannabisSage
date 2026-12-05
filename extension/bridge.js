@@ -149,23 +149,52 @@
     const src = String(text || '');
     const esc = String(label || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     if (!esc) return null;
+    const num = '(\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?)';
+    const toNum = (raw) => {
+      const n = parseFloat(String(raw).replace(/,/g, ''));
+      return Number.isNaN(n) ? null : n;
+    };
     const range = src.match(
-      new RegExp(`${esc}\\s*:?\\s*(\\d+(?:\\.\\d+)?)\\s*(?:-|–|to)\\s*(\\d+(?:\\.\\d+)?)\\s*%`, 'i')
+      new RegExp(`${esc}\\s*:?\\s*${num}\\s*(?:-|–|to)\\s*${num}\\s*%`, 'i')
     );
     if (range) {
-      const a = parseFloat(range[1]);
-      const b = parseFloat(range[2]);
-      if (!Number.isNaN(a) && !Number.isNaN(b)) return (a + b) / 2;
+      const a = toNum(range[1]);
+      const b = toNum(range[2]);
+      if (a != null && b != null) return (a + b) / 2;
     }
-    const single = src.match(new RegExp(`${esc}\\s*:?\\s*(\\d+(?:\\.\\d+)?)\\s*%`, 'i'));
-    if (single) {
-      const n = parseFloat(single[1]);
-      return Number.isNaN(n) ? null : n;
-    }
-    const mg = src.match(new RegExp(`${esc}\\s*:?\\s*(\\d+(?:\\.\\d+)?)\\s*mg\\b`, 'i'));
+    const single = src.match(new RegExp(`${esc}\\s*:?\\s*${num}\\s*%`, 'i'));
+    if (single) return toNum(single[1]);
+    const mg = src.match(new RegExp(`${esc}\\s*:?\\s*${num}\\s*mg\\b`, 'i'));
     if (!mg) return null;
-    const n = parseFloat(mg[1]);
-    return Number.isNaN(n) ? null : `${n}mg`;
+    const n = toNum(mg[1]);
+    return n == null ? null : `${n}mg`;
+  }
+
+  /** Keep totals/terps; drop bare % keys that would overwrite listed mg in extractProductData. */
+  function sunnysidePotencyForExtract(potency, cannabinoids) {
+    if (!potency || typeof potency !== 'object' || Array.isArray(potency)) return undefined;
+    const out = { ...potency };
+    const isMg = (v) => typeof v === 'string' && /\d(?:[.,]\d+)?\s*mg\b/i.test(v);
+    [
+      ['thc', 'THC'],
+      ['thca', 'THCA'],
+      ['cbd', 'CBD'],
+      ['cbda', 'CBDA'],
+      ['cbn', 'CBN'],
+      ['cbg', 'CBG'],
+      ['cbc', 'CBC']
+    ].forEach(([low, up]) => {
+      if (isMg(cannabinoids[up])) delete out[low];
+    });
+    if (isMg(cannabinoids.THC)) {
+      delete out.totalTHC;
+      delete out.total_thc;
+    }
+    if (isMg(cannabinoids.CBD)) {
+      delete out.totalCBD;
+      delete out.total_cbd;
+    }
+    return Object.keys(out).length ? out : undefined;
   }
 
   function summarizeSunnyside(product, hostEl) {
@@ -213,11 +242,11 @@
       (hostText.match(/(\d+(?:\.\d+)?\s*(?:g|oz)\b)/i) || [])[1] ||
       // Only use a host mg figure as package size when it is not a cannabinoid total-mg label.
       (() => {
-        const m = hostText.match(/(\d+(?:\.\d+)?\s*mg\b)/i);
+        const m = hostText.match(/(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*mg\b/i);
         if (!m) return null;
         if (parseListedCannabinoid(hostText, 'THC') != null) return null;
         if (parseListedCannabinoid(hostText, 'CBD') != null) return null;
-        return m[1];
+        return m[0];
       })() ||
       null;
 
@@ -226,12 +255,12 @@
       !!(host && host.querySelector && host.querySelector('s, del, [class*="special" i]')) ||
       !!(product.special || product.on_sale || product.is_special);
 
-    // Do not forward raw potency — extractProductData would overwrite mg strings with bare %.
     const summary = {
       id: id != null ? String(id) : undefined,
       slug: slug != null ? String(slug) : undefined,
       name: name != null ? String(name) : undefined,
       cannabinoids: Object.keys(cannabinoids).length ? cannabinoids : undefined,
+      potency: sunnysidePotencyForExtract(potency, cannabinoids),
       terpenes: product.terpenes,
       price: price || undefined,
       weightText: weightText ? String(weightText) : undefined,

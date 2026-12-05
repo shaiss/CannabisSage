@@ -1229,21 +1229,37 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
     function provenanceRaw() { return undefined; }
   `;
   const syBridgeFns = vm.runInNewContext(
-    `${syBridgeDeps}\n${syBridgeCode.slice(sySumStart, sySumEnd)}\n({ parseListedCannabinoid, summarizeSunnyside })`,
+    `${syBridgeDeps}\n${syBridgeCode.slice(sySumStart, sySumEnd)}\n({ parseListedCannabinoid, summarizeSunnyside, sunnysidePotencyForExtract })`,
     { console }
   );
   const syBridgeMg = syBridgeFns.summarizeSunnyside(
-    { id: 7744403, name: 'Bits Acai Embrace Soft Troches', potency: { thc: 0.17 }, price: '$25.00' },
+    {
+      id: 7744403,
+      name: 'Bits Acai Embrace Soft Troches',
+      potency: { thc: 0.17, totalTHC: 0.17, terps: 0.4 },
+      price: '$25.00'
+    },
     { textContent: 'Bits Acai Embrace Soft Troches THC: 100mg $25.00', querySelector: () => null }
   );
   assert(syBridgeMg.cannabinoids?.THC === '100mg', `sy bridge host mg wins, got ${syBridgeMg.cannabinoids?.THC}`);
-  assert(!syBridgeMg.potency, 'sy bridge does not forward raw potency (avoids % overwrite)');
+  assert(syBridgeMg.potency?.terps === 0.4, 'sy bridge keeps potency terps');
+  assert(syBridgeMg.potency?.thc == null, 'sy bridge drops bare thc % when host listed mg');
+  assert(syBridgeMg.potency?.totalTHC == null, 'sy bridge drops totalTHC % when host listed mg');
   assert(syBridgeMg.price === 25, `sy bridge price ${syBridgeMg.price}`);
   const syExtracted = CSI.extractProductData(
-    { id: syBridgeMg.id, name: syBridgeMg.name, cannabinoids: syBridgeMg.cannabinoids, potency: { thc: 0.17 } },
+    {
+      id: syBridgeMg.id,
+      name: syBridgeMg.name,
+      cannabinoids: syBridgeMg.cannabinoids,
+      potency: syBridgeMg.potency
+    },
     'https://www.sunnyside.shop/product/7744403'
   );
   assert(syExtracted.cannabinoids?.THC === '100mg', 'extractProductData keeps mg over potency %');
+  assert(
+    CSI.parseListedCannabinoid('THC: 1,000mg', 'THC') === '1000mg',
+    'listed cannabinoid accepts comma-grouped mg'
+  );
 
   // Percent flower regression — still % on card + PDP
   const syFlowerHints = CSI.adapters.sunnyside.parseListingHints({

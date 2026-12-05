@@ -3994,6 +3994,59 @@ assert(allowedCached.fromCache === true, 'authorized store-109 page may use bare
 assert(allowedCached.name === 'Stale bare cache', 'authorized cache hit returns cached product');
 assert(fetchMessages === 0, 'authorized cache hit does not hit network');
 
+// Labeled-% chemRep: pre-upgrade numeric host % caches must miss
+assert(CSI.PDP_CACHE_CHEM_REP === 1, 'PDP chemRep version for labeled %');
+const chemRepRec = CSI.buildPdpCacheRecord(
+  { name: 'Cached Flower', cannabinoids: { THC: '25.5%' }, status: 'ok' },
+  { url: 'https://www.sunnyside.shop/product/chem-rep' }
+);
+assert(chemRepRec?.chemRep === CSI.PDP_CACHE_CHEM_REP, 'cache record stamps chemRep');
+{
+  const storageSrcChem = fs.readFileSync(path.join(ext, 'lib/csi-storage.js'), 'utf8');
+  assert(
+    storageSrcChem.includes('PDP_CACHE_CHEM_REP') && storageSrcChem.includes('chemRep'),
+    'getPdpCache invalidates mismatched chemRep'
+  );
+  const mem = Object.create(null);
+  const prevStorage = CSI.storage;
+  const prevChromeStorage = sandbox.chrome.storage;
+  sandbox.chrome.storage = {
+    local: {
+      get: (keys, cb) => {
+        const out = {};
+        const list = Array.isArray(keys) ? keys : keys == null ? Object.keys(mem) : [keys];
+        for (const k of list) if (Object.prototype.hasOwnProperty.call(mem, k)) out[k] = mem[k];
+        cb(out);
+      },
+      set: (obj, cb) => {
+        Object.assign(mem, obj);
+        cb && cb();
+      },
+      remove: (keys, cb) => {
+        for (const k of Array.isArray(keys) ? keys : [keys]) delete mem[k];
+        cb && cb();
+      }
+    }
+  };
+  loadScripts(['lib/csi-storage.js'], sandbox);
+  const versionedUrl = 'https://www.sunnyside.shop/product/versioned';
+  const staleKeyUrl = 'https://www.sunnyside.shop/product/stale-pct';
+  await CSI.storage.setPdpCache(versionedUrl, chemRepRec);
+  const versionedHit = await CSI.storage.getPdpCache(versionedUrl);
+  assert(versionedHit?.chemRep === CSI.PDP_CACHE_CHEM_REP, 'versioned cache hits');
+  assert(versionedHit?.cannabinoids?.THC === '25.5%', 'versioned cache keeps labeled %');
+  const staleStorageKey = `csi_pdp:${staleKeyUrl}`;
+  mem[staleStorageKey] = {
+    fetchedAt: Date.now(),
+    data: { url: staleKeyUrl, name: 'Stale', cannabinoids: { THC: 0.5 }, status: 'ok' }
+  };
+  const staleMiss = await CSI.storage.getPdpCache(staleKeyUrl);
+  assert(staleMiss == null, 'pre-chemRep numeric host % cache misses');
+  assert(!Object.prototype.hasOwnProperty.call(mem, staleStorageKey), 'stale chemRep entry removed');
+  sandbox.chrome.storage = prevChromeStorage;
+  CSI.storage = prevStorage;
+}
+
 // Picks for you (v1.3.20) — Pro, popup-only, cached menus
 assert(fs.existsSync(path.join(ext, 'lib/csi-picks.js')), 'csi-picks.js present');
 assert(featuresSrcPref.includes('picksForYou: true'), 'picksForYou is Pro');

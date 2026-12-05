@@ -223,6 +223,13 @@
       await storageRemove([key]);
       return null;
     }
+    // Drop pre-labeled-% caches: bare numeric host % (e.g. 0.5) is indistinguishable
+    // from fiber weight-% and can be wrongly dropped beside sibling mg on merge.
+    const expectedRep = CSI.PDP_CACHE_CHEM_REP;
+    if (expectedRep != null && entry.data.chemRep !== expectedRep) {
+      await storageRemove([key]);
+      return null;
+    }
     return entry.data;
   }
 

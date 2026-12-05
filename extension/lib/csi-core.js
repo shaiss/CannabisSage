@@ -8,6 +8,8 @@
   const VERSION = '1.3.33';
   const MAX_COMPARE = 3;
   const CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
+  /** PDP cache chem shape: labeled host `%` as `"N%"` (vs bare fiber numbers). */
+  const PDP_CACHE_CHEM_REP = 1;
   const ACCENT_ORANGE = '#FF6B35';
   const ACCENT_DARK = '#2C3E50';
 
@@ -1062,7 +1064,8 @@
       name: product.name ? String(product.name) : '',
       cannabinoids: product.cannabinoids,
       terpenes: product.terpenes,
-      status: product.status || 'ok'
+      status: product.status || 'ok',
+      chemRep: PDP_CACHE_CHEM_REP
     };
     if (product.price != null) rec.price = product.price;
     if (product.weightText) rec.weightText = product.weightText;
@@ -1642,6 +1645,7 @@
     VERSION,
     MAX_COMPARE,
     CACHE_TTL_MS,
+    PDP_CACHE_CHEM_REP,
     ACCENT_ORANGE,
     ACCENT_DARK,
     DEBUG,

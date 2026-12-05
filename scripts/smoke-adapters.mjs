@@ -1539,6 +1539,18 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
     );
   }
 
+  // No primary node: product h1 beats a generic document title
+  {
+    const parsed = CSI.adapters.sunnyside.parseProductHtml(
+      `<html><head><title>Sunnyside | Medical &amp; Recreational Cannabis Dispensaries</title></head><body><h1>Standalone Flower</h1><p>THC: 20%</p></body></html>`,
+      'https://www.sunnyside.shop/product/standalone'
+    );
+    assert(
+      parsed.name === 'Standalone Flower',
+      `h1 beats generic doc.title, got ${parsed.name}`
+    );
+  }
+
   // No primary node / no title page — show nothing (no body fallback)
   {
     const unsure = CSI.adapters.sunnyside.parseProductHtml(

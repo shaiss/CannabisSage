@@ -404,10 +404,12 @@
       if (!root?.querySelector) return '';
       return String(root.querySelector('h1')?.textContent || '').trim();
     };
+    // Primary node first; then a real product h1; generic doc.title last
+    // (never unscoped related `.product-name`).
     const title =
       titleFromPrimary(primary) ||
-      doc.title?.split('|')[0]?.trim() ||
       h1Only(doc) ||
+      doc.title?.split('|')[0]?.trim() ||
       undefined;
     const priceScope = primary ? spacedText(primary) : '';
     const price = CSI.parsePrice(priceScope) || CSI.parsePrice(doc.body?.innerText || '');

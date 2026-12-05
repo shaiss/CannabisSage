@@ -2154,6 +2154,16 @@ assert(pdpSrc.includes('clearPdpBuyboxChemInject'), 'PDP still refuses buy-colum
   assert(pdpSrc.includes('renderPanel(panelProduct)'), 'expand/collapse re-renders latest panelProduct');
   assert(pdpSrc.includes('!panelProduct'), 'expand/collapse skips when panelProduct is cleared');
   assert(pdpSrc.includes('focusReplacementToggle'), 'Show/Hide remount restores keyboard focus');
+  assert(pdpSrc.includes('shouldTransferToggleFocus'), 'Show/Hide re-checks focus after storage wait');
+  assert(
+    pdpSrc.includes('activeElementIsBodyOrGone') &&
+      pdpSrc.includes('shouldTransferToggleFocus(toggle, hadFocus)'),
+    'focus transfers when toggle had focus or remount dropped focus to body; not when user moved elsewhere'
+  );
+  assert(
+    (pdpSrc.match(/focusReplacementToggle\(transfer\)/g) || []).length >= 2,
+    'both Show and Hide paths restore focus on the replacement toggle'
+  );
   // Loading → loaded must reuse panelExpanded; never force true on product paint.
   const startPdpSrc = pdpSrc.slice(pdpSrc.indexOf('async function startPdp'), pdpSrc.indexOf('CSI.routes = CSI.routes'));
   assert(startPdpSrc.includes("renderPanel({ status: 'loading' })"), 'start paints loading via renderPanel');

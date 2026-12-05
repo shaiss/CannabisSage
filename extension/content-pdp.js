@@ -824,16 +824,35 @@
     document.querySelectorAll('#csi-pdp-panel,[data-csi-pdp]').forEach((n) => n.remove());
   }
 
-  /** After Show/Hide remount, keep keyboard focus on the replacement toggle. */
+  function activeElementIsBodyOrGone() {
+    const ae = document.activeElement;
+    return !ae || ae === document.body || ae === document.documentElement;
+  }
+
+  /**
+   * After Show/Hide remount, keep keyboard focus on the replacement toggle.
+   * Call only when the initiating control had focus and the user did not move
+   * elsewhere during the storage wait; remount typically drops focus to body.
+   */
   function focusReplacementToggle(shouldFocus) {
     if (!shouldFocus) return;
     const root = document.getElementById('csi-pdp-panel');
     if (!root) return;
+    const ae = document.activeElement;
+    // Don't steal focus if the user already moved to another control.
+    if (ae && !activeElementIsBodyOrGone() && !root.contains(ae)) return;
     if (root.matches('[data-csi-pdp-tab]')) {
       root.focus();
       return;
     }
     root.querySelector('.csi-pdp-collapse')?.focus();
+  }
+
+  /** True when focus is still on the initiating toggle, or already on body/html. */
+  function shouldTransferToggleFocus(toggle, hadFocus) {
+    if (!hadFocus || !toggle) return false;
+    const ae = document.activeElement;
+    return ae === toggle || activeElementIsBodyOrGone();
   }
 
   function wirePanelChrome(panel) {
@@ -844,12 +863,16 @@
     panel.querySelector('.csi-pdp-collapse')?.addEventListener('click', async (event) => {
       event.preventDefault();
       event.stopPropagation();
-      const keepFocus = document.activeElement === event.currentTarget;
+      const toggle = event.currentTarget;
+      const hadFocus = document.activeElement === toggle;
       await setPanelExpanded(false);
       if (!active || panelDismissed || !panelProduct) return;
+      // Re-check after storage wait — do not steal if the user moved elsewhere.
+      const transfer = shouldTransferToggleFocus(toggle, hadFocus);
       // Use latest panelProduct — the click may have started on a loading stub.
       renderPanel(panelProduct);
-      focusReplacementToggle(keepFocus);
+      // Remount removes the toggle; focus usually falls to body — restore then.
+      focusReplacementToggle(transfer);
     });
   }
 
@@ -871,12 +894,14 @@
     (document.documentElement || document.body).appendChild(panel);
     watchCollapsedTabPlacement(panel);
     panel.addEventListener('click', async (event) => {
-      const keepFocus = document.activeElement === event.currentTarget;
+      const toggle = event.currentTarget;
+      const hadFocus = document.activeElement === toggle;
       await setPanelExpanded(true);
       if (!active || panelDismissed || !panelProduct) return;
+      const transfer = shouldTransferToggleFocus(toggle, hadFocus);
       // Prefer the latest product; expand must not repaint a stale loading stub.
       renderPanel(panelProduct);
-      focusReplacementToggle(keepFocus);
+      focusReplacementToggle(transfer);
     });
   }
 

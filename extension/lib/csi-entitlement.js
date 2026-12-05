@@ -1,6 +1,6 @@
 /**
  * Entitlement — license activate/validate against CannabisSage web API.
- * No card collection in the extension; upgrade deep-links to Stripe Checkout on the site.
+ * No card collection in the extension. Pro purchase is paused; openUpgrade is a no-op.
  */
 (/**
  * License storage and Pro checks shared by the popup and the service worker.
@@ -167,9 +167,12 @@ function (global) {
     }
   }
 
+  /**
+   * Pro checkout is paused. Surfaces say "Pro is coming soon" instead of opening pricing.
+   * Kept as a no-op so residual callers do not navigate to checkout.
+   */
   async function openUpgrade() {
-    const config = await loadConfig();
-    chrome.tabs?.create?.({ url: config.upgradeUrl }) || window.open(config.upgradeUrl, '_blank');
+    return;
   }
 
   async function openManage() {

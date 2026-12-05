@@ -1858,7 +1858,7 @@ assert(
   // Exercise real loadDigestUi with commitSavedDigest {ok:false}.
   const loadDigestSrc = popupJs.slice(
     popupJs.indexOf('async function loadDigestUi'),
-    popupJs.indexOf("document.getElementById('digest-upgrade')")
+    popupJs.indexOf("document.getElementById('digest-saved-list').addEventListener")
   );
   assert(loadDigestSrc.includes('commitSavedDigest'), 'extracted loadDigestUi');
   nodes['digest-status'].hidden = true;

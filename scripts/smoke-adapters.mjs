@@ -3695,7 +3695,8 @@ assert(
 );
 assert(fs.readFileSync(path.join(ext, 'lib/csi-core.js'), 'utf8').includes("onSale: !!product.onSale") || fs.readFileSync(path.join(ext, 'lib/csi-core.js'), 'utf8').includes('rec.onSale'), 'cache record can keep onSale');
 
-// #89 layout fixture: mount.bottom <= card.bottom (real Chromium geometry)
+// #89 layout fixture: mount.bottom <= card.bottom (real Chromium geometry).
+// Optional — script header is still "no Chrome required"; skip when no browser.
 {
   const fixture = path.join(__dirname, 'fixtures/zenleaf-card-mount-layout.html');
   assert(fs.existsSync(fixture), 'zenleaf card mount layout fixture present');
@@ -3720,23 +3721,26 @@ assert(fs.readFileSync(path.join(ext, 'lib/csi-core.js'), 'utf8').includes("onSa
       /* try next */
     }
   }
-  assert(chromeBin, 'Chrome/Chromium required for zenleaf mount layout fixture');
-  const dumped = spawnSync(
-    chromeBin,
-    [
-      '--headless=new',
-      '--disable-gpu',
-      '--no-sandbox',
-      '--allow-file-access-from-files',
-      '--dump-dom',
-      'file://' + fixture
-    ],
-    { encoding: 'utf8', timeout: 30000, maxBuffer: 4 * 1024 * 1024 }
-  );
-  assert(dumped.status === 0, `layout fixture chrome exit ${dumped.status}: ${dumped.stderr || ''}`);
-  const marker = (dumped.stdout || '').match(/data-csi-layout="([^"]+)"/);
-  assert(marker, 'layout fixture did not emit data-csi-layout');
-  assert(marker[1] === 'PASS', `layout fixture failed: ${marker[1]}`);
+  if (!chromeBin) {
+    console.warn('smoke-adapters: skip zenleaf mount layout fixture (no Chrome/Chromium)');
+  } else {
+    const dumped = spawnSync(
+      chromeBin,
+      [
+        '--headless=new',
+        '--disable-gpu',
+        '--no-sandbox',
+        '--allow-file-access-from-files',
+        '--dump-dom',
+        'file://' + fixture
+      ],
+      { encoding: 'utf8', timeout: 30000, maxBuffer: 4 * 1024 * 1024 }
+    );
+    assert(dumped.status === 0, `layout fixture chrome exit ${dumped.status}: ${dumped.stderr || ''}`);
+    const marker = (dumped.stdout || '').match(/data-csi-layout="([^"]+)"/);
+    assert(marker, 'layout fixture did not emit data-csi-layout');
+    assert(marker[1] === 'PASS', `layout fixture failed: ${marker[1]}`);
+  }
 }
 
 console.log('smoke-adapters: OK');

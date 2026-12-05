@@ -181,7 +181,8 @@
   /**
    * Card/PDP text potency for a cannabinoid label (THC, CBD, …).
    * Prefer % (range mid-point or single); else total-mg. Never converts mg↔%.
-   * Returns a number (percent), a `"Nmg"` string, or null.
+   * Returns a `"N%"` string for labeled percents (keeps provenance vs bare fiber
+   * numbers), a `"Nmg"` string for milligrams, or null.
    */
   function parseListedCannabinoid(text, label) {
     const src = String(text || '');
@@ -199,11 +200,12 @@
     if (range) {
       const a = toNum(range[1]);
       const b = toNum(range[2]);
-      if (a != null && b != null) return (a + b) / 2;
+      if (a != null && b != null) return `${(a + b) / 2}%`;
     }
     const single = src.match(new RegExp(`${esc}\\s*:?\\s*${num}\\s*%`, 'i'));
     if (single) {
-      return toNum(single[1]);
+      const n = toNum(single[1]);
+      return n == null ? null : `${n}%`;
     }
     const mg = src.match(new RegExp(`${esc}\\s*:?\\s*${num}\\s*mg\\b`, 'i'));
     if (!mg) return null;

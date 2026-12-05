@@ -160,10 +160,13 @@
     if (range) {
       const a = toNum(range[1]);
       const b = toNum(range[2]);
-      if (a != null && b != null) return (a + b) / 2;
+      if (a != null && b != null) return `${(a + b) / 2}%`;
     }
     const single = src.match(new RegExp(`${esc}\\s*:?\\s*${num}\\s*%`, 'i'));
-    if (single) return toNum(single[1]);
+    if (single) {
+      const n = toNum(single[1]);
+      return n == null ? null : `${n}%`;
+    }
     const mg = src.match(new RegExp(`${esc}\\s*:?\\s*${num}\\s*mg\\b`, 'i'));
     if (!mg) return null;
     const n = toNum(mg[1]);

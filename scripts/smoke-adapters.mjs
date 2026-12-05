@@ -1173,7 +1173,7 @@ const syParsed = CSI.adapters.sunnyside.parseProductHtml(
   syHtml,
   'https://www.sunnyside.shop/product/1'
 );
-assert(String(syParsed.cannabinoids.THC) === '25.5', 'sy thc');
+assert(String(syParsed.cannabinoids.THC) === '25.5%', 'sy thc');
 assert(
   Array.isArray(syParsed.terpenes) && syParsed.terpenes.some((t) => t.name === 'Limonene'),
   'sy limonene'
@@ -1250,7 +1250,7 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
     { id: 2, name: 'Blue Dream', potency: { thc: 20.1, terps: 1.2 }, price: '$45.00' },
     { textContent: 'Blue Dream THC: 25.5% 3.5g $45.00', querySelector: () => null }
   );
-  assert(syBridgeHostPct.cannabinoids?.THC === 25.5, 'sy bridge host % wins');
+  assert(syBridgeHostPct.cannabinoids?.THC === '25.5%', 'sy bridge host % wins');
   assert(syBridgeHostPct.potency?.thc == null, 'sy bridge drops bare thc when host listed %');
   assert(syBridgeHostPct.potency?.terps === 1.2, 'sy bridge keeps terps when host listed %');
   const syExtracted = CSI.extractProductData(
@@ -1266,6 +1266,10 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
   assert(
     CSI.parseListedCannabinoid('THC: 1,000mg', 'THC') === '1000mg',
     'listed cannabinoid accepts comma-grouped mg'
+  );
+  assert(
+    CSI.parseListedCannabinoid('THC: 0.5%', 'THC') === '0.5%',
+    'listed cannabinoid keeps sub-1 host % as labeled string'
   );
   const syThcaMg = CSI.extractProductData(
     { cannabinoids: { THCA: '100mg' }, potency: { totalTHC: 0.17, thc: 0.2 } },
@@ -1288,10 +1292,10 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
   );
   // Host listed both THC% and THCA mg — keep both; display prefers THC-first %.
   const syBothListed = CSI.extractProductData(
-    { cannabinoids: { THC: 25.5, THCA: '100mg' }, potency: { thc: 0.2 } },
+    { cannabinoids: { THC: '25.5%', THCA: '100mg' }, potency: { thc: 0.2 } },
     'https://www.sunnyside.shop/product/both-listed'
   );
-  assert(syBothListed.cannabinoids?.THC === 25.5, 'host-listed THC % preserved beside THCA mg');
+  assert(syBothListed.cannabinoids?.THC === '25.5%', 'host-listed THC % preserved beside THCA mg');
   assert(syBothListed.cannabinoids?.THCA === '100mg', 'host-listed THCA mg preserved beside THC %');
   assert(
     CSI.readListedThcDisplay(syBothListed.cannabinoids)?.unit === 'percent' &&
@@ -1302,16 +1306,16 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
     { id: 4, name: 'Mixed Labels', potency: { thc: 0.17, thca: 0.2 }, price: '$30.00' },
     { textContent: 'Mixed Labels THC: 25.5% THCA: 100mg $30.00', querySelector: () => null }
   );
-  assert(syBridgeBoth.cannabinoids?.THC === 25.5, 'sy bridge keeps host THC % with THCA mg');
+  assert(syBridgeBoth.cannabinoids?.THC === '25.5%', 'sy bridge keeps host THC % with THCA mg');
   assert(syBridgeBoth.cannabinoids?.THCA === '100mg', 'sy bridge keeps host THCA mg with THC %');
   const syHostPct = CSI.extractProductData(
-    { cannabinoids: { THC: 25.5 }, potency: { thc: 20.1 } },
+    { cannabinoids: { THC: '25.5%' }, potency: { thc: 20.1 } },
     'https://www.sunnyside.shop/product/flower-host-pct'
   );
-  assert(syHostPct.cannabinoids?.THC === 25.5, 'host-listed % not overwritten by potency');
+  assert(syHostPct.cannabinoids?.THC === '25.5%', 'host-listed % not overwritten by potency');
   assert(
-    CSI.readListedThcDisplay({ THC: 25.5, totalTHC: '100mg' })?.unit === 'percent' &&
-      CSI.readListedThcDisplay({ THC: 25.5, totalTHC: '100mg' })?.percent === 25.5,
+    CSI.readListedThcDisplay({ THC: '25.5%', totalTHC: '100mg' })?.unit === 'percent' &&
+      CSI.readListedThcDisplay({ THC: '25.5%', totalTHC: '100mg' })?.percent === 25.5,
     'listed display keeps earlier THC % ahead of later totalTHC mg'
   );
   assert(
@@ -1326,19 +1330,19 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
     closest: () => null,
     parentElement: null
   });
-  assert(syFlowerHints.cannabinoids?.THC === 25.5, `sy flower card thc %, got ${syFlowerHints.cannabinoids?.THC}`);
-  assert(syFlowerHints.cannabinoids?.CBD === 0.1, `sy flower card cbd %, got ${syFlowerHints.cannabinoids?.CBD}`);
+  assert(syFlowerHints.cannabinoids?.THC === '25.5%', `sy flower card thc %, got ${syFlowerHints.cannabinoids?.THC}`);
+  assert(syFlowerHints.cannabinoids?.CBD === '0.1%', `sy flower card cbd %, got ${syFlowerHints.cannabinoids?.CBD}`);
   const syFlowerPdp = CSI.adapters.sunnyside.parseProductHtml(
     `<html><body><h1>Blue Dream</h1><p>THC: 25.5%</p><p>CBD: 0.1%</p><p>3.5g $45.00</p></body></html>`,
     'https://www.sunnyside.shop/product/flower-1'
   );
-  assert(Number(syFlowerPdp.cannabinoids.THC) === 25.5, 'sy flower pdp keeps percent');
+  assert(syFlowerPdp.cannabinoids.THC === '25.5%', 'sy flower pdp keeps percent');
   assert(CSI.parsePercent(syFlowerPdp.cannabinoids.THC) === 25.5, 'sy flower parsePercent keeps %');
   const syBridgePct = syBridgeFns.summarizeSunnyside(
     { id: 1, name: 'Blue Dream', potency: { thc: 25.5 }, price: '$45.00' },
     { textContent: 'Blue Dream THC: 25.5% 3.5g $45.00', querySelector: () => null }
   );
-  assert(syBridgePct.cannabinoids?.THC === 25.5, 'sy bridge percent flower unchanged');
+  assert(syBridgePct.cannabinoids?.THC === '25.5%', 'sy bridge percent flower unchanged');
   assert(syBridgePct.weightText === '3.5g', `sy bridge flower weight, got ${syBridgePct.weightText}`);
 
   // Live Phoenixville capture (Dec 5 2026): fiber potency.thc is weight-% while
@@ -1392,9 +1396,18 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
       CSI.readListedThcDisplay(mergedThcaMg)?.mg === 100,
     'display shows THCA mg after merge drops bare sibling %'
   );
-  const mergedHostPct = CSI.mergeCannabinoidsPreferMg({ THCA: '100mg' }, { THC: 25.5 });
-  assert(mergedHostPct.THC === 25.5, 'merge keeps explicit host THC % (>=1) with THCA mg');
+  const mergedHostPct = CSI.mergeCannabinoidsPreferMg({ THCA: '100mg' }, { THC: '25.5%' });
+  assert(mergedHostPct.THC === '25.5%', 'merge keeps explicit host THC % with THCA mg');
   assert(mergedHostPct.THCA === '100mg', 'merge keeps THCA mg with host THC %');
+  const mergedSub1HostPct = CSI.mergeCannabinoidsPreferMg({ THCA: '100mg' }, { THC: '0.5%' });
+  assert(
+    mergedSub1HostPct.THC === '0.5%',
+    'merge preserves labeled sub-1 host % beside THCA mg'
+  );
+  assert(
+    CSI.mergeCannabinoidsPreferMg({ THCA: '100mg' }, { THC: 0.5 }).THC == null,
+    'merge still drops bare sub-1 fiber % beside THCA mg'
+  );
   // Explicit 0mg still blocks sibling bare % in extract
   const zeroMgFamily = CSI.extractProductData(
     { cannabinoids: { THCA: '0mg' }, potency: { thc: 0.17 } },
@@ -1951,7 +1964,7 @@ assert(
     textContent: 'Biscotti BRIQ THC: 90.17% CBD: 0% $35.00 $85.00',
     querySelector: () => null,
     closest: () => null
-  }).cannabinoids?.THC === 90.17,
+  }).cannabinoids?.THC === '90.17%',
   'curaleaf listing hints parse THC'
 );
 

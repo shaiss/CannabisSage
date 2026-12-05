@@ -358,7 +358,7 @@ Pro only, same `multiStore` gate. From the cross-store section: each allowlisted
 | Reason is plain (close listed chem, similar name, same category) — not “identical” unless it truly is | |
 | Links stay on already-supported adapter hosts (http/https only) | |
 | Pro, PDP with no other-store cache: calm “No cached matches…” note, no red error, no extra fetch | |
-| Free: soft Pro note + Upgrade; no store switcher / Open chips; chem panel and same-menu neighbors still show; no card form | |
+| Free: in-extension **Pro is coming soon** copy (does not open the website); no store switcher / Open chips; chem panel and same-menu neighbors still show; no card form | |
 | Copy does not make medical/effects claims | |
 | `node scripts/smoke-adapters.mjs` exits 0 | |
 
@@ -392,11 +392,11 @@ Opt-in, Free, `chrome.storage.local` only (`csi_taste_profile`). Nothing is writ
 
 ## Picks for you (v1.3.20+)
 
-Pro-gated popup view. Reads the local taste profile (`csi_taste_profile`) and already-cached listing/PDP rows for the profile’s home and secondary stores. Filter by form, size, ratio, THC band, skip brands, and never-again; then rank by listed chem match and net listed price (deal preference + trip budget). Cached data only — no new fetches, no `chrome.storage.sync`, no profile data on the host page. Free sees Upgrade, not the list. Alerts and account sync stay deferred.
+Pro-gated popup view. Reads the local taste profile (`csi_taste_profile`) and already-cached listing/PDP rows for the profile’s home and secondary stores. Filter by form, size, ratio, THC band, skip brands, and never-again; then rank by listed chem match and net listed price (deal preference + trip budget). Cached data only — no new fetches, no `chrome.storage.sync`, no profile data on the host page. Free sees in-extension **Pro is coming soon** copy, not the list. The copy does not open the website. Alerts and account sync stay deferred.
 
 | Step | Pass? |
 | --- | --- |
-| Free: picks section shows Upgrade; no ranked list | |
+| Free: picks section shows in-extension **Pro is coming soon** copy and does not open the website; no ranked list | |
 | Pro, profile off / missing: calm empty state (turn on profile), not an error | |
 | Pro, profile on, no home/secondary stores: empty state asks to set stores | |
 | Pro, stores set, no cache for those stores: empty state asks to visit a supported menu | |
@@ -409,14 +409,14 @@ Pro-gated popup view. Reads the local taste profile (`csi_taste_profile`) and al
 
 ## Restock and deal digest (v1.3.31+)
 
-Pro, popup only. Save is on every supported listing and product page (same control, no per-store gate). The digest lists saved products that came back in stock, dropped in listed price, or picked up a sale or a below-median deal since the last digest. At most one new digest every 24 hours. Built from pages you open — no background refresh. Free sees Upgrade (same site pricing link). No card form. Copy does not name a retailer or make medical or effects claims.
+Pro, popup only. Save is on every supported listing and product page (same control, no per-store gate). The digest lists saved products that came back in stock, dropped in listed price, or picked up a sale or a below-median deal since the last digest. At most one new digest every 24 hours. Built from pages you open — no background refresh. Free sees in-extension **Pro is coming soon** copy (it does not open the website). No card form. Copy does not name a retailer or make medical or effects claims.
 
 | Step | Pass? |
 | --- | --- |
 | Listing and product page show **Save** on Free and Pro, on more than one supported store | |
 | Save, reload: button reads **Saved**. Popup lists the product with **Open product** | |
 | Remove in the popup clears it on the menu after reload | |
-| Free: digest section shows Upgrade; no restock, price, or deal lines | |
+| Free: digest section shows in-extension **Pro is coming soon** copy and does not open the website; no restock, price, or deal lines | |
 | Pro, save a product, no later change: quiet note, no invented price | |
 | Pro, see the product out of stock, then listed again: digest includes **Back in stock** and **Open product** | |
 | Pro, listed price lower than the last digest: **Listed price dropped** with the two listed prices | |
@@ -436,7 +436,7 @@ One calm chip, free and Pro. Copy must not name a retailer or make medical/effec
 | Listing: chip once in the filter bar, next to the title — not on every badge row | |
 | PDP: chip inside the floating panel header (not the buy column) | |
 | Expand mentions listed cannabinoids, primary terps, compare, and optional Pro tools; chemistry still visible on Free | |
-| Chip has no Upgrade control (soft Pro line only). Existing Upgrade on the Free filter bar is unchanged | |
+| Chip has no purchase control (soft Pro line only). The Free filter bar shows in-extension **Pro is coming soon** copy and does not open the website | |
 
 ## Remote denylist (v1.3.6+)
 
@@ -475,20 +475,22 @@ Extension fetches `/partners.json` (same origin/TTL as denylist). Calm chip on l
 | No DNS TXT or `/.well-known` fetch | |
 | `node scripts/smoke-partners.mjs` exits 0 | |
 
-## P3 — Monetization (Stripe test mode)
+## P3 — Monetization
 
-Prereq: `cd web && npm i && npm run dev` with `.env.local` Stripe test keys; `stripe listen --forward-to localhost:3000/api/webhook`. For entitlement against that local server, run `scripts/prepare-unpacked-dev.sh` and load unpacked from `dist/unpacked-dev` (the published `extension/` manifest has no localhost hosts), then set `chrome.storage.local.csi_api_base` to `http://localhost:3000`.
+Pro is coming soon. The public landing has no checkout button and no price. Checkout steps below are not applicable while Pro is coming soon.
+
+Prereq for existing-license and local entitlement checks: `cd web && npm i && npm run dev` with `.env.local` test keys; `stripe listen --forward-to localhost:3000/api/webhook`. For entitlement against that local server, run `scripts/prepare-unpacked-dev.sh` and load unpacked from `dist/unpacked-dev` (the published `extension/` manifest has no localhost hosts), then set `chrome.storage.local.csi_api_base` to `http://localhost:3000`.
 
 | Step | Pass? |
 | --- | --- |
-| Landing `/` shows promo price + Free vs Pro | |
-| Checkout button redirects to Stripe Checkout (hosted) | |
-| Success page shows `CSG-…` license key | |
-| Popup → Activate license → status Pro | |
-| Sunnyside: filters unlock; Free shows Upgrade on filter bar | |
+| Landing `/` has no checkout button and no price (coming-soon section) | |
+| Public checkout is not applicable while Pro is coming soon | |
+| Issuing a license from a public checkout success page is not applicable while Pro is coming soon | |
+| Popup → Activate license → status Pro (existing key) | |
+| Sunnyside: filters unlock with an active license; Free shows in-extension **Pro is coming soon** copy on the filter bar and does not open the website | |
 | Zen Leaf (and other partners) without Pro: listing badges + PDP panel same as Sunnyside; no multi-store coverage gate banner | |
 | Zen Leaf with Pro: taste-map / filters / cross-store soft match unlock | |
-| Manage → Customer Portal (test) | |
+| Manage → account page (existing license) | |
 | Cancel sub → webhook → validate inactive → Pro features lock | |
 
 ## Explicitly out of scope (do not fail v1.3)

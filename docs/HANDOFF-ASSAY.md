@@ -15,7 +15,7 @@
 | P0 | Done | Persist compare, PDP, badges, 6h TTL cache, `/products/*`, empty/error UX, `TESTING.md` |
 | P1 | Done | Taste-map + popup, filters/sort, glossary, CSV/JSON export, deal/$/mg |
 | P2 | Done | `extension/adapters/*`, Sunnyside / Zen Leaf / TerraVida(Malvern), `docs/ADAPTERS.md` |
-| P3 | Done (code + stubs) | `web/` Next.js + Stripe Checkout + license APIs, extension entitlement, `docs/MONETIZATION.md` |
+| P3 | Done (code + stubs) | `web/` Next.js landing (no live checkout; Pro coming soon) + license APIs, extension entitlement, `docs/MONETIZATION.md` |
 
 Version: **extension 1.3.3** · Pack: `./scripts/pack-extension.sh` → `dist/cannabis-sage-1.3.3.zip`
 
@@ -52,13 +52,13 @@ cd web && npm ci && npm run build
 ./scripts/pack-extension.sh
 ```
 
-Manual matrix: `TESTING.md` (incl. Stripe test-mode section).
+Manual matrix: `TESTING.md` (P3 checkout steps are not applicable while Pro is coming soon).
 
 ## Constraints (do not regress)
 
 - No medical / effects claims in UI or store copy  
 - No remote code loaders / eval of network JS  
-- No card collection inside the extension (Stripe Checkout on site only)  
+- No card collection inside the extension. There is no live checkout; Pro is coming soon.  
 - Host permissions only for verified ecommerce + entitlement API origins  
 
 ## Out of scope for this PR

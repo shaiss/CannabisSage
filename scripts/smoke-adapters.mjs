@@ -1976,7 +1976,20 @@ assert(pdpSrc.includes('clearPdpBuyboxChemInject'), 'PDP still refuses buy-colum
       pdpSrc.includes('observePlacementRoots({ full: true })'),
       'new shadow roots from the late scan trigger re-place'
     );
+    assert(
+      !/placeCollapsedTab[\s\S]{0,200}observePlacementRoots\(\{\s*full:\s*true/.test(pdpSrc),
+      'placeCollapsedTab does not full-scan shadows on every scroll/resize'
+    );
     assert(pdpSrc.includes('nodeLooksLikePlacementChrome'), 'shadow churn ignores non-CTA mutations');
+    assert(
+      pdpSrc.includes('nodeLooksLikePriceLeaf') && pdpSrc.includes('[class*="price" i]'),
+      'shadow mutation filter includes price leaves used as obstacles'
+    );
+    assert(
+      pdpSrc.includes('collectOpenShadowRootsFrom') &&
+        /shadowRoot\.querySelectorAll\('\*'\)/.test(pdpSrc),
+      'added-host walk discovers nested open shadow roots'
+    );
 
     // Regression: pre-existing host that attaches an open shadow root after watch starts.
     // attachShadow emits no childList — discovery must come from the late scan / re-place path.

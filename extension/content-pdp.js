@@ -495,8 +495,8 @@
 
   function placeCollapsedTab(panel) {
     if (!panel || !panel.isConnected || !CSI.ui?.pickCollapsedTabSlot) return;
-    // Pick up open roots attached since the last pass (attachShadow is silent).
-    observePlacementRoots({ full: true });
+    // No full shadow discovery here — scroll/resize/mutation already throttle that.
+    // Full scans stay on watcher startup + the bounded late-attachShadow poll.
     const applyOnce = () => {
       if (!panel.isConnected) return;
       const box = panel.getBoundingClientRect();
@@ -530,17 +530,44 @@
     }, delayMs);
   }
 
+  // Keep in sync with collectHostObstacleRects (CTA / title / price / launcher).
+  const PLACEMENT_CHROME_SEL =
+    'button, a, [role="button"], h1, iframe, input[type="submit"], input[type="button"], [class*="price" i], [data-testid*="price" i]';
+
+  function nodeLooksLikePriceLeaf(el) {
+    if (!el || el.nodeType !== 1) return false;
+    try {
+      if (!el.matches?.('span, p, strong, b, [class*="price" i], [data-testid*="price" i]')) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+    if (el.children && el.children.length > 2) return false;
+    if (el.querySelector?.('button, a, [role="button"]')) return false;
+    const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+    if (text.length > 48) return false;
+    return /^\$\s?\d+(?:\.\d{1,2})?\b/.test(text);
+  }
+
   function nodeLooksLikePlacementChrome(el) {
     if (!el || el.nodeType !== 1) return false;
     try {
-      if (el.matches?.('button, a, [role="button"], h1, iframe, input[type="submit"], input[type="button"]')) {
-        return true;
-      }
-      if (el.querySelector?.('button, a, [role="button"], h1, iframe, input[type="submit"], input[type="button"]')) {
-        return true;
-      }
+      if (el.matches?.(PLACEMENT_CHROME_SEL)) return true;
+      if (el.querySelector?.(PLACEMENT_CHROME_SEL)) return true;
     } catch {
       /* invalid matches in this root */
+    }
+    if (nodeLooksLikePriceLeaf(el)) return true;
+    try {
+      const leaves = el.querySelectorAll?.('span, p, strong, b, [class*="price" i], [data-testid*="price" i]');
+      if (leaves) {
+        for (let i = 0; i < leaves.length && i < 24; i += 1) {
+          if (nodeLooksLikePriceLeaf(leaves[i])) return true;
+        }
+      }
+    } catch {
+      /* ignore */
     }
     return false;
   }
@@ -572,10 +599,27 @@
     return false;
   }
 
-  /** Light-tree walk for open shadow roots under a newly added host (no full-document scan). */
+  /**
+   * Walk light children and nested open shadow roots under a newly added host
+   * (no full-document scan). Nested roots with pre-hydrated ATC must be observed.
+   */
   function collectOpenShadowRootsFrom(node, out) {
     if (!node || node.nodeType !== 1) return;
-    if (node.shadowRoot) out.push(node.shadowRoot);
+    if (node.shadowRoot) {
+      out.push(node.shadowRoot);
+      let shadowKids;
+      try {
+        shadowKids = node.shadowRoot.querySelectorAll('*');
+      } catch {
+        shadowKids = null;
+      }
+      if (shadowKids) {
+        for (let i = 0; i < shadowKids.length; i += 1) {
+          const nested = shadowKids[i];
+          if (nested.shadowRoot) collectOpenShadowRootsFrom(nested, out);
+        }
+      }
+    }
     const kids = node.children;
     if (!kids || !kids.length) return;
     for (let i = 0; i < kids.length; i += 1) collectOpenShadowRootsFrom(kids[i], out);

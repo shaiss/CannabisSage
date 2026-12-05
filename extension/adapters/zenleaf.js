@@ -304,25 +304,13 @@
     return midRange(parseFloat(m[1]), parseFloat(m[2]));
   }
 
-  /** Percent range/single, or a total-mg figure (never converted to %). */
-  function parseListedCannabinoid(text, label) {
-    const pct = parseRangePercents(text, label);
-    if (pct != null) return pct;
-    const mg = String(text || '').match(
-      new RegExp(`${label}\\s*:?\\s*(\\d+(?:\\.\\d+)?)\\s*mg\\b`, 'i')
-    );
-    if (!mg) return null;
-    const n = parseFloat(mg[1]);
-    return Number.isNaN(n) ? null : `${n}mg`;
-  }
-
   function parseListingHints(cardEl) {
     const host = cardHost(cardEl);
     const text = host?.textContent || '';
     const cannabinoids = {};
-    const thc = parseListedCannabinoid(text, 'THC');
+    const thc = CSI.parseListedCannabinoid(text, 'THC');
     if (thc != null) cannabinoids.THC = thc;
-    const cbd = parseListedCannabinoid(text, 'CBD');
+    const cbd = CSI.parseListedCannabinoid(text, 'CBD');
     if (cbd != null) cannabinoids.CBD = cbd;
 
     let terpenes;

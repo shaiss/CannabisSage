@@ -141,6 +141,33 @@
     return Object.keys(raw).length ? raw : undefined;
   }
 
+  /**
+   * Host-visible potency for a label: % (range mid / single) or total-mg.
+   * Never converts mg↔%. MAIN-world copy of CSI.parseListedCannabinoid.
+   */
+  function parseListedCannabinoid(text, label) {
+    const src = String(text || '');
+    const esc = String(label || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (!esc) return null;
+    const range = src.match(
+      new RegExp(`${esc}\\s*:?\\s*(\\d+(?:\\.\\d+)?)\\s*(?:-|–|to)\\s*(\\d+(?:\\.\\d+)?)\\s*%`, 'i')
+    );
+    if (range) {
+      const a = parseFloat(range[1]);
+      const b = parseFloat(range[2]);
+      if (!Number.isNaN(a) && !Number.isNaN(b)) return (a + b) / 2;
+    }
+    const single = src.match(new RegExp(`${esc}\\s*:?\\s*(\\d+(?:\\.\\d+)?)\\s*%`, 'i'));
+    if (single) {
+      const n = parseFloat(single[1]);
+      return Number.isNaN(n) ? null : n;
+    }
+    const mg = src.match(new RegExp(`${esc}\\s*:?\\s*(\\d+(?:\\.\\d+)?)\\s*mg\\b`, 'i'));
+    if (!mg) return null;
+    const n = parseFloat(mg[1]);
+    return Number.isNaN(n) ? null : `${n}mg`;
+  }
+
   function summarizeSunnyside(product, hostEl) {
     if (!product || typeof product !== 'object') return null;
     const id = product.id || product.productId || product.sku?.product?.id || product.sku?.id;
@@ -153,6 +180,8 @@
       product.displayName ||
       product.sku?.product?.name;
     const potency = product.potency || product.sku?.product?.potency || {};
+    const host = hostEl || null;
+    const hostText = host ? host.textContent || '' : '';
     const cannabinoids = {};
     const fields = {
       THC: product.thc ?? potency.thc ?? product.potency_thc ?? product.usable_thc,
@@ -163,11 +192,15 @@
       CBG: product.cbg ?? potency.cbg ?? product.usable_cbg
     };
     Object.entries(fields).forEach(([k, v]) => {
+      // Visible mg/percent labels win over bare React numbers (often weight-% for edibles).
+      const listed = parseListedCannabinoid(hostText, k);
+      if (listed != null) {
+        cannabinoids[k] = listed;
+        return;
+      }
       if (v !== undefined && v !== null && v !== '' && !Number.isNaN(v)) cannabinoids[k] = v;
     });
 
-    const host = hostEl || null;
-    const hostText = host ? host.textContent || '' : '';
     const price =
       parsePrice(hostText) ||
       parsePrice(product.price) ||
@@ -175,9 +208,17 @@
       parsePrice(product.sku?.price);
 
     const weightText =
-      (hostText.match(/(\d+(?:\.\d+)?\s*(?:g|mg|oz)\b)/i) || [])[1] ||
       product.weight ||
       product.displaySize ||
+      (hostText.match(/(\d+(?:\.\d+)?\s*(?:g|oz)\b)/i) || [])[1] ||
+      // Only use a host mg figure as package size when it is not a cannabinoid total-mg label.
+      (() => {
+        const m = hostText.match(/(\d+(?:\.\d+)?\s*mg\b)/i);
+        if (!m) return null;
+        if (parseListedCannabinoid(hostText, 'THC') != null) return null;
+        if (parseListedCannabinoid(hostText, 'CBD') != null) return null;
+        return m[1];
+      })() ||
       null;
 
     const onSale =
@@ -185,12 +226,12 @@
       !!(host && host.querySelector && host.querySelector('s, del, [class*="special" i]')) ||
       !!(product.special || product.on_sale || product.is_special);
 
+    // Do not forward raw potency — extractProductData would overwrite mg strings with bare %.
     const summary = {
       id: id != null ? String(id) : undefined,
       slug: slug != null ? String(slug) : undefined,
       name: name != null ? String(name) : undefined,
       cannabinoids: Object.keys(cannabinoids).length ? cannabinoids : undefined,
-      potency,
       terpenes: product.terpenes,
       price: price || undefined,
       weightText: weightText ? String(weightText) : undefined,

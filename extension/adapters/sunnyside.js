@@ -103,10 +103,16 @@
   function parseListingHints(cardEl) {
     const host = cardHost(cardEl);
     const text = host?.textContent || '';
+    const cannabinoids = {};
+    const thc = CSI.parseListedCannabinoid(text, 'THC');
+    if (thc != null) cannabinoids.THC = thc;
+    const cbd = CSI.parseListedCannabinoid(text, 'CBD');
+    if (cbd != null) cannabinoids.CBD = cbd;
     return {
       price: CSI.parsePrice(text),
       onSale: CSI.detectSale(host),
-      weightText: (text.match(/(\d+(?:\.\d+)?\s*(?:g|mg|oz)\b)/i) || [])[1] || null
+      weightText: (text.match(/(\d+(?:\.\d+)?\s*(?:g|mg|oz)\b)/i) || [])[1] || null,
+      cannabinoids: Object.keys(cannabinoids).length ? cannabinoids : undefined
     };
   }
 
@@ -139,14 +145,15 @@
     const cannabinoids = {};
     const cannabinoidText = doc.body?.textContent || '';
 
-    const thcMatch = cannabinoidText.match(/THC[:\s]+(\d+\.?\d*)%/i);
-    if (thcMatch) cannabinoids.THC = thcMatch[1];
-    const thcaMatch = cannabinoidText.match(/THCA[:\s]+(\d+\.?\d*)%/i);
-    if (thcaMatch) cannabinoids.THCA = thcaMatch[1];
-    const cbdMatch = cannabinoidText.match(/CBD[:\s]+(\d+\.?\d*)%/i);
-    if (cbdMatch) cannabinoids.CBD = cbdMatch[1];
-    const cbdaMatch = cannabinoidText.match(/CBDa[:\s]+(\d+\.?\d*)%/i);
-    if (cbdaMatch) cannabinoids.CBDa = cbdaMatch[1];
+    // Prefer host-labeled % or total-mg (never invent % from mg).
+    const thc = CSI.parseListedCannabinoid(cannabinoidText, 'THC');
+    if (thc != null) cannabinoids.THC = thc;
+    const thca = CSI.parseListedCannabinoid(cannabinoidText, 'THCA');
+    if (thca != null) cannabinoids.THCA = thca;
+    const cbd = CSI.parseListedCannabinoid(cannabinoidText, 'CBD');
+    if (cbd != null) cannabinoids.CBD = cbd;
+    const cbda = CSI.parseListedCannabinoid(cannabinoidText, 'CBDa');
+    if (cbda != null) cannabinoids.CBDa = cbda;
 
     const terpenes = [];
     const terpeneHeading = Array.from(doc.querySelectorAll('h6, h5, h4, h3')).find(

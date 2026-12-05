@@ -178,6 +178,34 @@
     return pot.value;
   }
 
+  /**
+   * Card/PDP text potency for a cannabinoid label (THC, CBD, …).
+   * Prefer % (range mid-point or single); else total-mg. Never converts mg↔%.
+   * Returns a number (percent), a `"Nmg"` string, or null.
+   */
+  function parseListedCannabinoid(text, label) {
+    const src = String(text || '');
+    const esc = escapeRegExp(String(label || ''));
+    if (!esc) return null;
+    const range = src.match(
+      new RegExp(`${esc}\\s*:?\\s*(\\d+(?:\\.\\d+)?)\\s*(?:-|–|to)\\s*(\\d+(?:\\.\\d+)?)\\s*%`, 'i')
+    );
+    if (range) {
+      const a = parseFloat(range[1]);
+      const b = parseFloat(range[2]);
+      if (!Number.isNaN(a) && !Number.isNaN(b)) return (a + b) / 2;
+    }
+    const single = src.match(new RegExp(`${esc}\\s*:?\\s*(\\d+(?:\\.\\d+)?)\\s*%`, 'i'));
+    if (single) {
+      const n = parseFloat(single[1]);
+      return Number.isNaN(n) ? null : n;
+    }
+    const mg = src.match(new RegExp(`${esc}\\s*:?\\s*(\\d+(?:\\.\\d+)?)\\s*mg\\b`, 'i'));
+    if (!mg) return null;
+    const n = parseFloat(mg[1]);
+    return Number.isNaN(n) ? null : `${n}mg`;
+  }
+
   function parsePrice(text) {
     if (text == null) return null;
     const m = String(text).replace(/,/g, '').match(/\$\s*([0-9]+(?:\.[0-9]+)?)/);
@@ -445,13 +473,26 @@
       CBC: productObj.cbc ?? potency.cbc ?? productObj.potency_cbc ?? productObj.bt_potency_cbc
     };
     Object.entries(cannabinoidFields).forEach(([key, value]) => {
-      if (value !== undefined && value !== null && !Number.isNaN(value)) cannabinoids[key] = value;
+      if (value === undefined || value === null || Number.isNaN(value)) return;
+      // Keep explicit mg from the bridge/adapter — bare potency numbers are % and must not replace them.
+      const existing = cannabinoids[key];
+      if (existing != null) {
+        const pot = parsePotency(existing);
+        if (pot && pot.unit === 'mg') return;
+      }
+      cannabinoids[key] = value;
     });
 
     const totalTHC = productObj.totalTHC ?? productObj.total_thc ?? potency.totalTHC ?? potency.total_thc ?? productObj.usable_thc;
     const totalCBD = productObj.totalCBD ?? productObj.total_cbd ?? potency.totalCBD ?? potency.total_cbd ?? productObj.usable_cbd;
-    if (totalTHC != null && !Number.isNaN(totalTHC)) cannabinoids.totalTHC = totalTHC;
-    if (totalCBD != null && !Number.isNaN(totalCBD)) cannabinoids.totalCBD = totalCBD;
+    const existingThcPot = cannabinoids.THC != null ? parsePotency(cannabinoids.THC) : null;
+    const existingCbdPot = cannabinoids.CBD != null ? parsePotency(cannabinoids.CBD) : null;
+    if (totalTHC != null && !Number.isNaN(totalTHC) && !(existingThcPot && existingThcPot.unit === 'mg')) {
+      cannabinoids.totalTHC = totalTHC;
+    }
+    if (totalCBD != null && !Number.isNaN(totalCBD) && !(existingCbdPot && existingCbdPot.unit === 'mg')) {
+      cannabinoids.totalCBD = totalCBD;
+    }
 
     let terpenes = extractTerpenesFromObject(productObj);
     if (!terpenes.length) terpenes = extractTerpenesFromObject(productObj.potency);
@@ -1468,6 +1509,7 @@
     canonicalizeTerpeneName,
     parsePotency,
     parsePercent,
+    parseListedCannabinoid,
     parsePrice,
     hasCannabinoidInfo,
     hasTerpeneInfo,

@@ -1180,6 +1180,94 @@ assert(
 );
 assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
 
+// Sunnyside mg-denominated troches (#115) — keep mg; never invent %; $/mg = price/total mg
+{
+  const syMgCard = {
+    textContent: 'Bits Acai Embrace Soft Troches 20ct THC: 100mg $25.00',
+    querySelector: () => null,
+    closest: () => null,
+    parentElement: null
+  };
+  const syMgHints = CSI.adapters.sunnyside.parseListingHints(syMgCard);
+  assert(syMgHints.cannabinoids?.THC === '100mg', `sy card mg thc, got ${syMgHints.cannabinoids?.THC}`);
+  assert(syMgHints.price === 25, `sy card price ${syMgHints.price}`);
+  assert(
+    CSI.readListedThcDisplay(syMgHints.cannabinoids)?.unit === 'mg' &&
+      CSI.readListedThcDisplay(syMgHints.cannabinoids)?.mg === 100,
+    'sy card listed display is mg'
+  );
+
+  const syMgHtml = `<html><body>
+    <h1>Bits Acai Embrace Soft Troches</h1>
+    <p>THC: 100mg</p>
+    <p>$25.00</p>
+  </body></html>`;
+  const syMgPdp = CSI.adapters.sunnyside.parseProductHtml(
+    syMgHtml,
+    'https://www.sunnyside.shop/product/7744403'
+  );
+  assert(syMgPdp.cannabinoids?.THC === '100mg', `sy pdp mg thc, got ${syMgPdp.cannabinoids?.THC}`);
+  assert(CSI.parsePercent(syMgPdp.cannabinoids.THC) == null, 'sy parsePercent rejects mg THC');
+  assert(CSI.readListedThcPercent(syMgPdp.cannabinoids) == null, 'sy listed THC% omitted for mg');
+  assert(CSI.readThcMg(syMgPdp.cannabinoids) === 100, 'sy readThcMg total-mg THC');
+  assert(
+    Math.abs(CSI.dollarsPerMgThc(25, syMgPdp.cannabinoids, 0.1) - 0.25) < 1e-9,
+    'sy $/mg is price/total mg (not weight-%)'
+  );
+
+  // Bridge host-text mg wins over bare React weight-% numbers
+  const syBridgeCode = fs.readFileSync(path.join(ext, 'bridge.js'), 'utf8');
+  const sySumStart = syBridgeCode.indexOf('function parseListedCannabinoid');
+  const sySumEnd = syBridgeCode.indexOf('function summarizeZenleaf');
+  assert(sySumStart >= 0 && sySumEnd > sySumStart, 'locate sunnyside mg helpers in bridge.js');
+  const syBridgeDeps = `
+    function parsePrice(text) {
+      if (!text) return null;
+      const m = String(text).replace(/,/g, '').match(/\\$\\s*([0-9]+(?:\\.[0-9]+)?)/);
+      return m ? parseFloat(m[1]) : null;
+    }
+    function provenanceRaw() { return undefined; }
+  `;
+  const syBridgeFns = vm.runInNewContext(
+    `${syBridgeDeps}\n${syBridgeCode.slice(sySumStart, sySumEnd)}\n({ parseListedCannabinoid, summarizeSunnyside })`,
+    { console }
+  );
+  const syBridgeMg = syBridgeFns.summarizeSunnyside(
+    { id: 7744403, name: 'Bits Acai Embrace Soft Troches', potency: { thc: 0.17 }, price: '$25.00' },
+    { textContent: 'Bits Acai Embrace Soft Troches THC: 100mg $25.00', querySelector: () => null }
+  );
+  assert(syBridgeMg.cannabinoids?.THC === '100mg', `sy bridge host mg wins, got ${syBridgeMg.cannabinoids?.THC}`);
+  assert(!syBridgeMg.potency, 'sy bridge does not forward raw potency (avoids % overwrite)');
+  assert(syBridgeMg.price === 25, `sy bridge price ${syBridgeMg.price}`);
+  const syExtracted = CSI.extractProductData(
+    { id: syBridgeMg.id, name: syBridgeMg.name, cannabinoids: syBridgeMg.cannabinoids, potency: { thc: 0.17 } },
+    'https://www.sunnyside.shop/product/7744403'
+  );
+  assert(syExtracted.cannabinoids?.THC === '100mg', 'extractProductData keeps mg over potency %');
+
+  // Percent flower regression — still % on card + PDP
+  const syFlowerHints = CSI.adapters.sunnyside.parseListingHints({
+    textContent: 'Blue Dream THC: 25.5% CBD: 0.1% 3.5g $45.00',
+    querySelector: () => null,
+    closest: () => null,
+    parentElement: null
+  });
+  assert(syFlowerHints.cannabinoids?.THC === 25.5, `sy flower card thc %, got ${syFlowerHints.cannabinoids?.THC}`);
+  assert(syFlowerHints.cannabinoids?.CBD === 0.1, `sy flower card cbd %, got ${syFlowerHints.cannabinoids?.CBD}`);
+  const syFlowerPdp = CSI.adapters.sunnyside.parseProductHtml(
+    `<html><body><h1>Blue Dream</h1><p>THC: 25.5%</p><p>CBD: 0.1%</p><p>3.5g $45.00</p></body></html>`,
+    'https://www.sunnyside.shop/product/flower-1'
+  );
+  assert(Number(syFlowerPdp.cannabinoids.THC) === 25.5, 'sy flower pdp keeps percent');
+  assert(CSI.parsePercent(syFlowerPdp.cannabinoids.THC) === 25.5, 'sy flower parsePercent keeps %');
+  const syBridgePct = syBridgeFns.summarizeSunnyside(
+    { id: 1, name: 'Blue Dream', potency: { thc: 25.5 }, price: '$45.00' },
+    { textContent: 'Blue Dream THC: 25.5% 3.5g $45.00', querySelector: () => null }
+  );
+  assert(syBridgePct.cannabinoids?.THC === 25.5, 'sy bridge percent flower unchanged');
+  assert(syBridgePct.weightText === '3.5g', `sy bridge flower weight, got ${syBridgePct.weightText}`);
+}
+
 // iHeartJane / RISE flight-payload sample (verified shape from live KoP PDP HTML)
 const janeHtml = `
 <script>self.__next_f.push([1,"7:[\\"$\",\\"div\\",null,{\\"percentThc\\":28.48,\\"inventoryPotencies\\":[{\\"price_id\\":\\"quarter_ounce\\",\\"cbd_potency\\":0,\\"tac_potency\\":0,\\"thc_potency\\":28.48,\\"thca_potency\\":0}],\\"productSizes\\":[{\\"label\\":\\"7g\\",\\"name\\":\\"quarter_ounce\\",\\"value\\":2778500}],\\"productDescription\\":\\"Caryophyllene: 0.418% | Humulene: 0.123% | Limonene\\\\u00a0: 0.48% | Ocimene\\\\u00a0: 0.0% | Linalool\\\\u00a0: 0.311% | Myrcene\\\\u00a0: 0.313% | Terpinolene\\\\u00a0: 0.006% | Bisabolol\\\\u00a0: 0.061% | Pinene\\\\u00a0: 0.038% | b-Pinene\\\\u00a0: 0.07% | \\\\\\\\r\\\\\\\\n--\\\\\\\\r\\\\\\\\nAll Modern Flower Cannabis products start with flower.\\",\\"price\\":28,\\"originalPrice\\":40,\\"offerText\\":\\"30% off - Storewide!\\",\\"name\\":\\"Skunk Hero\\",\\"offerTextForSegmentEvent\\":\\"30% off - Storewide!\\",\\"productId\\":2778500,\\"storeId\\":1552}]"])</script>
@@ -2659,6 +2747,20 @@ assert(
   assert(mgBadge.includes('CBD 200.0mg') && !mgBadge.includes('200.0%'), 'listing CBD badge uses mg');
   const mgVec = CSI.chemSimilarityVector({ cannabinoids: { THC: '100mg', CBD: '200mg' } });
   assert(!('THC' in mgVec) && !('CBD' in mgVec), 'mg potency omitted from percent similarity vector');
+
+  // Sunnyside mg troche UI (#115)
+  const syMgUi = CSI.adapters.sunnyside.parseProductHtml(
+    `<html><body><h1>Bits Acai Embrace Soft Troches</h1><p>THC: 100mg</p><p>$25.00</p></body></html>`,
+    'https://www.sunnyside.shop/product/7744403'
+  );
+  const syMgFmt = CSI.ui.formatCannabinoids(syMgUi.cannabinoids);
+  assert(/THC:\s*100\.00mg/.test(syMgFmt) && !/THC:[^<]*%/.test(syMgFmt), 'sy pdp format keeps mg');
+  const syMgBadge = CSI.ui
+    .buildListingBadgeChips({ product: { cannabinoids: { THC: '100mg' } }, status: 'ok' })
+    .join('');
+  assert(syMgBadge.includes('THC 100.0mg') && !/THC\s+0\.\d+%/.test(syMgBadge), 'sy card badge keeps mg');
+  const syFlowerFmt = CSI.ui.formatCannabinoids({ THC: 25.5 });
+  assert(/THC:\s*25\.50%/.test(syFlowerFmt), 'sy flower format keeps percent');
 }
 
 const thcaBadge = CSI.ui.buildListingBadgeChips({ product: { cannabinoids: { THCA: 28 } }, status: 'ok' }).join('');

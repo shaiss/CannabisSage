@@ -4429,6 +4429,14 @@ assert(
   ) === true,
   'matching THCA rangeText still agrees'
 );
+assert(
+  CSI.listedCannabinoidsAgree({ THCA: '20-25%' }, { THCA: '20–25%' }) === true,
+  'hyphen and en-dash percent ranges agree'
+);
+assert(
+  CSI.listedCannabinoidsAgree({ THCA: '20–25%' }, { THCA: '21–25%' }) === false,
+  'different percent range endpoints disagree'
+);
 
 const absentCbnNotDisqualifying = CSI.rankCrossStoreSoftMatch(
   {

@@ -873,12 +873,30 @@
     return k.toUpperCase();
   }
 
+  /** Compare percent range labels by endpoints, not dash character / formatting. */
+  function percentRangesEqual(leftText, rightText) {
+    const parseEnds = (text) => {
+      const m = String(text || '').match(
+        /^([0-9]+(?:\.[0-9]+)?)\s*(?:-|–|to)\s*([0-9]+(?:\.[0-9]+)?)\s*%?\s*$/i
+      );
+      if (!m) return null;
+      const lo = parseFloat(m[1]);
+      const hi = parseFloat(m[2]);
+      if (Number.isNaN(lo) || Number.isNaN(hi)) return null;
+      return [lo, hi];
+    };
+    const a = parseEnds(leftText);
+    const b = parseEnds(rightText);
+    if (!a || !b) return false;
+    return a[0] === b[0] && a[1] === b[1];
+  }
+
   /**
    * Every cannabinoid both rows list must agree within tolPts.
    * Valid numeric 0 is listed (null/undefined/NaN/empty/non-numeric are not).
    * Keys present on only one side are ignored — absent is not treated as 0.
-   * Labeled percent ranges: both sides must share the same rangeText, or a
-   * range vs scalar on the same key fails (cannot silently omit the range).
+   * Labeled percent ranges: both sides must share equal endpoints (dash style
+   * ignored), or a range vs scalar on the same key fails (cannot omit the range).
    * Empty overlap → true.
    */
   function listedCannabinoidsAgree(left, right, tolPts) {
@@ -906,7 +924,7 @@
       const ar = a.ranges[key];
       const br = b.ranges[key];
       if (ar && br) {
-        if (ar !== br) return false;
+        if (!percentRangesEqual(ar, br)) return false;
         continue;
       }
       // Range on one side, scalar on the other for the same key → not comparable.

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getLicense, toEntitlementResponse, upsertLicense, generateLicenseKey } from '@/lib/licenses';
 import { lookupLicenseViaStripe } from '@/lib/fulfillment';
+import { GENERIC_API_ERROR, logApiError } from '@/lib/api-errors';
 
 export async function POST(req: NextRequest) {
   try {
@@ -54,7 +55,7 @@ export async function POST(req: NextRequest) {
     }
     return NextResponse.json(response);
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Activation failed';
-    return NextResponse.json({ ok: false, active: false, error: message }, { status: 500 });
+    logApiError('license/activate', err);
+    return NextResponse.json({ ok: false, active: false, error: GENERIC_API_ERROR }, { status: 500 });
   }
 }

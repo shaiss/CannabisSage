@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getStripe, siteUrl } from '@/lib/stripe';
 import { getLicense } from '@/lib/licenses';
 import { lookupLicenseViaStripe } from '@/lib/fulfillment';
+import { GENERIC_API_ERROR, logApiError } from '@/lib/api-errors';
 
 export async function POST(req: NextRequest) {
   try {
@@ -28,7 +29,7 @@ export async function POST(req: NextRequest) {
     });
     return NextResponse.json({ url: portal.url });
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Portal session failed';
-    return NextResponse.json({ error: message }, { status: 500 });
+    logApiError('portal', err);
+    return NextResponse.json({ error: GENERIC_API_ERROR }, { status: 500 });
   }
 }

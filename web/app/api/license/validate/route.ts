@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getLicense, toEntitlementResponse } from '@/lib/licenses';
 import { lookupLicenseViaStripe } from '@/lib/fulfillment';
+import { GENERIC_API_ERROR, logApiError } from '@/lib/api-errors';
 
 /** POST-only — never accept license keys in a GET query string. */
 export async function GET() {
@@ -26,7 +27,7 @@ export async function POST(req: NextRequest) {
     const response = toEntitlementResponse(record);
     return NextResponse.json(response, { status: response.ok ? 200 : 404 });
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Validate failed';
-    return NextResponse.json({ ok: false, active: false, error: message }, { status: 500 });
+    logApiError('license/validate', err);
+    return NextResponse.json({ ok: false, active: false, error: GENERIC_API_ERROR }, { status: 500 });
   }
 }

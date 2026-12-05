@@ -6,6 +6,7 @@ import {
   isPromoActive,
   type BillingInterval
 } from '@/lib/pricing';
+import { GENERIC_API_ERROR, logApiError } from '@/lib/api-errors';
 
 function parseInterval(body: unknown): BillingInterval {
   if (body && typeof body === 'object' && 'interval' in body) {
@@ -58,7 +59,7 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({ url: session.url, sessionId: session.id, plan });
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Checkout failed';
-    return NextResponse.json({ error: message }, { status: 500 });
+    logApiError('checkout', err);
+    return NextResponse.json({ error: GENERIC_API_ERROR }, { status: 500 });
   }
 }

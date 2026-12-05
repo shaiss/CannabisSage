@@ -21,6 +21,8 @@
   let tabMutationObserver = null;
   /** Open shadow roots already watched for late Jane Boost / chat chrome. */
   let tabObservedRoots = null;
+  /** Polls for attachShadow on pre-existing hosts (no childList event). */
+  let tabShadowScanTimer = null;
 
   function requestPdpBridge(timeoutMs = 1000) {
     return new Promise((resolve) => {
@@ -363,6 +365,10 @@
       clearTimeout(tabPlaceTimer);
       tabPlaceTimer = null;
     }
+    if (tabShadowScanTimer) {
+      clearInterval(tabShadowScanTimer);
+      tabShadowScanTimer = null;
+    }
     if (tabResizeHandler) {
       window.removeEventListener('resize', tabResizeHandler);
       tabResizeHandler = null;
@@ -491,6 +497,8 @@
 
   function placeCollapsedTab(panel) {
     if (!panel || !panel.isConnected || !CSI.ui?.pickCollapsedTabSlot) return;
+    // Pick up open roots attached since the last pass (attachShadow is silent).
+    observePlacementRoots();
     const applyOnce = () => {
       if (!panel.isConnected) return;
       const box = panel.getBoundingClientRect();
@@ -542,15 +550,20 @@
     return false;
   }
 
-  /** Observe document.body plus open shadow roots so late ATC chrome triggers re-place. */
+  /**
+   * Observe document.body plus open shadow roots so late ATC chrome triggers re-place.
+   * @returns {number} count of newly observed roots (attachShadow itself emits no childList).
+   */
   function observePlacementRoots() {
-    if (!tabMutationObserver || !document.body) return;
+    if (!tabMutationObserver || !document.body) return 0;
     if (!tabObservedRoots) tabObservedRoots = new WeakSet();
+    let added = 0;
     const tryObserve = (root) => {
       if (!root || tabObservedRoots.has(root)) return;
       try {
         tabMutationObserver.observe(root, { childList: true, subtree: true });
         tabObservedRoots.add(root);
+        added += 1;
       } catch {
         /* closed shadow / detached */
       }
@@ -559,11 +572,33 @@
     queryHostAll('*').forEach((el) => {
       if (el.shadowRoot) tryObserve(el.shadowRoot);
     });
+    return added;
+  }
+
+  /**
+   * Pre-existing hosts may call attachShadow after watch starts — that is silent to
+   * childList observers. Poll briefly so the new root is observed before CTA hydrate.
+   */
+  function startLateShadowRootScan(panel) {
+    if (tabShadowScanTimer) {
+      clearInterval(tabShadowScanTimer);
+      tabShadowScanTimer = null;
+    }
+    if (typeof setInterval !== 'function') return;
+    let ticks = 0;
+    tabShadowScanTimer = setInterval(() => {
+      ticks += 1;
+      if (!panel?.isConnected || ticks > 40) {
+        clearInterval(tabShadowScanTimer);
+        tabShadowScanTimer = null;
+        return;
+      }
+      if (observePlacementRoots() > 0) scheduleCollapsedTabPlacement(panel, 50);
+    }, 500);
   }
 
   function watchCollapsedTabPlacement(panel) {
     disconnectCollapsedTabPlacement();
-    placeCollapsedTab(panel);
     tabResizeHandler = () => scheduleCollapsedTabPlacement(panel, 80);
     tabScrollHandler = () => scheduleCollapsedTabPlacement(panel, 80);
     window.addEventListener('resize', tabResizeHandler, { passive: true });
@@ -576,8 +611,11 @@
         if (!mutationTouchesHostChrome(records)) return;
         scheduleCollapsedTabPlacement(panel, 200);
       });
+      // Observe body + current open shadows before the first place pass.
       observePlacementRoots();
+      startLateShadowRootScan(panel);
     }
+    placeCollapsedTab(panel);
   }
 
   function applyPdpPanelBox(el, { collapsed = false } = {}) {

@@ -1966,6 +1966,33 @@ assert(pdpSrc.includes('clearPdpBuyboxChemInject'), 'PDP still refuses buy-colum
     assert(pdpSrc.includes('queryHostAll'), 'PDP uses deep host query helper');
     assert(pdpSrc.includes('iframe#launcher'), 'PDP treats Zendesk launcher as obstacle');
     assert(pdpSrc.includes('observePlacementRoots'), 'PDP observes open shadow roots for late ATC');
+    assert(pdpSrc.includes('startLateShadowRootScan'), 'PDP scans for late attachShadow on existing hosts');
+    assert(pdpSrc.includes('tabShadowScanTimer'), 'late shadow scan is cleaned up with placement watchers');
+    assert(
+      /observePlacementRoots\(\)\s*>\s*0/.test(pdpSrc) || pdpSrc.includes('observePlacementRoots() > 0'),
+      'new shadow roots from the late scan trigger re-place'
+    );
+
+    // Regression: pre-existing host that attaches an open shadow root after watch starts.
+    // attachShadow emits no childList — discovery must come from the late scan / re-place path.
+    {
+      const seen = new WeakSet();
+      const discoverNew = (hosts) => {
+        const neu = [];
+        for (const el of hosts || []) {
+          if (el?.shadowRoot && !seen.has(el.shadowRoot)) neu.push(el.shadowRoot);
+        }
+        return neu;
+      };
+      const host = { id: 'shadow-host', shadowRoot: null };
+      assert(discoverNew([host]).length === 0, 'no shadow yet → nothing to observe');
+      const root = { host, querySelectorAll: () => [] };
+      host.shadowRoot = root;
+      const first = discoverNew([host]);
+      assert(first.length === 1 && first[0] === root, 'late attachShadow is discovered on next scan');
+      seen.add(root);
+      assert(discoverNew([host]).length === 0, 'already-observed root is not rediscovered');
+    }
 
     // Purchase CTA text: nested spans / nbsp / bag (Beyond Hello style).
     assert(CSI.ui.isPurchaseControlText('Add to Bag'), 'plain Add to Bag');

@@ -305,27 +305,49 @@
     // Pass 1b: fiber display/usable mg totals (live edibles: displayTHC + usable_thc).
     // Fill when empty or bare sub-1 fiber %. Keep a primary-product labeled %;
     // overwrite only leftover related-product % that slipped through.
-    const labeledPctLooksPrimary = (existingPct) => {
+    // labeledPctLooksPrimary: match THC or CBD (caller passes label); parse host
+    // numbers with digit boundaries; compare numerically (25.50 === 25.5); for a
+    // host range "A-B%", treat as primary when existing equals the midpoint
+    // (what parseListedCannabinoid stores) or falls inside [min, max] inclusive.
+    const labeledPctLooksPrimary = (existingPct, label) => {
       const pct = String(existingPct || '').trim();
       if (!/%\s*$/.test(pct)) return false;
       if (nameIdx < 0) return !hostLooksPageWide; // card-scoped keep; unknown PDP drop
-      const pctNum = pct.replace(/%$/, '').replace(/\./g, '\\.');
-      const labelRe = new RegExp(`THC\\s*:?\\s*${pctNum}\\s*%`, 'ig');
+      const target = parseFloat(pct.replace(/%$/, '').replace(/,/g, ''));
+      if (!Number.isFinite(target)) return false;
+      const labelEsc = String(label || 'THC').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      // Full token numbers only — "2" never matches inside "22".
+      const labelRe = new RegExp(
+        `${labelEsc}\\s*:?\\s*(\\d+(?:\\.\\d+)?)(?:\\s*(?:-|–|to)\\s*(\\d+(?:\\.\\d+)?))?\\s*%`,
+        'ig'
+      );
       let m;
       const src = String(hostText);
       while ((m = labelRe.exec(src))) {
         // Primary when product name precedes this label within 160 chars.
-        if (nameIdx < m.index && m.index - nameIdx <= 160) return true;
+        if (!(nameIdx < m.index && m.index - nameIdx <= 160)) continue;
+        const a = parseFloat(m[1]);
+        if (!Number.isFinite(a)) continue;
+        if (m[2] != null) {
+          const b = parseFloat(m[2]);
+          if (!Number.isFinite(b)) continue;
+          const lo = Math.min(a, b);
+          const hi = Math.max(a, b);
+          const mid = (a + b) / 2;
+          if (Math.abs(target - mid) < 1e-6 || (target >= lo && target <= hi)) return true;
+        } else if (Math.abs(target - a) < 1e-6) {
+          return true;
+        }
       }
       return false;
     };
-    const canTakePackageMg = (existing) => {
+    const canTakePackageMg = (existing, label) => {
       if (existing == null) return true;
       if (typeof existing === 'number' && existing > 0 && existing < 1) return true;
       if (typeof existing === 'string' && /%\s*$/.test(existing)) {
         // Card-scoped: never overwrite host %. Page-wide: only overwrite non-primary %.
         if (!hostLooksPageWide) return false;
-        return !labeledPctLooksPrimary(existing);
+        return !labeledPctLooksPrimary(existing, label);
       }
       return false;
     };
@@ -335,14 +357,14 @@
       ['displayTHC', 'display_thc', 'usableTHCString', 'usable_thc_string'],
       potency.thc ?? product.potencyTHC ?? product.potency_thc
     );
-    if (thcMg && canTakePackageMg(cannabinoids.THC)) cannabinoids.THC = thcMg;
+    if (thcMg && canTakePackageMg(cannabinoids.THC, 'THC')) cannabinoids.THC = thcMg;
     const cbdMg = sunnysidePackageMgTotal(
       product,
       'usable_cbd',
       ['displayCBD', 'display_cbd', 'usableCBDString', 'usable_cbd_string'],
       potency.cbd ?? product.potencyCBD ?? product.potency_cbd
     );
-    if (cbdMg && canTakePackageMg(cannabinoids.CBD)) cannabinoids.CBD = cbdMg;
+    if (cbdMg && canTakePackageMg(cannabinoids.CBD, 'CBD')) cannabinoids.CBD = cbdMg;
     const isMg = (v) => typeof v === 'string' && /\d(?:[.,]\d+)?\s*mg\b/i.test(v);
     const thcFamilyMg = isMg(cannabinoids.THC) || isMg(cannabinoids.THCA);
     const cbdFamilyMg = isMg(cannabinoids.CBD) || isMg(cannabinoids.CBDA);

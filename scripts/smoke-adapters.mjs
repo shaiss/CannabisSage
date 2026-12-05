@@ -1414,6 +1414,86 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
     syPdpMainPrimaryPct.cannabinoids?.THC === '25.5%',
     `wide PDP keeps primary host %, got ${syPdpMainPrimaryPct.cannabinoids?.THC}`
   );
+  // CBD primary % kept (label match is not THC-only)
+  const syPdpMainPrimaryCbd = syBridgeFns.summarizeSunnyside(
+    {
+      id: 6,
+      name: 'Blue Dream',
+      usable_cbd: 50,
+      weight: '3.5g',
+      potency: { cbd: 0.2 },
+      price: 45
+    },
+    {
+      textContent: 'Blue Dream CBD: 1.2% 3.5g $45.00 Related Bud CBD: 8%',
+      querySelector: () => null,
+      tagName: 'MAIN'
+    }
+  );
+  assert(
+    syPdpMainPrimaryCbd.cannabinoids?.CBD === '1.2%',
+    `wide PDP keeps primary host CBD %, got ${syPdpMainPrimaryCbd.cannabinoids?.CBD}`
+  );
+  // Trailing zeros: host 25.50% equals parsed 25.5 — still primary
+  const syPdpMainTrailingZero = syBridgeFns.summarizeSunnyside(
+    {
+      id: 7,
+      name: 'Blue Dream',
+      usable_thc: 80,
+      weight: '3.5g',
+      potency: { thc: 0.5 },
+      price: 45
+    },
+    {
+      textContent: 'Blue Dream THC: 25.50% 3.5g $45.00',
+      querySelector: () => null,
+      tagName: 'MAIN'
+    }
+  );
+  assert(
+    syPdpMainTrailingZero.cannabinoids?.THC === '25.5%',
+    `wide PDP numeric-eq trailing-zero %, got ${syPdpMainTrailingZero.cannabinoids?.THC}`
+  );
+  // Range midpoint stays primary (parseListed stores midpoint; host keeps "20-30%")
+  const syPdpMainRange = syBridgeFns.summarizeSunnyside(
+    {
+      id: 8,
+      name: 'Blue Dream',
+      usable_thc: 80,
+      weight: '3.5g',
+      potency: { thc: 0.5 },
+      price: 45
+    },
+    {
+      textContent: 'Blue Dream THC: 20-30% 3.5g $45.00',
+      querySelector: () => null,
+      tagName: 'MAIN'
+    }
+  );
+  assert(
+    syPdpMainRange.cannabinoids?.THC === '25%',
+    `wide PDP range midpoint kept as primary %, got ${syPdpMainRange.cannabinoids?.THC}`
+  );
+  // Digit boundary: primary THC 2% is not confused with a related 22%
+  const syPdpMainDigitBoundary = syBridgeFns.summarizeSunnyside(
+    {
+      id: 9,
+      name: 'Blue Dream',
+      usable_thc: 80,
+      weight: '3.5g',
+      potency: { thc: 0.5 },
+      price: 45
+    },
+    {
+      textContent: 'Other Bud THC: 22% Blue Dream THC: 2% 3.5g $45.00',
+      querySelector: () => null,
+      tagName: 'MAIN'
+    }
+  );
+  assert(
+    syPdpMainDigitBoundary.cannabinoids?.THC === '2%',
+    `wide PDP digit-boundary keeps 2% not 22%, got ${syPdpMainDigitBoundary.cannabinoids?.THC}`
+  );
   // Wide PDP main with only a related-product % yields package mg for the primary edible
   const syPdpMainPkg = syBridgeFns.summarizeSunnyside(
     {

@@ -1885,11 +1885,17 @@ assert(pdpSrc.includes('clearPdpBuyboxChemInject'), 'PDP still refuses buy-colum
   assert(pdpSrc.includes('max-height:calc(100vh - 96px)'), 'expanded panel capped to viewport under top offset');
   assert(pdpSrc.includes('panelDismissed'), 'close dismissal blocks remount after load');
   assert(pdpSrc.includes('renderPanel(panelProduct)'), 'expand/collapse re-renders latest panelProduct');
+  assert(pdpSrc.includes('!panelProduct'), 'expand/collapse skips when panelProduct is cleared');
+  assert(pdpSrc.includes('focusReplacementToggle'), 'Show/Hide remount restores keyboard focus');
   // Loading → loaded must reuse panelExpanded; never force true on product paint.
   const startPdpSrc = pdpSrc.slice(pdpSrc.indexOf('async function startPdp'), pdpSrc.indexOf('CSI.routes = CSI.routes'));
   assert(startPdpSrc.includes("renderPanel({ status: 'loading' })"), 'start paints loading via renderPanel');
   assert(startPdpSrc.includes('loadPdpPanelExpanded'), 'pref loaded before first paint');
-  assert(startPdpSrc.includes('panelDismissed'), 'load callbacks respect close dismissal');
+  assert(startPdpSrc.includes('panelDismissed = false'), 'startPdp clears close dismissal');
+  assert(
+    /if\s*\(\s*!active\s*\)\s*return;[\s\S]*notePdpSavedObservation/.test(startPdpSrc),
+    'saved observations are not gated on panelDismissed'
+  );
   assert(!/panelExpanded\s*=\s*true/.test(startPdpSrc), 'startPdp never force-expands');
   const renderPanelSrc = pdpSrc.slice(pdpSrc.indexOf('function renderPanel(product)'), pdpSrc.indexOf('function teardownPdp'));
   assert(!/panelExpanded\s*=\s*true/.test(renderPanelSrc), 'renderPanel never auto-expands on load');

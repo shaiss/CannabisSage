@@ -423,6 +423,18 @@
     document.querySelectorAll('#csi-pdp-panel,[data-csi-pdp]').forEach((n) => n.remove());
   }
 
+  /** After Show/Hide remount, keep keyboard focus on the replacement toggle. */
+  function focusReplacementToggle(shouldFocus) {
+    if (!shouldFocus) return;
+    const root = document.getElementById('csi-pdp-panel');
+    if (!root) return;
+    if (root.matches('[data-csi-pdp-tab]')) {
+      root.focus();
+      return;
+    }
+    root.querySelector('.csi-pdp-collapse')?.focus();
+  }
+
   function wirePanelChrome(panel) {
     panel.querySelector('.csi-pdp-close')?.addEventListener('click', () => {
       panelDismissed = true;
@@ -431,10 +443,12 @@
     panel.querySelector('.csi-pdp-collapse')?.addEventListener('click', async (event) => {
       event.preventDefault();
       event.stopPropagation();
+      const keepFocus = document.activeElement === event.currentTarget;
       await setPanelExpanded(false);
-      if (!active || panelDismissed) return;
+      if (!active || panelDismissed || !panelProduct) return;
       // Use latest panelProduct — the click may have started on a loading stub.
       renderPanel(panelProduct);
+      focusReplacementToggle(keepFocus);
     });
   }
 
@@ -453,11 +467,13 @@
     applyPdpPanelBox(panel, { collapsed: true });
     panel.innerHTML = CSI.ui.buildPdpCollapsedTab(product);
     (document.documentElement || document.body).appendChild(panel);
-    panel.addEventListener('click', async () => {
+    panel.addEventListener('click', async (event) => {
+      const keepFocus = document.activeElement === event.currentTarget;
       await setPanelExpanded(true);
-      if (!active || panelDismissed) return;
+      if (!active || panelDismissed || !panelProduct) return;
       // Prefer the latest product; expand must not repaint a stale loading stub.
       renderPanel(panelProduct);
+      focusReplacementToggle(keepFocus);
     });
   }
 
@@ -653,15 +669,14 @@
       renderPanel({ status: 'loading' });
       loadProfile()
         .then((product) => {
-          if (!active || panelDismissed) return;
+          if (!active) return;
+          // renderPanel itself honors panelDismissed; observations still update.
           renderPanel(product);
           notePdpSavedObservation(product);
         })
         .catch((e) => {
           CSI.error(e);
-          if (active && !panelDismissed) {
-            renderPanel({ status: 'error', error: e.message || 'Unexpected error' });
-          }
+          if (active) renderPanel({ status: 'error', error: e.message || 'Unexpected error' });
         });
     };
     mount();

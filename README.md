@@ -14,7 +14,7 @@ Chrome extension (**Manifest V3**, v1.3) that enhances supported dispensary list
 2. Enable **Developer mode**
 3. **Load unpacked** → select the `extension/` folder
 4. Open a supported dispensary listing or product page
-5. Toolbar popup: local taste profile, taste map, and **Upgrade / Activate license**
+5. Toolbar popup: local taste profile, taste map, in-extension **Pro is coming soon** copy, and **Activate license**. **Manage** opens the account page; if a license key is stored, it is included in the URL fragment.
 
 ### Pack for Chrome Web Store
 

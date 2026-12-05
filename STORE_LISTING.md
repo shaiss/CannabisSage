@@ -131,7 +131,7 @@ Inject UI on Trulieve shopd listings/PDPs under `/shopd/*` (Wave 1: Limerick PA,
 
 ### Host permission: CannabisSage site (`https://cannabissage.app/*`, `https://cannabissage.vercel.app/*`)
 
-Call entitlement activate/validate APIs and open Upgrade / Manage links on the production landing origin (`cannabissage.app`; `cannabissage.vercel.app` kept as Vercel fallback). Cards are never entered in the extension.
+Call entitlement activate/validate APIs. Manage may open the account page on the production origin (`cannabissage.app`; `cannabissage.vercel.app` kept as Vercel fallback); a stored license key is included in the URL fragment. Upgrade does not open the website. Cards are never entered in the extension.
 
 ### Permission: `storage`
 
@@ -147,7 +147,7 @@ Enhance supported cannabis retailer listing and detail pages by displaying retai
 
 - All extension logic ships inside the package.
 - No eval of remote scripts; adapters are in-repo only.
-- Network: retailer HTML fetches + CannabisSage entitlement HTTPS API + remote denylist JSON (config only) + partner registry JSON (`/partners.json`, config only) + user-initiated navigation to the CannabisSage website (Pro coming soon; no live checkout yet). The same partners file feeds the landing Supported list. Not remote extension code.
+- Network: retailer HTML fetches + CannabisSage entitlement HTTPS API + remote denylist JSON (config only) + partner registry JSON (`/partners.json`, config only) + user-initiated navigation from Manage to the CannabisSage account page (a stored license key travels in the URL fragment). Coming-soon copy stays in the extension and does not open the website. There is no live checkout yet. The same partners file feeds the landing Supported list. Not remote extension code.
 
 ## Human steps remaining
 

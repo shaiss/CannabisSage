@@ -118,10 +118,10 @@ export default function PrivacyPage() {
           <h2>Payments &amp; Pro entitlement</h2>
           <ul>
             <li>
-              <strong>Cards are never collected in the extension UI.</strong> Upgrade opens the
-              CannabisSage website, which currently shows Pro as coming soon. There is no live
-              checkout yet. When purchase is offered, it will be on the CannabisSage website through
-              a hosted payment provider.
+              <strong>Cards are never collected in the extension UI.</strong> Upgrade does not open
+              the website. Surfaces show <strong>Pro is coming soon</strong> inside the extension.
+              There is no live checkout yet. When purchase is offered, it will be on the
+              CannabisSage website through a hosted payment provider.
             </li>
             <li>
               If you already have a subscription or license key, Stripe may process your{' '}
@@ -137,9 +137,9 @@ export default function PrivacyPage() {
               you open the toolbar popup while a license key is stored (that is when Pro status is
               refreshed). Taste data, saved products and page content are not included. The
               server’s reply includes the purchaser email, which the extension stores locally (see
-              above). <strong>Manage</strong> opens the CannabisSage account page with the license
-              key in the URL fragment (<code>#key=…</code>), which browsers do not send to the
-              server. No remote extension code is downloaded.
+              above). <strong>Manage</strong> opens the CannabisSage account page; if a license key
+              is stored, it is included in the URL fragment (<code>#key=…</code>), which browsers do
+              not send to the server. No remote extension code is downloaded.
             </li>
           </ul>
 
@@ -244,7 +244,8 @@ export default function PrivacyPage() {
                   <td><code>https://cannabissage.app/*</code></td>
                   <td>
                     Primary production origin: entitlement activate/validate against the CannabisSage
-                    API; Upgrade/Manage deep links; remote denylist JSON; public partners JSON.
+                    API; Manage opens the account page (a stored license key is included in the URL
+                    fragment); remote denylist JSON; public partners JSON.
                   </td>
                 </tr>
                 <tr>

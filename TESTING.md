@@ -36,7 +36,7 @@ Checks per listing:
 
 - [ ] Filter bar visible; title includes **Sunnyside**
 - [ ] **What CannabisSage adds** chip is present **once** in the filter bar (not repeated on each card). One line: chem badges, cannabinoids, primary terps, and compare. Expand is optional, does not name the retailer, and says retailer titles stay on the menu
-- [ ] Free plan still shows the chip; chem badges and compare are not hidden behind Pro. No extra Upgrade button inside the chip (existing filter-bar Upgrade stays)
+- [ ] Free plan still shows the chip; chem badges and compare are not hidden behind Pro. No extra purchase control inside the chip (the filter bar shows in-extension **Pro is coming soon** copy and does not open the website)
 - [ ] Cards show **top-terp badge** when we have terp data (Sunnyside already shows THC/CBD on-card — no duplicate cann badges)
 - [ ] Hover shows loading → listed chemistry or clear empty/error message (never silent)
 - [ ] “Map match” appears when score ≥ threshold
@@ -263,7 +263,7 @@ Free listings that already show chemistry can offer one quiet note. It is not a 
 
 The note waits until you have scrolled the menu (or hovered a card) and at least three cards have finished chemistry badges — not a lone “Loading…” chip. Fewer than three ready cards stays quiet. Pro never sees it.
 
-**Upgrade** uses the same control as the filter-bar Upgrade: it opens `https://cannabissage.app/#pricing`, where Stripe Checkout runs on the site. The extension does not collect a card. **Not now** removes the note and stores `csi_soft_unlock_dismissed` in extension storage so it stays hidden after reload. Clear that key to see the note again.
+The note and the filter bar show in-extension **Pro is coming soon** copy; they do not open the website or a pricing page. The extension does not collect a card. **Not now** removes the note and stores `csi_soft_unlock_dismissed` in extension storage so it stays hidden after reload. Clear that key to see the note again.
 
 Copy says taste-map match and $/mg stay optional, and that chemistry and compare stay on the page. It does not name a retailer or make a medical or effects claim.
 
@@ -272,7 +272,7 @@ Copy says taste-map match and $/mg stay optional, and that chemistry and compare
 | Free listing, no scroll or hover yet: no note, chem badges and Compare Select still appear | |
 | After scroll or hover, once three cards have chemistry (not only Loading): one note, bottom-left, not covering the compare tray | |
 | Note visible: hover still opens the chem tooltip; Compare Select still works; product page chem panel still opens | |
-| Upgrade opens cannabissage.app pricing (hosted checkout), not a card form in the extension | |
+| Coming-soon copy stays in the extension and does not open the website; not a card form in the extension | |
 | Not now hides the note; reload the listing and it stays hidden | |
 | Pro: no note | |
 | Menu with fewer than three chem-ready cards: no note | |
@@ -340,11 +340,11 @@ On the **floating PDP** only. Closest listed items at **other** built-in stores 
 
 No new host permissions and no extra catalog fetch. Empty other-store cache: one calm note. Chem labels stay primary (v1.3.16); THCA stays labeled THCA.
 
-The gate is existing `multiStore` (Pro). Free sees a quiet Upgrade note (same `https://cannabissage.app/#pricing` control as the listing soft unlock). Chemistry, same-menu neighbors, and compare stay visible.
+The gate is existing `multiStore` (Pro). Free sees in-extension **Pro is coming soon** copy (same as the listing soft unlock; it does not open the website). Chemistry, same-menu neighbors, and compare stay visible.
 
 ### Store switcher (v1.3.18+)
 
-Pro only, same `multiStore` gate. From the cross-store section: each allowlisted match gets an **Open on {store}** link (new tab) to that store’s own product URL from cache. When **two or more** other stores have allowlisted cached destinations, a compact **Cached stores for this item** chip strip appears so the shopper can jump between them. One other-store destination → Open link on the row only (no chip strip). Free keeps the soft Upgrade note — no switcher, no new paywall. Links are http(s) only and must resolve to a built-in adapter host; anything else is dropped (chem stays visible, not a link).
+Pro only, same `multiStore` gate. From the cross-store section: each allowlisted match gets an **Open on {store}** link (new tab) to that store’s own product URL from cache. When **two or more** other stores have allowlisted cached destinations, a compact **Cached stores for this item** chip strip appears so the shopper can jump between them. One other-store destination → Open link on the row only (no chip strip). Free keeps the in-extension coming-soon copy — no switcher, no new paywall. Links are http(s) only and must resolve to a built-in adapter host; anything else is dropped (chem stays visible, not a link).
 
 | Step | Pass? |
 | --- | --- |

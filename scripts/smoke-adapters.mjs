@@ -1271,6 +1271,27 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
     CSI.parseListedCannabinoid('THC: 0.5%', 'THC') === '0.5%',
     'listed cannabinoid keeps sub-1 host % as labeled string'
   );
+  assert(
+    CSI.parseListedCannabinoid('THC: 5mg each', 'THC') == null,
+    'listed cannabinoid rejects per-piece mg each'
+  );
+  assert(
+    CSI.parseListedCannabinoid('THC 100mg (5mg each)', 'THC') === '100mg',
+    'listed cannabinoid keeps package total ahead of each'
+  );
+  assert(
+    CSI.mergeCannabinoidsPreferMg({ THC: '25.5%' }, { THC: 20.1 }).THC === '25.5%',
+    'merge keeps labeled % over bare bridge number'
+  );
+  assert(
+    CSI.mergeCannabinoidsPreferMg({ THC: 0.17 }, { THC: '100mg' }).THC === '100mg',
+    'merge still lets mg replace bare fiber %'
+  );
+  assert(
+    CSI.mergeCannabinoidsPreferMg({ CBDa: '100mg' }, { CBD: 0.5 }).CBD == null &&
+      CSI.mergeCannabinoidsPreferMg({ CBDa: '100mg' }, { CBD: 0.5 }).CBDa === '100mg',
+    'merge CBDa mg guards sibling bare CBD'
+  );
   const syThcaMg = CSI.extractProductData(
     { cannabinoids: { THCA: '100mg' }, potency: { totalTHC: 0.17, thc: 0.2 } },
     'https://www.sunnyside.shop/product/thca-mg'
@@ -4052,6 +4073,15 @@ assert(chemRepRec?.chemRep === CSI.PDP_CACHE_CHEM_REP, 'cache record stamps chem
   assert(
     Array.isArray(listed) && listed.every((row) => row.data?.chemRep === CSI.PDP_CACHE_CHEM_REP),
     'listPdpCache only returns current chemRep'
+  );
+  assert(
+    listed.some(
+      (row) =>
+        row.url === versionedUrl &&
+        row.data?.cannabinoids?.THC === '25.5%' &&
+        row.data?.chemRep === CSI.PDP_CACHE_CHEM_REP
+    ),
+    'listPdpCache returns the versioned labeled-% record'
   );
   assert(
     !listed.some((row) => /stale-pct/.test(row.url || '')),

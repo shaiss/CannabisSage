@@ -209,7 +209,10 @@
       const n = toNum(single[1]);
       return n == null ? null : `${n}%`;
     }
-    const mg = src.match(new RegExp(`${esc}\\s*:?\\s*${num}\\s*mg\\b`, 'i'));
+    // Package total only — reject per-piece "5mg each" / "5mg per".
+    const mg = src.match(
+      new RegExp(`${esc}\\s*:?\\s*${num}\\s*mg\\b(?!\\s*(?:each|per)\\b)`, 'i')
+    );
     if (!mg) return null;
     const n = toNum(mg[1]);
     return n == null ? null : `${n}mg`;
@@ -250,6 +253,11 @@
     return value > 0 && value < 1;
   }
 
+  /** Host/menu-labeled percent string (`"25.5%"`), distinct from bare fiber numbers. */
+  function isLabeledPercent(value) {
+    return typeof value === 'string' && /\d(?:[.,]\d+)?\s*%\s*$/.test(String(value).trim());
+  }
+
   function familyHasMgUnit(map, keys) {
     return keys.some((k) => isMgUnitValue(map?.[k]));
   }
@@ -258,7 +266,8 @@
    * Merge cannabinoid maps. An explicit mg listing always wins over a bare
    * percent (Sunnyside fiber weight-% must not overwrite host/usable mg).
    * Across the THC/THCA (or CBD/CBDA) family, a sub-1 bare weight-% cannot
-   * sit beside a sibling mg listing; an explicit host % (>= 1) still may.
+   * sit beside a sibling mg listing; an explicit host % string still may.
+   * Labeled `"N%"` beats bare numeric fiber values.
    */
   function mergeCannabinoidsPreferMg(base, overlay) {
     const out = { ...(base || {}) };
@@ -266,13 +275,18 @@
       if (value === undefined || value === null || value === '') return;
       const k = String(key);
       const up = k.toUpperCase();
-      if (isMgListedValue(out[k]) && !isMgListedValue(value)) return;
+      const existing = out[k];
+      if (isMgListedValue(existing) && !isMgListedValue(value)) return;
+      if (isMgUnitValue(existing) && !isMgUnitValue(value)) return;
+      if (isLabeledPercent(existing) && !isLabeledPercent(value) && typeof value === 'number') {
+        return;
+      }
       const thcFamily = up === 'THC' || up === 'THCA';
       const cbdFamily = up === 'CBD' || up === 'CBDA';
       if (
         looksLikeWeightPercent(value) &&
         ((thcFamily && familyHasMgUnit(out, ['THC', 'THCA'])) ||
-          (cbdFamily && familyHasMgUnit(out, ['CBD', 'CBDA'])))
+          (cbdFamily && familyHasMgUnit(out, ['CBD', 'CBDA', 'CBDa'])))
       ) {
         return;
       }
@@ -284,8 +298,8 @@
         if (looksLikeWeightPercent(out[k])) delete out[k];
       });
     }
-    if (familyHasMgUnit(out, ['CBD', 'CBDA'])) {
-      ['CBD', 'CBDA', 'cbd', 'cbda'].forEach((k) => {
+    if (familyHasMgUnit(out, ['CBD', 'CBDA', 'CBDa'])) {
+      ['CBD', 'CBDA', 'CBDa', 'cbd', 'cbda'].forEach((k) => {
         if (looksLikeWeightPercent(out[k])) delete out[k];
       });
     }
@@ -559,7 +573,10 @@
         potencyCbdFrac < 1 &&
         productObj.usable_cbd != null &&
         Number(productObj.usable_cbd) >= 1);
-    if (!isMgListedValue(cannabinoids.THC)) {
+    // Infer package mg only when no host/bridge mg or labeled-% exists (bare numbers OK to replace).
+    const hasProtectedLabel = (v) =>
+      v != null && v !== '' && (isMgUnitValue(v) || isLabeledPercent(v));
+    if (!hasProtectedLabel(cannabinoids.THC)) {
       const fromDisplay =
         mgFromDisplay(productObj.displayTHC) ||
         mgFromDisplay(productObj.display_thc) ||
@@ -574,7 +591,7 @@
         cannabinoids.THC = `${Number(productObj.usable_thc)}mg`;
       }
     }
-    if (!isMgListedValue(cannabinoids.CBD)) {
+    if (!hasProtectedLabel(cannabinoids.CBD)) {
       const fromDisplay =
         mgFromDisplay(productObj.displayCBD) ||
         mgFromDisplay(productObj.display_cbd) ||
@@ -602,15 +619,16 @@
     // Unit-only (includes 0mg) so a zero-mg listing still blocks sibling bare %.
     const familyHasMg = (keys) => keys.some((k) => isMgUnitValue(cannabinoids[k]));
     const listedThcFamilyMg = familyHasMg(['THC', 'THCA']);
-    const listedCbdFamilyMg = familyHasMg(['CBD', 'CBDA']);
+    const listedCbdFamilyMg = familyHasMg(['CBD', 'CBDA', 'CBDa']);
     // Do not strip already-copied values: a host-listed THC% must survive beside a
     // separately listed THCA mg. Bare React % is kept out by the family guards below
     // (and by the Sunnyside bridge two-pass summarize).
 
     Object.entries(cannabinoidFields).forEach(([key, value]) => {
       if (value === undefined || value === null || Number.isNaN(value)) return;
-      // Keep bridge/adapter listed values (mg or %) — do not let bare potency overwrite them.
-      if (cannabinoids[key] != null) return;
+      // Keep bridge/adapter listed values (mg or %) — blank strings are missing.
+      const existing = cannabinoids[key];
+      if (existing != null && String(existing).trim() !== '') return;
       // Do not invent a sibling THC/CBD % that would outrank an existing mg listing.
       if (listedThcFamilyMg && (key === 'THC' || key === 'THCA')) return;
       if (listedCbdFamilyMg && (key === 'CBD' || key === 'CBDA')) return;

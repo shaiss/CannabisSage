@@ -167,7 +167,10 @@
       const n = toNum(single[1]);
       return n == null ? null : `${n}%`;
     }
-    const mg = src.match(new RegExp(`${esc}\\s*:?\\s*${num}\\s*mg\\b`, 'i'));
+    // Package total only — reject per-piece "5mg each" / "5mg per".
+    const mg = src.match(
+      new RegExp(`${esc}\\s*:?\\s*${num}\\s*mg\\b(?!\\s*(?:each|per)\\b)`, 'i')
+    );
     if (!mg) return null;
     const n = toNum(mg[1]);
     return n == null ? null : `${n}mg`;
@@ -197,7 +200,7 @@
       delete out.thc;
       delete out.thca;
     }
-    if (isMg(cannabinoids.CBD) || isMg(cannabinoids.CBDA)) {
+    if (isMg(cannabinoids.CBD) || isMg(cannabinoids.CBDA) || isMg(cannabinoids.CBDa)) {
       delete out.totalCBD;
       delete out.total_cbd;
       delete out.cbd;
@@ -223,9 +226,12 @@
    * potency.thc is a sub-1 weight-% (e.g. 0.17). Prefer the mg total; never invent %.
    */
   function sunnysidePackageMgTotal(product, usableKey, displayKeys, potencyFrac) {
-    const display = sunnysideMgString(
-      displayKeys.map((k) => product[k]).find((v) => v != null && v !== '')
-    );
+    // Prefer the first alias that parses as mg (skip e.g. displayTHC:"0.17%").
+    let display = null;
+    for (const k of displayKeys) {
+      display = sunnysideMgString(product[k]);
+      if (display) break;
+    }
     if (display) return display;
     const usable = product[usableKey];
     if (usable == null || usable === '' || Number.isNaN(Number(usable))) return null;
@@ -274,23 +280,34 @@
       if (listed != null) cannabinoids[k] = listed;
     });
     // Pass 1b: fiber display/usable mg totals (live edibles: displayTHC + usable_thc).
-    if (cannabinoids.THC == null) {
-      const thcMg = sunnysidePackageMgTotal(
-        product,
-        'usable_thc',
-        ['displayTHC', 'display_thc', 'usableTHCString', 'usable_thc_string'],
-        potency.thc ?? product.potencyTHC ?? product.potency_thc
-      );
-      if (thcMg) cannabinoids.THC = thcMg;
+    // Package mg wins over page-wide % that may come from related products in main.
+    const thcMg = sunnysidePackageMgTotal(
+      product,
+      'usable_thc',
+      ['displayTHC', 'display_thc', 'usableTHCString', 'usable_thc_string'],
+      potency.thc ?? product.potencyTHC ?? product.potency_thc
+    );
+    if (
+      thcMg &&
+      (cannabinoids.THC == null ||
+        (typeof cannabinoids.THC === 'string' && /%\s*$/.test(cannabinoids.THC)) ||
+        (typeof cannabinoids.THC === 'number' && cannabinoids.THC > 0 && cannabinoids.THC < 1))
+    ) {
+      cannabinoids.THC = thcMg;
     }
-    if (cannabinoids.CBD == null) {
-      const cbdMg = sunnysidePackageMgTotal(
-        product,
-        'usable_cbd',
-        ['displayCBD', 'display_cbd', 'usableCBDString', 'usable_cbd_string'],
-        potency.cbd ?? product.potencyCBD ?? product.potency_cbd
-      );
-      if (cbdMg) cannabinoids.CBD = cbdMg;
+    const cbdMg = sunnysidePackageMgTotal(
+      product,
+      'usable_cbd',
+      ['displayCBD', 'display_cbd', 'usableCBDString', 'usable_cbd_string'],
+      potency.cbd ?? product.potencyCBD ?? product.potency_cbd
+    );
+    if (
+      cbdMg &&
+      (cannabinoids.CBD == null ||
+        (typeof cannabinoids.CBD === 'string' && /%\s*$/.test(cannabinoids.CBD)) ||
+        (typeof cannabinoids.CBD === 'number' && cannabinoids.CBD > 0 && cannabinoids.CBD < 1))
+    ) {
+      cannabinoids.CBD = cbdMg;
     }
     const isMg = (v) => typeof v === 'string' && /\d(?:[.,]\d+)?\s*mg\b/i.test(v);
     const thcFamilyMg = isMg(cannabinoids.THC) || isMg(cannabinoids.THCA);
@@ -305,11 +322,14 @@
       }
     });
 
+    // Prefer the product's own price fields; host text is a fallback (and can
+    // pick up another product's $ on a wide PDP main). Listing cards still have
+    // price on the fiber product or on the card-scoped host text.
     const price =
-      parsePrice(hostText) ||
       parsePrice(product.price) ||
       parsePrice(product.display_price) ||
-      parsePrice(product.sku?.price);
+      parsePrice(product.sku?.price) ||
+      parsePrice(hostText);
 
     const weightText =
       product.weight ||

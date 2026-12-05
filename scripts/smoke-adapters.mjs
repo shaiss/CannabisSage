@@ -1775,9 +1775,10 @@ assert(chipHtml.includes('data-csi-adds="1"'), 'chip marker');
 assert(chipHtml.includes('<summary>'), 'one-line summary');
 assert(chipHtml.includes('csi-adds-detail'), 'optional expand');
 assert(!/<button|openUpgrade|Upgrade/i.test(chipHtml), 'chip has no Pro CTA button');
-const headerHtml = CSI.ui.buildPdpHeader({ showClose: true });
+const headerHtml = CSI.ui.buildPdpHeader({ showClose: true, showCollapse: true });
 assert(headerHtml.includes('csi-pdp-header') && headerHtml.includes('data-csi-adds="1"'), 'chip in PDP header');
 assert(headerHtml.includes('csi-pdp-close'), 'PDP close stays in header');
+assert(headerHtml.includes('csi-pdp-collapse') && headerHtml.includes('aria-expanded="true"'), 'PDP collapse in expanded header');
 const cardBadges = CSI.ui.buildListingBadgeChips({ product: { cannabinoids: { THC: 20 } }, status: 'ok' });
 assert(!cardBadges.join('').includes('data-csi-adds'), 'chip is not a per-card badge');
 assert(!cardBadges.join('').includes('data-csi-partner'), 'partner chrome is not a per-card badge');
@@ -1809,9 +1810,92 @@ const renderBadgesFn = listingSrc.slice(
   listingSrc.indexOf('async function enrichCard')
 );
 assert(!renderBadgesFn.includes('buildWhatSageAddsChip'), 'listing badges stay chem-only');
-assert(pdpSrc.includes('CSI.ui.buildPdpHeader({ showClose: true })'), 'loaded PDP uses header helper');
-assert(pdpSrc.includes('CSI.ui.buildPdpHeader({ showClose: false })'), 'loading PDP includes chip');
+assert(pdpSrc.includes('CSI.ui.buildPdpHeader({ showClose: true, showCollapse: true })'), 'loaded PDP uses header helper with collapse');
+assert(
+  (pdpSrc.match(/buildPdpHeader\(\{\s*showClose:\s*true,\s*showCollapse:\s*true\s*\}\)/g) || []).length >= 2,
+  'loading + loaded expanded headers include collapse and close'
+);
 assert(pdpSrc.includes('clearPdpBuyboxChemInject'), 'PDP still refuses buy-column chem');
+
+// PDP panel collapsed-by-default (#99) — tab peek, toggle, persisted preference, no auto-expand
+{
+  assert(typeof CSI.ui.buildPdpPanelPeek === 'function', 'peek helper exported');
+  assert(typeof CSI.ui.buildPdpCollapsedTab === 'function', 'collapsed tab helper exported');
+  assert(
+    CSI.ui.buildPdpPanelPeek({ status: 'loading' }) === CSI.ui.STATUS_COPY.loading,
+    'peek uses loading STATUS_COPY'
+  );
+  assert(
+    CSI.ui.buildPdpPanelPeek({ status: 'empty' }) === CSI.ui.STATUS_COPY.empty,
+    'peek uses empty STATUS_COPY'
+  );
+  assert(
+    CSI.ui.buildPdpPanelPeek({ status: 'error', error: 'boom' }) === CSI.ui.STATUS_COPY.loadError,
+    'peek uses loadError STATUS_COPY'
+  );
+  assert(
+    CSI.ui.buildPdpPanelPeek({
+      status: 'ok',
+      cannabinoids: { THC: 22.5 },
+      terpenes: [{ name: 'Limonene', percentage: 0.4 }]
+    }) === 'Limonene 0.4% · THC 22.5%',
+    'peek chem lead keeps percent unit'
+  );
+  assert(
+    CSI.ui.buildPdpPanelPeek({
+      status: 'ok',
+      cannabinoids: { THC: '100mg' },
+      terpenes: [{ name: 'Limonene', percentage: 0.5 }]
+    }) === 'Limonene 0.5% · THC 100.0mg',
+    'peek chem lead keeps mg unit for THC'
+  );
+  assert(
+    /THC 100\.0mg/.test(
+      CSI.ui.buildPdpPanelPeek({ status: 'ok', cannabinoids: { THC: '100mg' } })
+    ) &&
+      !/THC [^·]*%/.test(
+        CSI.ui.buildPdpPanelPeek({ status: 'ok', cannabinoids: { THC: '100mg' } })
+      ),
+    'mg-only THC peek never invents a percent'
+  );
+  const tabHtml = CSI.ui.buildPdpCollapsedTab({ status: 'loading' });
+  assert(tabHtml.includes('csi-pdp-tab-brand') && tabHtml.includes('CannabisSage'), 'tab shows brand');
+  assert(tabHtml.includes('csi-pdp-tab-peek') && tabHtml.includes(CSI.ui.STATUS_COPY.loading), 'tab peek loading');
+  assert(tabHtml.includes('csi-pdp-tab-show') && /Show/.test(tabHtml), 'tab has Show affordance');
+  assert(
+    !/sunnyside|zen\s*leaf|dutchie|liberty|trulieve|beyond\s*hello/i.test(tabHtml + CSI.ui.buildPdpPanelPeek({ status: 'loading' })),
+    'collapsed tab copy has no retailer names'
+  );
+
+  const storageSrcPanel = fs.readFileSync(path.join(ext, 'lib/csi-storage.js'), 'utf8');
+  assert(
+    storageSrcPanel.includes("PDP_PANEL_EXPANDED: 'csi_pdp_panel_expanded'"),
+    'single boolean storage key for panel expand pref'
+  );
+  assert(storageSrcPanel.includes('loadPdpPanelExpanded'), 'storage load expand pref');
+  assert(storageSrcPanel.includes('savePdpPanelExpanded'), 'storage save expand pref');
+  assert(pdpSrc.includes('loadPdpPanelExpanded'), 'PDP reads expand preference');
+  assert(pdpSrc.includes('savePdpPanelExpanded'), 'PDP writes expand preference');
+  assert(pdpSrc.includes('panelExpanded'), 'PDP keeps in-memory expand state');
+  assert(pdpSrc.includes("aria-expanded', 'false'") || pdpSrc.includes('aria-expanded="false"') || pdpSrc.includes("aria-expanded\", \"false\""), 'collapsed tab sets aria-expanded false');
+  assert(pdpSrc.includes('renderCollapsedTab') && pdpSrc.includes('renderExpandedPanel'), 'PDP has collapsed and expanded painters');
+  assert(pdpSrc.includes('data-csi-pdp-tab'), 'collapsed tab marker');
+  assert(pdpSrc.includes('csi-pdp-collapse'), 'collapse control wired');
+  assert(pdpSrc.includes('bottom:16px') || pdpSrc.includes("bottom:16px"), 'collapsed tab pinned bottom-right');
+  assert(pdpSrc.includes('max-height:calc(100vh - 24px)'), 'expanded panel capped to viewport');
+  // Loading → loaded must reuse panelExpanded; never force true on product paint.
+  const startPdpSrc = pdpSrc.slice(pdpSrc.indexOf('async function startPdp'), pdpSrc.indexOf('CSI.routes = CSI.routes'));
+  assert(startPdpSrc.includes("renderPanel({ status: 'loading' })"), 'start paints loading via renderPanel');
+  assert(startPdpSrc.includes('loadPdpPanelExpanded'), 'pref loaded before first paint');
+  assert(!/panelExpanded\s*=\s*true/.test(startPdpSrc), 'startPdp never force-expands');
+  const renderPanelSrc = pdpSrc.slice(pdpSrc.indexOf('function renderPanel(product)'), pdpSrc.indexOf('function teardownPdp'));
+  assert(!/panelExpanded\s*=\s*true/.test(renderPanelSrc), 'renderPanel never auto-expands on load');
+  assert(renderPanelSrc.includes('panelExpanded'), 'renderPanel branches on remembered expand state');
+  const cssSrc = fs.readFileSync(path.join(ext, 'content.css'), 'utf8');
+  assert(cssSrc.includes('#csi-pdp-panel.csi-pdp-tab') || cssSrc.includes("[data-csi-pdp-tab='1']"), 'CSS styles collapsed tab');
+  assert(cssSrc.includes('bottom: 16px'), 'CSS pins tab bottom-right');
+  assert(cssSrc.includes('max-height: calc(100vh - 24px)'), 'CSS caps expanded height to viewport');
+}
 
 // Compare tray terpene overlap (v1.3.8) — free, quiet empty/error, no brand or effects copy
 const COPY = CSI.ui.TERP_OVERLAP_COPY;

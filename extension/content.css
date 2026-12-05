@@ -576,6 +576,7 @@
   top: 72px !important;
   right: 12px !important;
   left: auto !important;
+  bottom: auto !important;
   width: min(340px, calc(100vw - 24px)) !important;
   z-index: 2147483646 !important;
   background: #fff !important;
@@ -586,13 +587,60 @@
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif !important;
   color: #2c3e50 !important;
   font-size: 13px !important;
-  max-height: calc(100vh - 96px) !important;
+  max-height: calc(100vh - 24px) !important;
   overflow-y: auto !important;
   display: block !important;
   visibility: visible !important;
   opacity: 1 !important;
   pointer-events: auto !important;
   transform: none !important;
+  box-sizing: border-box !important;
+}
+
+/* Collapsed PDP tab: compact bottom-right pill; keeps host ATC/title/price clear. */
+#csi-pdp-panel.csi-pdp-tab,
+#csi-pdp-panel[data-csi-pdp-tab='1'] {
+  top: auto !important;
+  bottom: 16px !important;
+  right: 12px !important;
+  left: auto !important;
+  width: auto !important;
+  max-width: min(280px, calc(100vw - 24px)) !important;
+  max-height: none !important;
+  overflow: visible !important;
+  border-width: 2px !important;
+  border-radius: 999px !important;
+  padding: 8px 12px !important;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.22) !important;
+  font-size: 12px !important;
+  line-height: 1.35 !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 8px !important;
+  cursor: pointer !important;
+  text-align: left !important;
+}
+
+.csi-pdp-tab-brand {
+  font-weight: 700;
+  color: #ff6b35;
+  flex: 0 0 auto;
+}
+
+.csi-pdp-tab-peek {
+  font-weight: 500;
+  color: #2c3e50;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.csi-pdp-tab-show {
+  flex: 0 0 auto;
+  font-weight: 700;
+  color: #ff6b35;
+  white-space: nowrap;
 }
 
 .csi-adds-chip {
@@ -695,11 +743,31 @@
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
+}
+
+.csi-pdp-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
 }
 
 .csi-pdp-header .csi-adds-chip {
   align-self: flex-start;
   color: #445;
+}
+
+.csi-pdp-collapse {
+  border: 1px solid #ff6b35;
+  background: #fff;
+  color: #ff6b35;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  padding: 4px 8px;
+  border-radius: 999px;
+  cursor: pointer;
 }
 
 .csi-pdp-close {

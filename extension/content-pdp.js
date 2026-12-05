@@ -9,6 +9,10 @@
   const BRIDGE_SOURCE = 'cannabis-sage-bridge';
   let active = false;
   let pdpTasteProfile = { enabled: false };
+  /** In-memory expand preference; default collapsed until storage says otherwise. */
+  let panelExpanded = false;
+  /** Last product (or loading stub) painted into the panel / tab. */
+  let panelProduct = null;
 
   function requestPdpBridge(timeoutMs = 1000) {
     return new Promise((resolve) => {
@@ -346,15 +350,48 @@
       .forEach((n) => n.remove());
   }
 
-  function applyPdpPanelBox(el) {
+  function applyPdpPanelBox(el, { collapsed = false } = {}) {
     if (!el) return;
+    if (collapsed) {
+      el.style.cssText = [
+        'position:fixed',
+        'top:auto',
+        'bottom:16px',
+        'right:12px',
+        'left:auto',
+        'width:auto',
+        'max-width:min(280px, calc(100vw - 24px))',
+        'max-height:none',
+        'overflow:visible',
+        'z-index:2147483646',
+        'background:#fff',
+        'border:2px solid #ff6b35',
+        'border-radius:999px',
+        'padding:8px 12px',
+        'box-shadow:0 8px 20px rgba(0,0,0,.22)',
+        'font:12px/1.35 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif',
+        'color:#2c3e50',
+        'display:inline-flex',
+        'align-items:center',
+        'gap:8px',
+        'visibility:visible',
+        'opacity:1',
+        'pointer-events:auto',
+        'transform:none',
+        'box-sizing:border-box',
+        'cursor:pointer',
+        'text-align:left'
+      ].join(';');
+      return;
+    }
     el.style.cssText = [
       'position:fixed',
       'top:72px',
       'right:12px',
       'left:auto',
+      'bottom:auto',
       'width:min(340px, calc(100vw - 24px))',
-      'max-height:calc(100vh - 96px)',
+      'max-height:calc(100vh - 24px)',
       'overflow-y:auto',
       'z-index:2147483646',
       'background:#fff',
@@ -369,17 +406,72 @@
       'opacity:1',
       'pointer-events:auto',
       'transform:none',
-      'box-sizing:border-box'
+      'box-sizing:border-box',
+      'cursor:auto',
+      'text-align:left'
     ].join(';');
   }
 
-  function renderPanel(product) {
-    clearPdpBuyboxChemInject();
+  async function setPanelExpanded(expanded) {
+    panelExpanded = !!expanded;
+    await CSI.storage?.savePdpPanelExpanded?.(panelExpanded);
+  }
+
+  function removePdpPanelNodes() {
     document.querySelectorAll('#csi-pdp-panel,[data-csi-pdp]').forEach((n) => n.remove());
+  }
+
+  function wirePanelChrome(panel, product) {
+    panel.querySelector('.csi-pdp-close')?.addEventListener('click', () => panel.remove());
+    panel.querySelector('.csi-pdp-collapse')?.addEventListener('click', async (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      await setPanelExpanded(false);
+      renderPanel(product);
+    });
+  }
+
+  function renderCollapsedTab(product) {
+    clearPdpBuyboxChemInject();
+    removePdpPanelNodes();
+    const panel = document.createElement('button');
+    panel.type = 'button';
+    panel.id = 'csi-pdp-panel';
+    panel.setAttribute('data-csi-pdp', '1');
+    panel.setAttribute('data-csi-pdp-tab', '1');
+    panel.className = 'csi-pdp-tab';
+    panel.setAttribute('aria-expanded', 'false');
+    const peek = CSI.ui.buildPdpPanelPeek(product);
+    panel.setAttribute('aria-label', `CannabisSage, ${peek}. Show panel`);
+    applyPdpPanelBox(panel, { collapsed: true });
+    panel.innerHTML = CSI.ui.buildPdpCollapsedTab(product);
+    (document.documentElement || document.body).appendChild(panel);
+    panel.addEventListener('click', async () => {
+      await setPanelExpanded(true);
+      renderPanel(product);
+    });
+  }
+
+  function renderExpandedPanel(product) {
+    clearPdpBuyboxChemInject();
+    removePdpPanelNodes();
     const panel = document.createElement('div');
     panel.id = 'csi-pdp-panel';
     panel.setAttribute('data-csi-pdp', '1');
-    applyPdpPanelBox(panel);
+    panel.setAttribute('aria-expanded', 'true');
+    applyPdpPanelBox(panel, { collapsed: false });
+
+    const isLoading = product.status === 'loading';
+    if (isLoading) {
+      panel.innerHTML = `${CSI.ui.buildPdpHeader({
+        showClose: true,
+        showCollapse: true
+      })}<div class="csi-status csi-status-loading">${CSI.escapeHtml(CSI.ui.STATUS_COPY.loading)}</div>`;
+      (document.documentElement || document.body).appendChild(panel);
+      CSI.partners?.mountChip?.(panel);
+      wirePanelChrome(panel, product);
+      return;
+    }
 
     let body = '';
     if (product.status === 'error') {
@@ -405,7 +497,7 @@
     }
 
     panel.innerHTML = `
-      ${CSI.ui.buildPdpHeader({ showClose: true })}
+      ${CSI.ui.buildPdpHeader({ showClose: true, showCollapse: true })}
       ${CSI.ui.buildProvenanceStrip(product.provenance)}
       ${prefMatch}
       ${boughtPanel}
@@ -424,7 +516,7 @@
     CSI.glossary?.wireTerpeneClicks(panel);
     CSI.partners?.mountChip?.(panel);
 
-    panel.querySelector('.csi-pdp-close').addEventListener('click', () => panel.remove());
+    wirePanelChrome(panel, product);
     panel.querySelector('[data-csi-cross-store-upgrade]')?.addEventListener('click', () => {
       CSI.entitlement?.openUpgrade?.();
     });
@@ -507,21 +599,34 @@
     }
   }
 
+  /**
+   * Paint the PDP chrome for the current expand preference.
+   * Loading → loaded must reuse panelExpanded (never auto-expand).
+   */
+  function renderPanel(product) {
+    panelProduct = product;
+    if (panelExpanded) renderExpandedPanel(product);
+    else renderCollapsedTab(product);
+  }
+
   function teardownPdp() {
     active = false;
+    panelProduct = null;
     clearPdpBuyboxChemInject();
-    document.getElementById('csi-pdp-panel')?.remove();
+    removePdpPanelNodes();
   }
 
   async function startPdp() {
     if (active) {
       // Re-entered same PDP mode (e.g. product→product SPA): refresh panel
-      document.getElementById('csi-pdp-panel')?.remove();
+      removePdpPanelNodes();
     }
     active = true;
     CSI.log(`pdp start v${CSI.VERSION}`, location.href);
     await CSI.entitlement?.refreshIsPro?.();
     await CSI.glossary.ensureGlossary();
+    // Default collapsed; only expand when the user previously chose expanded.
+    panelExpanded = !!(await CSI.storage?.loadPdpPanelExpanded?.());
 
     const mount = () => {
       if (!document.body) {
@@ -531,15 +636,8 @@
       if (!active) return;
       const adapter = CSI.registry?.refreshActiveAdapter?.() || CSI.registry?.getActiveAdapter?.();
       if (!adapter || adapter.routeMode(location.pathname) !== 'pdp') return;
-      clearPdpBuyboxChemInject();
-      document.getElementById('csi-pdp-panel')?.remove();
-      const loading = document.createElement('div');
-      loading.id = 'csi-pdp-panel';
-      loading.setAttribute('data-csi-pdp', '1');
-      applyPdpPanelBox(loading);
-      loading.innerHTML = `${CSI.ui.buildPdpHeader({ showClose: false })}<div class="csi-status csi-status-loading">${CSI.escapeHtml(CSI.ui.STATUS_COPY.loading)}</div>`;
-      (document.documentElement || document.body).appendChild(loading);
-      CSI.partners?.mountChip?.(loading);
+      // Do not force-expand on load; paint loading with the remembered preference.
+      renderPanel({ status: 'loading' });
       loadProfile()
         .then((product) => {
           if (!active) return;

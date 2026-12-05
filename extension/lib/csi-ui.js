@@ -200,14 +200,45 @@
   }
 
   /**
+   * One-line peek for the collapsed PDP tab.
+   * Ready: unit-aware chem lead (THC % or mg) + top terpene via formatChemLead.
+   * Loading / empty / error: STATUS_COPY only (no retailer names).
+   */
+  function buildPdpPanelPeek(product) {
+    const status = product && product.status;
+    if (!product || status === 'loading') return STATUS_COPY.loading;
+    if (status === 'error') return STATUS_COPY.loadError;
+    if (status === 'empty') return STATUS_COPY.empty;
+    const chem = formatChemLead(product);
+    return chem || STATUS_COPY.empty;
+  }
+
+  /**
    * Floating PDP header. Chem stays in this panel (never the buy column).
    * Chip lives in the header so it is visible while loading and after render.
+   * Collapse control is available in every expanded state (including loading).
    */
-  function buildPdpHeader({ showClose = false } = {}) {
+  function buildPdpHeader({ showClose = false, showCollapse = false } = {}) {
+    const collapse = showCollapse
+      ? '<button type="button" class="csi-pdp-collapse" aria-label="Collapse panel" aria-expanded="true">Hide</button>'
+      : '';
     const close = showClose
       ? '<button type="button" class="csi-pdp-close" aria-label="Close">✕</button>'
       : '';
-    return `<div class="csi-pdp-header"><div class="csi-pdp-header-row"><strong>CannabisSage</strong>${close}</div>${buildWhatSageAddsChip()}</div>`;
+    const actions =
+      collapse || close ? `<span class="csi-pdp-header-actions">${collapse}${close}</span>` : '';
+    return `<div class="csi-pdp-header"><div class="csi-pdp-header-row"><strong>CannabisSage</strong>${actions}</div>${buildWhatSageAddsChip()}</div>`;
+  }
+
+  /**
+   * Compact bottom-right tab markup when the PDP panel is collapsed.
+   * Caller wraps this in a button with aria-expanded="false".
+   */
+  function buildPdpCollapsedTab(product) {
+    const peek = buildPdpPanelPeek(product);
+    return `<span class="csi-pdp-tab-brand">CannabisSage</span><span class="csi-pdp-tab-peek">${CSI.escapeHtml(
+      peek
+    )}</span><span class="csi-pdp-tab-show" aria-hidden="true">Show ▾</span>`;
   }
 
   /**
@@ -1260,6 +1291,8 @@
     formatTerpenes,
     buildWhatSageAddsChip,
     buildPartnerChip,
+    buildPdpPanelPeek,
+    buildPdpCollapsedTab,
     buildPdpHeader,
     buildDealVsMedianBadge,
     buildDealVsMedianStrip,

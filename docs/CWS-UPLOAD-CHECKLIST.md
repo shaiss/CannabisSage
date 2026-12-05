@@ -46,7 +46,7 @@ Manual unpacked fallback:
 | 8 | **Shai** | Paste copy + permission justifications from [`STORE_LISTING.md`](../STORE_LISTING.md) | ☐ |
 | 9 | **Shai** | Host [`PRIVACY.md`](../PRIVACY.md) on HTTPS; link in CWS listing | ☐ |
 | 10 | **Shai** | Screenshots **1280×800** and **640×400** (listing + PDP + popup; optional Zen Leaf) | ☐ |
-| 11 | **Shai** | Privacy practices questionnaire (on-device storage; Stripe only for Pro checkout on website) | ☐ |
+| 11 | **Shai** | Privacy practices questionnaire (on-device storage; no card collection in the extension; Pro is coming soon, no live checkout) | ☐ |
 | 12 | **Shai** | Submit for review (age-restricted retail; single purpose; **no medical claims**) | ☐ |
 
 ---

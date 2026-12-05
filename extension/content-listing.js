@@ -207,8 +207,17 @@
     state.tasteMap = CSI.profile?.applyToTasteMap?.(taste, state.profile) || taste;
   }
 
+  /** Deepest focused node — document.activeElement stops at open shadow hosts. */
+  function deepestActiveElement() {
+    let active = typeof document !== 'undefined' ? document.activeElement : null;
+    while (active?.shadowRoot?.activeElement) {
+      active = active.shadowRoot.activeElement;
+    }
+    return active;
+  }
+
   function renderBadges(cardEl, product, status) {
-    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    const active = deepestActiveElement();
     const restoreFocus =
       active &&
       (active.classList?.contains('cannabis-sage-select-btn') ||

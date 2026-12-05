@@ -3684,6 +3684,10 @@ assert(
     'mg-range THC does not use THCA for $/mg'
   );
   assert(
+    CSI.dollarsPerMgThc(40, { THC: '20–25%', THCA: '22%' }, 3.5) == null,
+    'percent-range THC does not fall back to THCA $/mg'
+  );
+  assert(
     CSI.dollarsPerMgThc(25, { THC: '100mg' }, 1) === 0.25,
     'scalar mg THC still drives $/mg'
   );

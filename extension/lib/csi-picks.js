@@ -148,8 +148,8 @@
     // Labeled percent ranges: keep display elsewhere; matching treats magnitude as unknown.
     if (listed && listed.rangeText && !(thcN > 0)) return null;
     if (
-      rawIsPercentRange(cann?.CBD ?? cann?.cbd ?? cann?.totalCBD) ||
-      rawIsPercentRange(cann?.CBG ?? cann?.cbg ?? cann?.totalCBG)
+      rawIsPercentRange(cann?.CBD ?? cann?.cbd ?? cann?.totalCBD ?? cann?.total_cbd) ||
+      rawIsPercentRange(cann?.CBG ?? cann?.cbg ?? cann?.totalCBG ?? cann?.total_cbg)
     ) {
       return null;
     }

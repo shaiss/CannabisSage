@@ -1124,6 +1124,20 @@
     return result;
   }
 
+  function preferredThcIsPercentRange(cannabinoids) {
+    if (!cannabinoids) return false;
+    for (const c of [
+      cannabinoids.THC,
+      cannabinoids.thc,
+      cannabinoids.totalTHC,
+      cannabinoids.total_thc
+    ]) {
+      const pot = parsePotency(c);
+      if (pot && pot.unit === 'percent' && pot.rangeText) return true;
+    }
+    return false;
+  }
+
   function dollarsPerMgThc(price, cannabinoids, weightGrams) {
     if (price == null || price <= 0) return null;
     // Genuine total-mg THC (edibles / troches / vapes) — price ÷ listed mg.
@@ -1133,6 +1147,8 @@
     }
     // Mg-labeled product (including mg ranges) — never convert via percent/THCA.
     if (listedThcIsMgFamily(cannabinoids)) return null;
+    // Preferred THC is a percent range — do not invent $/mg from THCA scalar.
+    if (preferredThcIsPercentRange(cannabinoids)) return null;
     // Percent-of-weight × package grams (flower / concentrate semantics).
     const thcPct = readThcPercent(cannabinoids);
     if (thcPct == null || thcPct <= 0) return null;

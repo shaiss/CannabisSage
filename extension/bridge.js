@@ -188,8 +188,9 @@
       else {
         const total =
           potency.terps ?? potency.total_terpenes ?? potency.totalTerpenes ?? potency.potency_terps;
-        if (total != null && !Number.isNaN(Number(total))) {
-          terpenes = { 'Total Terpenes': Number(total) };
+        if (total != null && String(total).trim() !== '') {
+          const n = Number(total);
+          if (!Number.isNaN(n)) terpenes = { 'Total Terpenes': n };
         }
       }
     }

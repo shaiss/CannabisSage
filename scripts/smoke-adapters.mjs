@@ -1493,6 +1493,15 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
   }
 
   {
+    const { html, meta } = loadFixture('pdp-empty-h1');
+    const parsed = CSI.adapters.sunnyside.parseProductHtml(html, meta.url);
+    assert(
+      parsed.name === 'Acai Embrace Soft Troches',
+      `pdp-empty-h1: skips empty h1 for product-name, got ${parsed.name}`
+    );
+  }
+
+  {
     const { html, meta } = loadFixture('pdp-flower');
     const parsed = CSI.adapters.sunnyside.parseProductHtml(html, meta.url);
     assert(parsed.cannabinoids?.THC !== '0.58%', 'pdp-flower: Total THC beats chip THC 0.58%');
@@ -1554,7 +1563,7 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
     );
   }
 
-  // Ranges kept as labeled (no midpoint)
+  // Ranges kept as labeled (no midpoint) — % and mg
   {
     assert(
       CSI.adapters.sunnyside.parseListedCannabinoid('THC: 20.1–20.3%', 'THC') === '20.1–20.3%',
@@ -1563,6 +1572,23 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
     assert(
       CSI.adapters.sunnyside.parseListedCannabinoid('THC: 20.1-20.3%', 'THC') === '20.1-20.3%',
       'range kept as labeled hyphen'
+    );
+    assert(
+      CSI.adapters.sunnyside.parseListedCannabinoid('THC: 100–200mg', 'THC') === '100–200mg',
+      'mg range 100–200mg preserved'
+    );
+    assert(
+      CSI.adapters.sunnyside.parseListedCannabinoid('THC: 100mg–200mg', 'THC') === '100–200mg',
+      'mg range 100mg–200mg preserved'
+    );
+    assert(
+      CSI.adapters.sunnyside.parseListedCannabinoid('THC: 5mg (per serving)', 'THC') == null,
+      'parenthesized (per serving) rejected'
+    );
+    const listedRange = CSI.readListedThcDisplay({ THC: '20.1–20.3%' });
+    assert(
+      listedRange?.rangeText === '20.1–20.3%',
+      `readListedThcDisplay keeps range, got ${listedRange?.rangeText}`
     );
   }
 
@@ -3599,6 +3625,10 @@ assert(
   assert(/CBD:\s*200\.00mg/.test(fmtMg), 'formatCannabinoids CBD mg');
   const fmtPct = CSI.ui.formatCannabinoids({ THC: '22.5%', CBD: 1.2 });
   assert(/THC:\s*22\.50%/.test(fmtPct) && /CBD:\s*1\.20%/.test(fmtPct), 'formatCannabinoids keeps percent');
+  assert(
+    CSI.ui.formatChemLead({ cannabinoids: { THC: '20.1–20.3%' } }) === 'THC 20.1–20.3%',
+    'formatChemLead keeps labeled % range'
+  );
   assert(
     CSI.ui.formatChemLead({ cannabinoids: { THC: '100mg' } }) === 'THC 100.0mg',
     'chem lead shows mg unit'

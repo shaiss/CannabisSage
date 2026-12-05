@@ -165,13 +165,15 @@
       const n = parseFloat(String(raw).replace(/,/g, ''));
       return Number.isNaN(n) ? null : n;
     };
+    // Reject "5mg each" and parenthesized serving-only "(per serving)"; keep "100mg (5mg each)".
     const servingAfter =
-      '(?!\\s*(?:each|per\\s+(?:piece|serving|unit|dose|gummy|troche|softgel|capsule|pill|tablet))\\b)';
+      '(?!\\s*(?:\\(\\s*)?(?:each|per\\s+(?:piece|serving|unit|dose|gummy|troche|softgel|capsule|pill|tablet))\\b)';
 
     const isServingContext = (index) => {
       const before = src.slice(Math.max(0, index - 48), index);
       return /(?:per\s+serving|serving|per\s+piece|per\s+dose|per\s+unit)\s*$/i.test(before);
     };
+    const isMgKind = (kind) => /mg/.test(String(kind));
 
     const candidates = [];
     const pushMatches = (re, kind) => {
@@ -179,26 +181,42 @@
       const globalRe = new RegExp(re.source, flags);
       let m;
       while ((m = globalRe.exec(src)) !== null) {
-        if ((kind === 'mg' || kind === 'total-mg') && isServingContext(m.index)) continue;
+        if (isMgKind(kind) && isServingContext(m.index)) continue;
         candidates.push({ index: m.index, match: m, kind });
       }
     };
 
+    const dash = '(?:-|–|to)';
     pushMatches(
-      new RegExp(`Total\\s+${esc}\\s*:?\\s*${num}\\s*(?:-|–|to)\\s*${num}\\s*%`, 'gi'),
+      new RegExp(`Total\\s+${esc}\\s*:?\\s*${num}\\s*${dash}\\s*${num}\\s*%`, 'gi'),
       'total-range'
     );
     pushMatches(new RegExp(`Total\\s+${esc}\\s*:?\\s*${num}\\s*%`, 'gi'), 'total-pct');
+    // Mg ranges before single mg so "100mg–200mg" is not truncated to "100mg".
+    pushMatches(
+      new RegExp(
+        `Total\\s+${esc}\\s*:?\\s*${num}\\s*(?:mg\\s*)?${dash}\\s*${num}\\s*mg\\b${servingAfter}`,
+        'gi'
+      ),
+      'total-mg-range'
+    );
     pushMatches(
       new RegExp(`Total\\s+${esc}\\s*:?\\s*${num}\\s*mg\\b${servingAfter}`, 'gi'),
       'total-mg'
     );
     // Bare label — Total preference is applied when sorting candidates.
     pushMatches(
-      new RegExp(`(?<!Total\\s)\\b${esc}\\s*:?\\s*${num}\\s*(?:-|–|to)\\s*${num}\\s*%`, 'gi'),
+      new RegExp(`(?<!Total\\s)\\b${esc}\\s*:?\\s*${num}\\s*${dash}\\s*${num}\\s*%`, 'gi'),
       'range'
     );
     pushMatches(new RegExp(`(?<!Total\\s)\\b${esc}\\s*:?\\s*${num}\\s*%`, 'gi'), 'pct');
+    pushMatches(
+      new RegExp(
+        `(?<!Total\\s)\\b${esc}\\s*:?\\s*${num}\\s*(?:mg\\s*)?${dash}\\s*${num}\\s*mg\\b${servingAfter}`,
+        'gi'
+      ),
+      'mg-range'
+    );
     pushMatches(
       new RegExp(`(?<!Total\\s)\\b${esc}\\s*:?\\s*${num}\\s*mg\\b${servingAfter}`, 'gi'),
       'mg'
@@ -216,12 +234,18 @@
 
     const best = candidates[0];
     const m = best.match;
-    if (best.kind === 'total-range' || best.kind === 'range') {
+    const pickDash = (raw) => (/–/.test(raw) ? '–' : '-');
+    if (
+      best.kind === 'total-range' ||
+      best.kind === 'range' ||
+      best.kind === 'total-mg-range' ||
+      best.kind === 'mg-range'
+    ) {
       const a = toNum(m[1]);
       const b = toNum(m[2]);
       if (a == null || b == null) return null;
-      const dash = /–/.test(m[0]) ? '–' : '-';
-      return `${a}${dash}${b}%`;
+      const unit = /mg/.test(best.kind) ? 'mg' : '%';
+      return `${a}${pickDash(m[0])}${b}${unit}`;
     }
     const n = toNum(m[1]);
     if (n == null) return null;
@@ -361,11 +385,19 @@
       }
     }
 
-    const titleEl =
-      primary?.querySelector?.('h2.product-name, .product-name, h1') ||
-      doc.querySelector?.('h2.product-name, h1');
+    // Prefer a non-empty product-name; skip empty h1 (live Sunnyside often has none).
+    const titleFrom = (root) => {
+      if (!root?.querySelectorAll) return '';
+      const nodes = root.querySelectorAll('h2.product-name, .product-name, h1');
+      for (const el of nodes) {
+        const t = String(el.textContent || '').trim();
+        if (t) return t;
+      }
+      return '';
+    };
     const title =
-      String(titleEl?.textContent || '').trim() ||
+      titleFrom(primary) ||
+      titleFrom(doc) ||
       doc.title?.split('|')[0]?.trim() ||
       undefined;
     const priceScope = primary ? spacedText(primary) : '';

@@ -7,7 +7,9 @@
   if (!CSI) throw new Error('CSI core missing');
 
   function formatPotencyAmount(pot) {
-    if (!pot || !(pot.value > 0)) return '';
+    if (!pot) return '';
+    if (pot.rangeText) return String(pot.rangeText);
+    if (!(pot.value > 0)) return '';
     if (pot.unit === 'mg') return `${pot.value.toFixed(2)}mg`;
     return `${pot.value.toFixed(2)}%`;
   }
@@ -22,6 +24,10 @@
       if (value == null) return;
       const pot = CSI.parsePotency ? CSI.parsePotency(value) : null;
       if (pot) {
+        if (pot.rangeText) {
+          entries.push(`${CSI.escapeHtml(label)}: ${CSI.escapeHtml(pot.rangeText)}`);
+          return;
+        }
         if (!(pot.value > 0)) return;
         entries.push(`${CSI.escapeHtml(label)}: ${formatPotencyAmount(pot)}`);
         return;
@@ -112,6 +118,7 @@
       ? CSI.readListedThcDisplay(cannabinoids)
       : null;
     if (!listed) return '';
+    if (listed.rangeText) return `${listed.label} ${listed.rangeText}`;
     if (listed.unit === 'mg' && listed.mg != null && listed.mg > 0) {
       return `${listed.label} ${listed.mg.toFixed(1)}mg`;
     }
@@ -934,7 +941,9 @@
   }
 
   function formatExportPotency(pot) {
-    if (!pot || !(pot.value > 0)) return '';
+    if (!pot) return '';
+    if (pot.rangeText) return String(pot.rangeText);
+    if (!(pot.value > 0)) return '';
     return pot.unit === 'mg' ? `${pot.value}mg` : String(pot.value);
   }
 
@@ -1353,7 +1362,9 @@
                 pot = n != null && n > 0 ? { value: n, unit: 'percent' } : null;
               }
             }
-            if (!pot || !(pot.value > 0)) return '—';
+            if (!pot) return '—';
+            if (pot.rangeText) return pot.rangeText;
+            if (!(pot.value > 0)) return '—';
             return pot.unit === 'mg' ? `${pot.value}mg` : `${pot.value}%`;
           })
         );

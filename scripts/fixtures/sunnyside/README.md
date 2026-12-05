@@ -38,6 +38,7 @@ Each fixture has a sidecar `<name>.meta.json`: `{ url, expectedThc, category, ca
 - **Host labels:** troche/capsule cards use `THC: <n>mg`; flower and vape cards use **`Total THC: <n>%`** (not `THC:`).
   Flower/vape PDPs show label `Total THC` + value `<n>%` in `[data-cy="PotencyDetailsCard"]`, plus chips like `THC: 0.58%` / `THCA: 29.45%`
   (note the chip `THC: 0.58%` differs from the Total THC `30.03%`).
+- **Host unit wins:** a host-printed `THC: <n>%` is kept even when the package size is mg (e.g. `100mg (10ct)`). The gram/oz guard only drops package-mg totals on gram/ounce products — it does not strip host-labeled percents from mg-sized packs.
 - **PDP potency layout** (`[data-cy="PotencyDetailsCard"]`): `<h6 class="text-info-label">THC</h6><h3>100mg (5mg each)</h3>` — label and value are separate elements, not `THC: 100mg`.
 - Listing cards are `<button data-cy="ProductListItem">` with no `href`; navigation is via click, so product ids are not in listing HTML.
 - Phoenixville store was not selected (not needed; default Gettysburg, PA inventory was used).

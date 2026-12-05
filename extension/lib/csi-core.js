@@ -159,6 +159,17 @@
     }
     const s = String(value).trim();
     if (!s) return null;
+    // Labeled ranges stay labeled (no midpoint). Used by Sunnyside host strings.
+    const range = s.match(
+      /^([0-9]+(?:\.[0-9]+)?)\s*(?:-|–|to)\s*([0-9]+(?:\.[0-9]+)?)\s*(%|mg)\s*$/i
+    );
+    if (range) {
+      const unitTok = String(range[3] || '').toLowerCase();
+      const unit = unitTok === 'mg' ? 'mg' : 'percent';
+      const dash = /–/.test(s) ? '–' : '-';
+      const rangeText = `${range[1]}${dash}${range[2]}${unit === 'mg' ? 'mg' : '%'}`;
+      return { value: null, unit, rangeText };
+    }
     // Prefer the first explicit unit. `%` is not a word char so `\b` after it
     // fails (e.g. "22.5% 100mg" would otherwise skip % and pick mg).
     const withUnit = s.match(/([0-9]+(?:\.[0-9]+)?)\s*(%|mg\b)/i);
@@ -359,7 +370,17 @@
     ];
     for (const [label, raw] of candidates) {
       const pot = parsePotency(raw);
-      if (!pot || !(pot.value > 0)) continue;
+      if (!pot) continue;
+      if (pot.rangeText) {
+        return {
+          label,
+          unit: pot.unit,
+          rangeText: pot.rangeText,
+          percent: null,
+          mg: null
+        };
+      }
+      if (!(pot.value > 0)) continue;
       if (pot.unit === 'mg') {
         return { label, unit: 'mg', mg: pot.value, percent: null };
       }

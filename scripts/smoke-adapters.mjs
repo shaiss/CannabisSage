@@ -1167,6 +1167,67 @@ const mgTerravida = CSI.adapters.terravida.parseProductHtml(
 );
 assert(mgTerravida.cannabinoids?.THC === '100mg', 'TerraVida alias shares mg labValue');
 
+// Zen Leaf PDP fiber child host (not main) keeps current slug/price when main has other links
+{
+  const zlBridgeSrc = fs.readFileSync(path.join(ext, 'bridge.js'), 'utf8');
+  assert(
+    /summarize\(\s*p\s*,\s*textHost\s*\|\|\s*kids\[i\]\s*,\s*strategy\s*\)/.test(zlBridgeSrc),
+    'extractPdp passes textHost || kids[i] (Zen Leaf child scope)'
+  );
+  const zlSumStart = zlBridgeSrc.indexOf('function summarizeZenleaf');
+  const zlSumEnd = zlBridgeSrc.indexOf('function parseDutchiePotencyLabel');
+  assert(zlSumStart >= 0 && zlSumEnd > zlSumStart, 'locate summarizeZenleaf');
+  const zlBridgeDeps = `
+    function parsePrice(text) {
+      if (!text) return null;
+      const m = String(text).replace(/,/g, '').match(/\\$\\s*([0-9]+(?:\\.[0-9]+)?)/);
+      return m ? parseFloat(m[1]) : null;
+    }
+    function provenanceRaw() { return undefined; }
+    function labValue(v) {
+      if (v == null) return null;
+      if (typeof v === 'number') return v;
+      if (typeof v === 'object' && v.value != null) {
+        const n = Array.isArray(v.value) ? v.value[0] : v.value;
+        const unit = String(v.unitAbbr || '').toUpperCase();
+        if (unit === 'MG') return n + 'mg';
+        return n;
+      }
+      return null;
+    }
+  `;
+  const { summarizeZenleaf: zlSummarize } = vm.runInNewContext(
+    `${zlBridgeDeps}\n${zlBridgeSrc.slice(zlSumStart, zlSumEnd)}\n({ summarizeZenleaf })`,
+    { console }
+  );
+  const zlProduct = {
+    id: 526093,
+    name: 'Current Flower',
+    price: 40,
+    labTests: { thc: { value: [25.5], unitAbbr: '%' } }
+  };
+  const zlChildHost = {
+    textContent: 'Current Flower $40.00 3.5g',
+    querySelector: (sel) => {
+      if (String(sel).includes('product-card-title-link') || String(sel).includes('/menu/')) {
+        return {
+          getAttribute: () =>
+            '/locations/malvern/recreational-menu/menu/flower-709/savvy-x-526093',
+          href: 'https://zenleafdispensaries.com/locations/malvern/recreational-menu/menu/flower-709/savvy-x-526093'
+        };
+      }
+      return null;
+    }
+  };
+  const zlFromChild = zlSummarize(zlProduct, zlChildHost);
+  assert(
+    zlFromChild.slug ===
+      '/locations/malvern/recreational-menu/menu/flower-709/savvy-x-526093',
+    `zenleaf child host keeps PDP slug, got ${zlFromChild.slug}`
+  );
+  assert(zlFromChild.price === 40, `zenleaf child host keeps price, got ${zlFromChild.price}`);
+}
+
 // Sunnyside HTML scrape
 const syHtml = `<html><body><h1>Widget</h1><p>THC: 25.5%</p><h3>Terpenes</h3><div>Limonene 0.55% Beta-Myrcene 0.22%</div></body></html>`;
 const syParsed = CSI.adapters.sunnyside.parseProductHtml(
@@ -1213,6 +1274,44 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
   assert(
     Math.abs(CSI.dollarsPerMgThc(25, syMgPdp.cannabinoids, 0.1) - 0.25) < 1e-9,
     'sy $/mg is price/total mg (not weight-%)'
+  );
+
+  // Related-product mg must not set primary THC; bridge bare % stays after merge
+  const syRelatedOnlyHtml = `<html><body>
+    <h1>Blue Dream</h1>
+    <p>3.5g $45.00</p>
+    <h2>Related Products</h2>
+    <div>Bits Acai Embrace Soft Troches THC: 100mg $25.00</div>
+  </body></html>`;
+  const syRelatedOnly = CSI.adapters.sunnyside.parseProductHtml(
+    syRelatedOnlyHtml,
+    'https://www.sunnyside.shop/product/flower-1'
+  );
+  assert(
+    syRelatedOnly.cannabinoids?.THC == null,
+    `related mg must not set primary THC, got ${syRelatedOnly.cannabinoids?.THC}`
+  );
+  const syMergedKeepsBridge = CSI.mergeCannabinoidsPreferMg(
+    { THC: 25.5 },
+    syRelatedOnly.cannabinoids
+  );
+  assert(
+    syMergedKeepsBridge.THC === 25.5,
+    `no primary label keeps bridge 25.5, got ${syMergedKeepsBridge.THC}`
+  );
+  // Primary's own package mg is still accepted (related later is cut)
+  const syPrimaryOwnMg = CSI.adapters.sunnyside.parseProductHtml(
+    `<html><body>
+      <h1>Bits Acai Embrace Soft Troches</h1>
+      <p>THC: 100mg $25.00</p>
+      <h2>Related Products</h2>
+      <div>Other Bud THC: 50mg</div>
+    </body></html>`,
+    'https://www.sunnyside.shop/product/7744403'
+  );
+  assert(
+    syPrimaryOwnMg.cannabinoids?.THC === '100mg',
+    `primary own package mg kept, got ${syPrimaryOwnMg.cannabinoids?.THC}`
   );
 
   // Bridge host-text mg wins over bare React weight-% numbers

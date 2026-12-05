@@ -138,12 +138,36 @@
     return false;
   }
 
+  /**
+   * Scope body text to the primary product for chem labels (same idea as bridge
+   * labeledPctLooksPrimary): start at the product name, then cut before a
+   * related-products section so another card's "THC: 100mg" cannot win.
+   */
+  function primaryProductChemText(doc) {
+    const full = String(doc.body?.textContent || '');
+    const title =
+      doc.querySelector('h1')?.textContent?.trim() ||
+      doc.title?.split('|')[0]?.trim() ||
+      '';
+    let scoped = full;
+    if (title.length >= 4) {
+      const needle = title.slice(0, 32).toLowerCase();
+      const idx = full.toLowerCase().indexOf(needle);
+      if (idx >= 0) scoped = full.slice(idx);
+    }
+    const relatedCut = scoped.search(
+      /\b(?:Related\s+Products?|You\s+May\s+Also|Similar\s+Products?|Customers?\s+Also|More\s+Like\s+This)\b/i
+    );
+    if (relatedCut > 0) scoped = scoped.slice(0, relatedCut);
+    return { title, chemText: scoped };
+  }
+
   /** Generic HTML chem scrape used when React bridge lacks detail. */
   function parseProductHtml(html, url) {
     const parser = new DOMParser();
     const doc = parser.parseFromString(html, 'text/html');
     const cannabinoids = {};
-    const cannabinoidText = doc.body?.textContent || '';
+    const { title, chemText: cannabinoidText } = primaryProductChemText(doc);
 
     // Prefer host-labeled % or total-mg (never invent % from mg).
     const thc = CSI.parseListedCannabinoid(cannabinoidText, 'THC');
@@ -188,7 +212,6 @@
       }
     }
 
-    const title = doc.querySelector('h1')?.textContent?.trim() || doc.title?.split('|')[0]?.trim();
     const price = CSI.parsePrice(doc.body?.innerText || '');
     const provenance = CSI.scrapeProvenanceFromHtml(html);
 

@@ -831,7 +831,9 @@
       for (let i = 0; i < Math.min(kids.length, 100); i++) {
         const p = readReactProduct(kids[i]);
         if (p && (p.id || p.sku || p.labTests || p.usable_thc != null || p.displayTHC)) {
-          return summarize(p, textHost || root, strategy);
+          // Sunnyside: keep wide textHost. Zen Leaf: fall back to the fiber child
+          // (not main/root) so slug/price stay scoped to this product.
+          return summarize(p, textHost || kids[i], strategy);
         }
       }
     }

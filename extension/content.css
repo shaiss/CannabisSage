@@ -597,15 +597,11 @@
   box-sizing: border-box !important;
 }
 
-/* Collapsed PDP tab: compact bottom-right pill; keeps host ATC/title/price clear. */
+/* Collapsed PDP tab: compact pill. Slot via data-csi-tab-slot (placement picks a clear corner). */
 #csi-pdp-panel.csi-pdp-tab,
 #csi-pdp-panel[data-csi-pdp-tab='1'] {
-  top: auto !important;
-  bottom: 16px !important;
-  right: 12px !important;
-  left: auto !important;
   width: auto !important;
-  max-width: min(280px, calc(100vw - 24px)) !important;
+  max-width: min(360px, calc(100vw - 24px)) !important;
   max-height: none !important;
   overflow: visible !important;
   border-width: 2px !important;
@@ -621,6 +617,32 @@
   text-align: left !important;
 }
 
+#csi-pdp-panel.csi-pdp-tab[data-csi-tab-slot='bottom-right'],
+#csi-pdp-panel[data-csi-pdp-tab='1'][data-csi-tab-slot='bottom-right'],
+#csi-pdp-panel.csi-pdp-tab:not([data-csi-tab-slot]),
+#csi-pdp-panel[data-csi-pdp-tab='1']:not([data-csi-tab-slot]) {
+  top: auto !important;
+  bottom: 16px !important;
+  right: 12px !important;
+  left: auto !important;
+}
+
+#csi-pdp-panel.csi-pdp-tab[data-csi-tab-slot='bottom-left'],
+#csi-pdp-panel[data-csi-pdp-tab='1'][data-csi-tab-slot='bottom-left'] {
+  top: auto !important;
+  bottom: 16px !important;
+  left: 12px !important;
+  right: auto !important;
+}
+
+#csi-pdp-panel.csi-pdp-tab[data-csi-tab-slot='top-right'],
+#csi-pdp-panel[data-csi-pdp-tab='1'][data-csi-tab-slot='top-right'] {
+  top: 72px !important;
+  bottom: auto !important;
+  right: 12px !important;
+  left: auto !important;
+}
+
 .csi-pdp-tab-brand {
   font-weight: 700;
   color: #ff6b35;
@@ -628,8 +650,23 @@
 }
 
 .csi-pdp-tab-peek {
+  display: inline-flex;
+  align-items: baseline;
   font-weight: 500;
   color: #2c3e50;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+/* Cannabinoid lead + unit must stay fully visible; never ellipsis the lead. */
+.csi-pdp-tab-lead {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.csi-pdp-tab-terp {
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;

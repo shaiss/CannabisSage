@@ -15,6 +15,9 @@
   let panelProduct = null;
   /** True after the user hits ✕ this visit — pending load must not remount. */
   let panelDismissed = false;
+  let tabPlaceTimer = null;
+  let tabResizeHandler = null;
+  let tabMutationObserver = null;
 
   function requestPdpBridge(timeoutMs = 1000) {
     return new Promise((resolve) => {
@@ -352,6 +355,103 @@
       .forEach((n) => n.remove());
   }
 
+  function disconnectCollapsedTabPlacement() {
+    if (tabPlaceTimer) {
+      clearTimeout(tabPlaceTimer);
+      tabPlaceTimer = null;
+    }
+    if (tabResizeHandler) {
+      window.removeEventListener('resize', tabResizeHandler);
+      tabResizeHandler = null;
+    }
+    if (tabMutationObserver) {
+      tabMutationObserver.disconnect();
+      tabMutationObserver = null;
+    }
+  }
+
+  /**
+   * Generic host obstacles for collapsed-tab placement: product titles (h1),
+   * add-to-cart/bag controls, and compact price-like leaves. Not retailer-specific.
+   */
+  function collectHostObstacleRects() {
+    const out = [];
+    const seen = new Set();
+    const pushEl = (el) => {
+      if (!el || !el.getBoundingClientRect) return;
+      if (el.closest?.('#csi-pdp-panel, [data-csi-pdp]')) return;
+      if (seen.has(el)) return;
+      const r = el.getBoundingClientRect();
+      if (!(r.width > 1) || !(r.height > 1)) return;
+      if (r.bottom < 0 || r.top > window.innerHeight || r.right < 0 || r.left > window.innerWidth) {
+        return;
+      }
+      seen.add(el);
+      out.push({ left: r.left, top: r.top, right: r.right, bottom: r.bottom });
+    };
+
+    document.querySelectorAll('h1').forEach(pushEl);
+
+    document.querySelectorAll('button, a, [role="button"]').forEach((el) => {
+      const text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (/add\s+to\s+(cart|bag)/i.test(text)) pushEl(el);
+    });
+
+    // Compact price leaves ($12 / $12.00). Skip rich trees so we stay cheap.
+    document
+      .querySelectorAll('span, p, strong, b, [class*="price" i], [data-testid*="price" i]')
+      .forEach((el) => {
+        if (el.children && el.children.length > 2) return;
+        if (el.querySelector?.('button, a, [role="button"]')) return;
+        const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (text.length > 48) return;
+        if (!/^\$\s?\d+(?:\.\d{1,2})?\b/.test(text)) return;
+        pushEl(el);
+      });
+
+    return out;
+  }
+
+  function placeCollapsedTab(panel) {
+    if (!panel || !panel.isConnected || !CSI.ui?.pickCollapsedTabSlot) return;
+    const box = panel.getBoundingClientRect();
+    const tabW = Math.max(Math.ceil(box.width) || 0, 200);
+    const tabH = Math.max(Math.ceil(box.height) || 0, 40);
+    const slot = CSI.ui.pickCollapsedTabSlot({
+      tabW,
+      tabH,
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+      obstacles: collectHostObstacleRects(),
+      margin: 12,
+      headerClear: 72
+    });
+    if (slot && slot.name) panel.setAttribute('data-csi-tab-slot', slot.name);
+  }
+
+  function scheduleCollapsedTabPlacement(panel) {
+    if (!panel) return;
+    if (tabPlaceTimer) clearTimeout(tabPlaceTimer);
+    tabPlaceTimer = setTimeout(() => {
+      tabPlaceTimer = null;
+      placeCollapsedTab(panel);
+    }, 80);
+  }
+
+  function watchCollapsedTabPlacement(panel) {
+    disconnectCollapsedTabPlacement();
+    placeCollapsedTab(panel);
+    tabResizeHandler = () => scheduleCollapsedTabPlacement(panel);
+    window.addEventListener('resize', tabResizeHandler, { passive: true });
+    if (typeof MutationObserver !== 'undefined' && document.body) {
+      tabMutationObserver = new MutationObserver(() => scheduleCollapsedTabPlacement(panel));
+      tabMutationObserver.observe(document.body, {
+        childList: true,
+        subtree: true,
+        characterData: true
+      });
+    }
+  }
+
   function applyPdpPanelBox(el, { collapsed = false } = {}) {
     if (!el) return;
     if (collapsed) {
@@ -362,7 +462,7 @@
         'right:12px',
         'left:auto',
         'width:auto',
-        'max-width:min(280px, calc(100vw - 24px))',
+        'max-width:min(360px, calc(100vw - 24px))',
         'max-height:none',
         'overflow:visible',
         'z-index:2147483646',
@@ -420,6 +520,7 @@
   }
 
   function removePdpPanelNodes() {
+    disconnectCollapsedTabPlacement();
     document.querySelectorAll('#csi-pdp-panel,[data-csi-pdp]').forEach((n) => n.remove());
   }
 
@@ -465,8 +566,10 @@
     const peek = CSI.ui.buildPdpPanelPeek(product);
     panel.setAttribute('aria-label', `CannabisSage, ${peek}. Show panel`);
     applyPdpPanelBox(panel, { collapsed: true });
+    panel.setAttribute('data-csi-tab-slot', 'bottom-right');
     panel.innerHTML = CSI.ui.buildPdpCollapsedTab(product);
     (document.documentElement || document.body).appendChild(panel);
+    watchCollapsedTabPlacement(panel);
     panel.addEventListener('click', async (event) => {
       const keepFocus = document.activeElement === event.currentTarget;
       await setPanelExpanded(true);
@@ -640,6 +743,7 @@
     active = false;
     panelProduct = null;
     panelDismissed = false;
+    disconnectCollapsedTabPlacement();
     clearPdpBuyboxChemInject();
     removePdpPanelNodes();
   }

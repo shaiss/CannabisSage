@@ -200,17 +200,85 @@
   }
 
   /**
-   * One-line peek for the collapsed PDP tab.
-   * Ready: unit-aware chem lead (THC % or mg) + top terpene via formatChemLead.
+   * Collapsed PDP tab peek parts.
+   * Ready: cannabinoid lead FIRST (unit-aware % or mg — never invent %), then top terpene.
    * Loading / empty / error: STATUS_COPY only (no retailer names).
    */
-  function buildPdpPanelPeek(product) {
+  function buildPdpPanelPeekParts(product) {
     const status = product && product.status;
-    if (!product || status === 'loading') return STATUS_COPY.loading;
-    if (status === 'error') return STATUS_COPY.loadError;
-    if (status === 'empty') return STATUS_COPY.empty;
-    const chem = formatChemLead(product);
-    return chem || STATUS_COPY.empty;
+    if (!product || status === 'loading') return { kind: 'status', text: STATUS_COPY.loading };
+    if (status === 'error') return { kind: 'status', text: STATUS_COPY.loadError };
+    if (status === 'empty') return { kind: 'status', text: STATUS_COPY.empty };
+    const lead = formatListedThcLead(product.cannabinoids) || '';
+    const top = CSI.topTerpene(product.terpenes);
+    let terp = '';
+    if (top && top.name) {
+      const shown = formatListedPercent(top.percentage);
+      terp = shown ? `${top.name} ${shown}%` : top.name;
+    }
+    if (!lead && !terp) return { kind: 'status', text: STATUS_COPY.empty };
+    return { kind: 'chem', lead, terp };
+  }
+
+  /** Flat peek string (cannabinoid lead first when present). */
+  function buildPdpPanelPeek(product) {
+    const parts = buildPdpPanelPeekParts(product);
+    if (parts.kind === 'status') return parts.text;
+    return [parts.lead, parts.terp].filter(Boolean).join(' · ');
+  }
+
+  /** Intersection area of two axis-aligned rects (0 when none). */
+  function rectIntersectionArea(a, b) {
+    if (!a || !b) return 0;
+    const left = Math.max(a.left, b.left);
+    const top = Math.max(a.top, b.top);
+    const right = Math.min(a.right, b.right);
+    const bottom = Math.min(a.bottom, b.bottom);
+    const w = right - left;
+    const h = bottom - top;
+    if (!(w > 0) || !(h > 0)) return 0;
+    return w * h;
+  }
+
+  /**
+   * Pick a collapsed-tab corner that clears host title / ATC / price rects.
+   * Tries bottom-right, bottom-left, then top-right below headerClear.
+   * Prefers zero overlap; otherwise the slot with the smallest overlap area.
+   */
+  function pickCollapsedTabSlot({
+    tabW,
+    tabH,
+    viewport,
+    obstacles = [],
+    margin = 12,
+    headerClear = 72
+  } = {}) {
+    const vw = Math.max(0, Number(viewport && viewport.width) || 0);
+    const vh = Math.max(0, Number(viewport && viewport.height) || 0);
+    const w = Math.max(1, Number(tabW) || 1);
+    const h = Math.max(1, Number(tabH) || 1);
+    const m = Math.max(0, Number(margin) || 0);
+    const topClear = Math.max(0, Number(headerClear) || 0);
+    const slots = [
+      { name: 'bottom-right', left: vw - m - w, top: vh - m - h },
+      { name: 'bottom-left', left: m, top: vh - m - h },
+      { name: 'top-right', left: vw - m - w, top: topClear }
+    ];
+    let best = null;
+    for (const slot of slots) {
+      const cand = {
+        left: slot.left,
+        top: slot.top,
+        right: slot.left + w,
+        bottom: slot.top + h
+      };
+      const overlap = (obstacles || []).reduce((sum, o) => sum + rectIntersectionArea(cand, o), 0);
+      if (overlap === 0) return { name: slot.name, left: slot.left, top: slot.top, overlap: 0 };
+      if (!best || overlap < best.overlap) {
+        best = { name: slot.name, left: slot.left, top: slot.top, overlap };
+      }
+    }
+    return best || { name: 'bottom-left', left: m, top: Math.max(0, vh - m - h), overlap: 0 };
   }
 
   /**
@@ -231,14 +299,25 @@
   }
 
   /**
-   * Compact bottom-right tab markup when the PDP panel is collapsed.
+   * Compact tab markup when the PDP panel is collapsed.
+   * Cannabinoid lead (with unit) is a non-truncating span; terpene may ellipsis.
    * Caller wraps this in a button with aria-expanded="false".
    */
   function buildPdpCollapsedTab(product) {
-    const peek = buildPdpPanelPeek(product);
-    return `<span class="csi-pdp-tab-brand">CannabisSage</span><span class="csi-pdp-tab-peek">${CSI.escapeHtml(
-      peek
-    )}</span><span class="csi-pdp-tab-show" aria-hidden="true">Show ▾</span>`;
+    const parts = buildPdpPanelPeekParts(product);
+    let peekHtml = '';
+    if (parts.kind === 'status') {
+      peekHtml = `<span class="csi-pdp-tab-lead">${CSI.escapeHtml(parts.text)}</span>`;
+    } else {
+      if (parts.lead) {
+        peekHtml += `<span class="csi-pdp-tab-lead">${CSI.escapeHtml(parts.lead)}</span>`;
+      }
+      if (parts.terp) {
+        const sep = parts.lead ? ' · ' : '';
+        peekHtml += `<span class="csi-pdp-tab-terp">${CSI.escapeHtml(sep + parts.terp)}</span>`;
+      }
+    }
+    return `<span class="csi-pdp-tab-brand">CannabisSage</span><span class="csi-pdp-tab-peek">${peekHtml}</span><span class="csi-pdp-tab-show" aria-hidden="true">Show ▾</span>`;
   }
 
   /**
@@ -1292,7 +1371,10 @@
     buildWhatSageAddsChip,
     buildPartnerChip,
     buildPdpPanelPeek,
+    buildPdpPanelPeekParts,
     buildPdpCollapsedTab,
+    rectIntersectionArea,
+    pickCollapsedTabSlot,
     buildPdpHeader,
     buildDealVsMedianBadge,
     buildDealVsMedianStrip,

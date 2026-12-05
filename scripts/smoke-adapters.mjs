@@ -1838,16 +1838,16 @@ assert(pdpSrc.includes('clearPdpBuyboxChemInject'), 'PDP still refuses buy-colum
       status: 'ok',
       cannabinoids: { THC: 22.5 },
       terpenes: [{ name: 'Limonene', percentage: 0.4 }]
-    }) === 'Limonene 0.4% · THC 22.5%',
-    'peek chem lead keeps percent unit'
+    }) === 'THC 22.5% · Limonene 0.4%',
+    'peek puts cannabinoid lead first with percent unit'
   );
   assert(
     CSI.ui.buildPdpPanelPeek({
       status: 'ok',
       cannabinoids: { THC: '100mg' },
       terpenes: [{ name: 'Limonene', percentage: 0.5 }]
-    }) === 'Limonene 0.5% · THC 100.0mg',
-    'peek chem lead keeps mg unit for THC'
+    }) === 'THC 100.0mg · Limonene 0.5%',
+    'peek puts cannabinoid lead first with mg unit'
   );
   assert(
     /THC 100\.0mg/.test(
@@ -1858,6 +1858,24 @@ assert(pdpSrc.includes('clearPdpBuyboxChemInject'), 'PDP still refuses buy-colum
       ),
     'mg-only THC peek never invents a percent'
   );
+  assert(
+    CSI.ui.buildPdpPanelPeek({
+      status: 'ok',
+      terpenes: [{ name: 'Limonene', percentage: 0.53 }]
+    }) === 'Limonene 0.53%',
+    'terpene-only peek is fine when no cannabinoid lead is published'
+  );
+  const chemTabHtml = CSI.ui.buildPdpCollapsedTab({
+    status: 'ok',
+    cannabinoids: { THC: '100mg' },
+    terpenes: [{ name: 'Limonene', percentage: 0.5 }]
+  });
+  assert(chemTabHtml.includes('csi-pdp-tab-lead') && chemTabHtml.includes('THC 100.0mg'), 'tab lead span keeps mg unit');
+  assert(chemTabHtml.includes('csi-pdp-tab-terp') && chemTabHtml.includes('Limonene'), 'tab terp is a separate truncatable span');
+  assert(
+    chemTabHtml.indexOf('csi-pdp-tab-lead') < chemTabHtml.indexOf('csi-pdp-tab-terp'),
+    'tab markup places lead before terpene'
+  );
   const tabHtml = CSI.ui.buildPdpCollapsedTab({ status: 'loading' });
   assert(tabHtml.includes('csi-pdp-tab-brand') && tabHtml.includes('CannabisSage'), 'tab shows brand');
   assert(tabHtml.includes('csi-pdp-tab-peek') && tabHtml.includes(CSI.ui.STATUS_COPY.loading), 'tab peek loading');
@@ -1866,6 +1884,49 @@ assert(pdpSrc.includes('clearPdpBuyboxChemInject'), 'PDP still refuses buy-colum
     !/sunnyside|zen\s*leaf|dutchie|liberty|trulieve|beyond\s*hello/i.test(tabHtml + CSI.ui.buildPdpPanelPeek({ status: 'loading' })),
     'collapsed tab copy has no retailer names'
   );
+
+  // Collapsed-tab placement: stack of ATC buttons over the default bottom-right slot → 0 overlap elsewhere
+  {
+    assert(typeof CSI.ui.pickCollapsedTabSlot === 'function', 'slot picker exported');
+    assert(typeof CSI.ui.rectIntersectionArea === 'function', 'rect intersection exported');
+    const viewport = { width: 1280, height: 800 };
+    const tabW = 320;
+    const tabH = 44;
+    const margin = 12;
+    const br = {
+      left: viewport.width - margin - tabW,
+      top: viewport.height - margin - tabH,
+      right: viewport.width - margin,
+      bottom: viewport.height - margin
+    };
+    // Stack of Add to Cart / price / title rects covering the default bottom-right corner.
+    const obstacles = [
+      { left: 900, top: 700, right: 1260, bottom: 790 }, // ATC stack
+      { left: 920, top: 660, right: 1100, bottom: 690 }, // price
+      { left: 900, top: 120, right: 1180, bottom: 170 } // title (not overlapping BR)
+    ];
+    assert(CSI.ui.rectIntersectionArea(br, obstacles[0]) > 0, 'fixture ATC overlaps default bottom-right');
+    const picked = CSI.ui.pickCollapsedTabSlot({
+      tabW,
+      tabH,
+      viewport,
+      obstacles,
+      margin,
+      headerClear: 72
+    });
+    assert(picked.name === 'bottom-left', `ATC stack moves tab off bottom-right, got ${picked.name}`);
+    const placed = {
+      left: picked.left,
+      top: picked.top,
+      right: picked.left + tabW,
+      bottom: picked.top + tabH
+    };
+    const overlap = obstacles.reduce((sum, o) => sum + CSI.ui.rectIntersectionArea(placed, o), 0);
+    assert(overlap === 0, `chosen slot must clear host controls, overlap=${overlap}`);
+    assert(pdpSrc.includes('collectHostObstacleRects'), 'PDP collects generic host CTA/title/price rects');
+    assert(pdpSrc.includes('watchCollapsedTabPlacement'), 'PDP rechecks placement on resize/DOM');
+    assert(pdpSrc.includes('add to') || pdpSrc.includes('add\\s+to'), 'obstacle scan matches add to cart/bag');
+  }
 
   const storageSrcPanel = fs.readFileSync(path.join(ext, 'lib/csi-storage.js'), 'utf8');
   assert(
@@ -1881,7 +1942,7 @@ assert(pdpSrc.includes('clearPdpBuyboxChemInject'), 'PDP still refuses buy-colum
   assert(pdpSrc.includes('renderCollapsedTab') && pdpSrc.includes('renderExpandedPanel'), 'PDP has collapsed and expanded painters');
   assert(pdpSrc.includes('data-csi-pdp-tab'), 'collapsed tab marker');
   assert(pdpSrc.includes('csi-pdp-collapse'), 'collapse control wired');
-  assert(pdpSrc.includes('bottom:16px') || pdpSrc.includes("bottom:16px"), 'collapsed tab pinned bottom-right');
+  assert(pdpSrc.includes('max-width:min(360px, calc(100vw - 24px))'), 'collapsed tab may grow for chem lead');
   assert(pdpSrc.includes('max-height:calc(100vh - 96px)'), 'expanded panel capped to viewport under top offset');
   assert(pdpSrc.includes('panelDismissed'), 'close dismissal blocks remount after load');
   assert(pdpSrc.includes('renderPanel(panelProduct)'), 'expand/collapse re-renders latest panelProduct');
@@ -1911,7 +1972,10 @@ assert(pdpSrc.includes('clearPdpBuyboxChemInject'), 'PDP still refuses buy-colum
   assert(renderPanelSrc.includes('panelDismissed'), 'renderPanel skips after close');
   const cssSrc = fs.readFileSync(path.join(ext, 'content.css'), 'utf8');
   assert(cssSrc.includes('#csi-pdp-panel.csi-pdp-tab') || cssSrc.includes("[data-csi-pdp-tab='1']"), 'CSS styles collapsed tab');
-  assert(cssSrc.includes('bottom: 16px'), 'CSS pins tab bottom-right');
+  assert(cssSrc.includes("data-csi-tab-slot='bottom-left'"), 'CSS supports bottom-left slot');
+  assert(cssSrc.includes("data-csi-tab-slot='top-right'"), 'CSS supports top-right slot');
+  assert(cssSrc.includes('.csi-pdp-tab-lead'), 'CSS keeps lead untruncated');
+  assert(cssSrc.includes('.csi-pdp-tab-terp'), 'CSS allows terpene ellipsis');
   assert(cssSrc.includes('max-height: calc(100vh - 96px)'), 'CSS caps expanded height under top offset');
 }
 

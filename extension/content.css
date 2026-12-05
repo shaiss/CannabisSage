@@ -308,10 +308,10 @@
   position: relative;
   z-index: 15;
   flex: 0 0 auto;
-  align-self: flex-start;
+  align-self: stretch;
   height: auto;
   min-height: 0;
-  width: auto;
+  width: 100%;
   max-width: 100%;
   box-sizing: border-box;
 }

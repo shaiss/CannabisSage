@@ -1962,6 +1962,10 @@ assert(pdpSrc.includes('clearPdpBuyboxChemInject'), 'PDP still refuses buy-colum
     assert(pdpSrc.includes('input[type="submit"]'), 'CTA scan includes submit inputs');
     assert(pdpSrc.includes('isPurchaseControlText'), 'CTA scan uses shared purchase-text helper');
     assert(pdpSrc.includes('requestAnimationFrame'), 'placement recomputes after layout');
+    assert(pdpSrc.includes('querySelectorAllDeep'), 'PDP obstacle scan pierces open shadow roots');
+    assert(pdpSrc.includes('queryHostAll'), 'PDP uses deep host query helper');
+    assert(pdpSrc.includes('iframe#launcher'), 'PDP treats Zendesk launcher as obstacle');
+    assert(pdpSrc.includes('observePlacementRoots'), 'PDP observes open shadow roots for late ATC');
 
     // Purchase CTA text: nested spans / nbsp / bag (Beyond Hello style).
     assert(CSI.ui.isPurchaseControlText('Add to Bag'), 'plain Add to Bag');
@@ -1974,41 +1978,50 @@ assert(pdpSrc.includes('clearPdpBuyboxChemInject'), 'PDP still refuses buy-colum
     assert(CSI.ui.isPurchaseControlText('Add to Cart'), 'Add to Cart still matches');
     assert(!CSI.ui.isPurchaseControlText('Added to wishlist'), 'non-purchase copy is ignored');
 
-    // BH-like: Add to Bag CTA sits just above the default bottom-right tab (≈9px sliver).
+    // BH-like: Add to Bag near bottom-right of the 1280×800 viewport (+ chat launcher).
     {
       const bhViewport = { width: 1280, height: 800 };
-      const bhTabW = 320;
+      const bhTabW = 264;
       const bhTabH = 44;
       const bhBrTop = bhViewport.height - bottomInset - bhTabH; // 740
+      // Live Flashbang @1280: button ≈ (986,693)-(1201,741); tab BR top ~740 → ~9×197 sliver.
       const bhCta = {
-        left: 1040,
-        top: bhBrTop - 8,
-        right: 1240,
-        bottom: bhBrTop + 9 // overlaps tab top by ~9px (live: 196.7×9.2 sliver)
+        left: 986,
+        top: 693,
+        right: 1201,
+        bottom: 741
+      };
+      const bhChat = {
+        left: 1185,
+        top: 721,
+        right: 1249,
+        bottom: 785
+      };
+      const brRect = {
+        left: bhViewport.width - margin - bhTabW,
+        top: bhBrTop,
+        right: bhViewport.width - margin,
+        bottom: bhViewport.height - bottomInset
       };
       assert(
-        CSI.ui.rectIntersectionArea(
-          {
-            left: bhViewport.width - margin - bhTabW,
-            top: bhBrTop,
-            right: bhViewport.width - margin,
-            bottom: bhViewport.height - bottomInset
-          },
-          bhCta
-        ) > 0,
-        'BH fixture CTA overlaps default bottom-right without clearance'
+        CSI.ui.rectIntersectionArea(brRect, bhCta) > 0,
+        'BH fixture Add to Bag overlaps default bottom-right'
+      );
+      assert(
+        CSI.ui.rectIntersectionArea(brRect, bhChat) > 0,
+        'BH fixture chat launcher overlaps default bottom-right'
       );
       const bhPick = CSI.ui.pickCollapsedTabSlot({
         tabW: bhTabW,
         tabH: bhTabH,
         viewport: bhViewport,
-        obstacles: [bhCta],
+        obstacles: [bhCta, bhChat],
         margin,
         bottomInset,
         headerClear: 72,
         clearance: 8
       });
-      assert(bhPick.name === 'bottom-left', `BH near-miss CTA moves tab, got ${bhPick.name}`);
+      assert(bhPick.name === 'bottom-left', `BH near-BR Add to Bag falls back, got ${bhPick.name}`);
       const bhPlaced = {
         left: bhPick.left,
         top: bhPick.top,
@@ -2017,8 +2030,40 @@ assert(pdpSrc.includes('clearPdpBuyboxChemInject'), 'PDP still refuses buy-colum
       };
       assert(
         CSI.ui.rectIntersectionArea(bhPlaced, CSI.ui.inflateRect(bhCta, 8)) === 0,
-        'BH fixture chosen slot clears CTA with 8px clearance'
+        'BH fixture chosen slot clears Add to Bag with 8px clearance'
       );
+      assert(
+        CSI.ui.rectIntersectionArea(bhPlaced, CSI.ui.inflateRect(bhChat, 8)) === 0,
+        'BH fixture chosen slot clears chat launcher'
+      );
+    }
+
+    // Deep query reaches a shadow-hosted Add to Bag (Beyond Hello #shadow-host shape).
+    {
+      const shadowBtn = {
+        matches: (sel) => sel === 'button' || String(sel).includes('button'),
+        tagName: 'BUTTON',
+        textContent: 'Add to Bag',
+        getAttribute: () => null
+      };
+      const shadowRoot = {
+        querySelectorAll: (sel) => (String(sel).includes('button') ? [shadowBtn] : [])
+      };
+      const host = {
+        shadowRoot,
+        querySelectorAll: () => [],
+        matches: () => false,
+        tagName: 'DIV',
+        id: 'shadow-host'
+      };
+      const fakeDoc = {
+        querySelectorAll: (sel) => {
+          if (sel === '*') return [host];
+          return [];
+        }
+      };
+      const found = CSI.querySelectorAllDeep('button', fakeDoc);
+      assert(found.includes(shadowBtn), 'deep query finds Add to Bag inside open shadow root');
     }
   }
 

@@ -19,6 +19,8 @@
   let tabResizeHandler = null;
   let tabScrollHandler = null;
   let tabMutationObserver = null;
+  /** Open shadow roots already watched for late Jane Boost / chat chrome. */
+  let tabObservedRoots = null;
 
   function requestPdpBridge(timeoutMs = 1000) {
     return new Promise((resolve) => {
@@ -373,17 +375,44 @@
       tabMutationObserver.disconnect();
       tabMutationObserver = null;
     }
+    tabObservedRoots = null;
+  }
+
+  /** Light + open shadow roots (Beyond Hello Jane Boost keeps ATC in #shadow-host). */
+  function queryHostAll(selector) {
+    if (CSI.querySelectorAllDeep) return CSI.querySelectorAllDeep(selector);
+    try {
+      return Array.from(document.querySelectorAll(selector));
+    } catch {
+      return [];
+    }
+  }
+
+  function elementIsFixedOrSticky(el) {
+    let n = el;
+    while (n && n.nodeType === 1) {
+      try {
+        const pos = getComputedStyle(n).position;
+        if (pos === 'fixed' || pos === 'sticky') return true;
+      } catch {
+        /* ignore */
+      }
+      n = n.parentElement || n.getRootNode?.()?.host || null;
+    }
+    return false;
   }
 
   /**
    * Generic host obstacles for collapsed-tab placement: product titles (h1),
-   * add-to-cart/bag controls, and compact price-like leaves. Not retailer-specific.
+   * add-to-cart/bag controls, compact price-like leaves, and fixed chat launchers.
+   * Not retailer-specific. Scans open shadow roots (Jane Boost).
    */
   function collectHostObstacleRects() {
     const out = [];
     const seen = new Set();
     const pushEl = (el) => {
       if (!el || !el.getBoundingClientRect) return false;
+      // closest() stays inside the current root; fine for light-DOM CSI chrome.
       if (el.closest?.('#csi-pdp-panel, [data-csi-pdp]')) return false;
       if (seen.has(el)) return false;
       const r = el.getBoundingClientRect();
@@ -396,16 +425,15 @@
       return true;
     };
 
-    document.querySelectorAll('h1').forEach(pushEl);
+    queryHostAll('h1').forEach(pushEl);
 
     // Purchase CTAs: buttons/links/role=button/submit — nested spans OK; match
     // normalized textContent / aria-label / value / title (covers Add to Bag).
     const matchPurchase = CSI.ui?.isPurchaseControlText
       ? (raw) => CSI.ui.isPurchaseControlText(raw)
       : (raw) => /\badd\s+to\s+(cart|bag)\b/i.test(String(raw || ''));
-    document
-      .querySelectorAll('button, a, [role="button"], input[type="submit"], input[type="button"]')
-      .forEach((el) => {
+    queryHostAll('button, a, [role="button"], input[type="submit"], input[type="button"]').forEach(
+      (el) => {
         const bits = [
           el.textContent || '',
           el.getAttribute?.('aria-label') || '',
@@ -413,13 +441,13 @@
           el.value || ''
         ];
         if (bits.some((bit) => matchPurchase(bit))) pushEl(el);
-      });
+      }
+    );
 
     // Compact price leaves ($12 / $12.00). Cap accepted visible rects only.
     let priceHits = 0;
-    document
-      .querySelectorAll('span, p, strong, b, [class*="price" i], [data-testid*="price" i]')
-      .forEach((el) => {
+    queryHostAll('span, p, strong, b, [class*="price" i], [data-testid*="price" i]').forEach(
+      (el) => {
         if (priceHits >= 24) return;
         if (el.children && el.children.length > 2) return;
         if (el.querySelector?.('button, a, [role="button"]')) return;
@@ -427,7 +455,36 @@
         if (text.length > 48) return;
         if (!/^\$\s?\d+(?:\.\d{1,2})?\b/.test(text)) return;
         if (pushEl(el)) priceHits += 1;
-      });
+      }
+    );
+
+    // Fixed/sticky help-chat launchers (Zendesk #launcher, Intercom-style widgets).
+    queryHostAll(
+      [
+        'iframe#launcher',
+        '#launcher',
+        'iframe[title*="chat" i]',
+        'iframe[title*="help" i]',
+        'iframe[title*="messaging" i]',
+        'button[aria-label*="chat" i]',
+        'button[aria-label*="help" i]',
+        '[role="button"][aria-label*="chat" i]',
+        '[role="button"][aria-label*="help" i]'
+      ].join(', ')
+    ).forEach((el) => {
+      const r = el.getBoundingClientRect();
+      if (r.width > 160 || r.height > 160) return;
+      pushEl(el);
+    });
+    queryHostAll('iframe').forEach((el) => {
+      if (seen.has(el)) return;
+      if (!elementIsFixedOrSticky(el)) return;
+      const r = el.getBoundingClientRect();
+      if (r.width > 120 || r.height > 120) return;
+      const nearBottom = r.bottom > window.innerHeight - 140;
+      const nearSide = r.left < 140 || r.right > window.innerWidth - 140;
+      if (nearBottom && nearSide) pushEl(el);
+    });
 
     return out;
   }
@@ -469,6 +526,8 @@
 
   function mutationTouchesHostChrome(records) {
     for (const rec of records || []) {
+      // ShadowRoot targets (Jane Boost hydrate) have no closest(); treat as host chrome.
+      if (rec.target && (rec.target.nodeType === 11 || rec.target.host)) return true;
       const nodes = [];
       if (rec.target) nodes.push(rec.target);
       if (rec.addedNodes && rec.addedNodes.length) nodes.push(...rec.addedNodes);
@@ -483,6 +542,25 @@
     return false;
   }
 
+  /** Observe document.body plus open shadow roots so late ATC chrome triggers re-place. */
+  function observePlacementRoots() {
+    if (!tabMutationObserver || !document.body) return;
+    if (!tabObservedRoots) tabObservedRoots = new WeakSet();
+    const tryObserve = (root) => {
+      if (!root || tabObservedRoots.has(root)) return;
+      try {
+        tabMutationObserver.observe(root, { childList: true, subtree: true });
+        tabObservedRoots.add(root);
+      } catch {
+        /* closed shadow / detached */
+      }
+    };
+    tryObserve(document.body);
+    queryHostAll('*').forEach((el) => {
+      if (el.shadowRoot) tryObserve(el.shadowRoot);
+    });
+  }
+
   function watchCollapsedTabPlacement(panel) {
     disconnectCollapsedTabPlacement();
     placeCollapsedTab(panel);
@@ -494,10 +572,11 @@
     if (typeof MutationObserver !== 'undefined' && document.body) {
       // childList only — ignore characterData churn from live menus.
       tabMutationObserver = new MutationObserver((records) => {
+        observePlacementRoots();
         if (!mutationTouchesHostChrome(records)) return;
         scheduleCollapsedTabPlacement(panel, 200);
       });
-      tabMutationObserver.observe(document.body, { childList: true, subtree: true });
+      observePlacementRoots();
     }
   }
 

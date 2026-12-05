@@ -1274,15 +1274,34 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
   assert(syThcaMg.cannabinoids?.THCA === '100mg', 'THCA mg preserved');
   assert(syThcaMg.cannabinoids?.totalTHC == null, 'bare totalTHC % not added over THCA mg');
   assert(syThcaMg.cannabinoids?.THC == null, 'bare potency thc not added when only THCA mg listed');
+  // Poisoned pair: bare weight-% THC already beside listed THCA mg — extract drops the %.
+  const syMixedFamily = CSI.extractProductData(
+    { cannabinoids: { THC: 0.17, THCA: '100mg' }, potency: { thc: 0.2 } },
+    'https://www.sunnyside.shop/product/thca-mg-poisoned'
+  );
+  assert(syMixedFamily.cannabinoids?.THCA === '100mg', 'mixed family keeps THCA mg');
+  assert(syMixedFamily.cannabinoids?.THC == null, 'mixed family drops bare THC % beside THCA mg');
+  assert(
+    CSI.readListedThcDisplay(syMixedFamily.cannabinoids)?.unit === 'mg' &&
+      CSI.readListedThcDisplay(syMixedFamily.cannabinoids)?.mg === 100,
+    'listed display shows THCA mg after extract drops bare sibling %'
+  );
+  const syBridgeThcaMg = syBridgeFns.summarizeSunnyside(
+    { id: 3, name: 'THCA Soft Chew', potency: { thc: 0.17, thca: 0.2, terps: 0.1 }, price: '$20.00' },
+    { textContent: 'THCA Soft Chew THCA: 100mg $20.00', querySelector: () => null }
+  );
+  assert(syBridgeThcaMg.cannabinoids?.THCA === '100mg', 'sy bridge host THCA mg wins');
+  assert(syBridgeThcaMg.cannabinoids?.THC == null, 'sy bridge skips bare thc when THCA mg listed');
+  assert(syBridgeThcaMg.potency?.thc == null, 'sy bridge potency drops thc when THCA mg listed');
   const syHostPct = CSI.extractProductData(
     { cannabinoids: { THC: 25.5 }, potency: { thc: 20.1 } },
     'https://www.sunnyside.shop/product/flower-host-pct'
   );
   assert(syHostPct.cannabinoids?.THC === 25.5, 'host-listed % not overwritten by potency');
   assert(
-    CSI.readListedThcDisplay({ THC: 25.5, THCA: '100mg' })?.unit === 'percent' &&
-      CSI.readListedThcDisplay({ THC: 25.5, THCA: '100mg' })?.percent === 25.5,
-    'listed display keeps earlier THC % ahead of later THCA mg'
+    CSI.readListedThcDisplay({ THC: 25.5, totalTHC: '100mg' })?.unit === 'percent' &&
+      CSI.readListedThcDisplay({ THC: 25.5, totalTHC: '100mg' })?.percent === 25.5,
+    'listed display keeps earlier THC % ahead of later totalTHC mg'
   );
   assert(
     CSI.readListedThcDisplay({ THCA: '100mg' })?.unit === 'mg',

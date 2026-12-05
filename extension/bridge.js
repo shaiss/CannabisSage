@@ -190,10 +190,15 @@
     if (isMg(cannabinoids.THC) || isMg(cannabinoids.THCA)) {
       delete out.totalTHC;
       delete out.total_thc;
+      // Sibling bare % must not re-enter extract when only the other family key is mg-listed.
+      delete out.thc;
+      delete out.thca;
     }
     if (isMg(cannabinoids.CBD) || isMg(cannabinoids.CBDA)) {
       delete out.totalCBD;
       delete out.total_cbd;
+      delete out.cbd;
+      delete out.cbda;
     }
     return Object.keys(out).length ? out : undefined;
   }
@@ -221,13 +226,20 @@
       CBN: product.cbn ?? potency.cbn ?? product.usable_cbn,
       CBG: product.cbg ?? potency.cbg ?? product.usable_cbg
     };
-    Object.entries(fields).forEach(([k, v]) => {
-      // Visible mg/percent labels win over bare React numbers (often weight-% for edibles).
+    // Pass 1: host-visible labels only (mg or %). Pass 2 fills bare React numbers
+    // only when that key is unset and the THC/CBD family is not already mg-labeled —
+    // otherwise a bare weight-% thc would sit beside listed THCA mg and win on display.
+    Object.entries(fields).forEach(([k]) => {
       const listed = parseListedCannabinoid(hostText, k);
-      if (listed != null) {
-        cannabinoids[k] = listed;
-        return;
-      }
+      if (listed != null) cannabinoids[k] = listed;
+    });
+    const isMg = (v) => typeof v === 'string' && /\d(?:[.,]\d+)?\s*mg\b/i.test(v);
+    const thcFamilyMg = isMg(cannabinoids.THC) || isMg(cannabinoids.THCA);
+    const cbdFamilyMg = isMg(cannabinoids.CBD) || isMg(cannabinoids.CBDA);
+    Object.entries(fields).forEach(([k, v]) => {
+      if (cannabinoids[k] != null) return;
+      if (thcFamilyMg && (k === 'THC' || k === 'THCA')) return;
+      if (cbdFamilyMg && (k === 'CBD' || k === 'CBDA')) return;
       if (v !== undefined && v !== null && v !== '' && !Number.isNaN(v)) cannabinoids[k] = v;
     });
 

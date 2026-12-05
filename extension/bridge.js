@@ -186,11 +186,11 @@
     ].forEach(([low, up]) => {
       if (isMg(cannabinoids[up])) delete out[low];
     });
-    if (isMg(cannabinoids.THC)) {
+    if (isMg(cannabinoids.THC) || isMg(cannabinoids.THCA)) {
       delete out.totalTHC;
       delete out.total_thc;
     }
-    if (isMg(cannabinoids.CBD)) {
+    if (isMg(cannabinoids.CBD) || isMg(cannabinoids.CBDA)) {
       delete out.totalCBD;
       delete out.total_cbd;
     }

@@ -1260,6 +1260,17 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
     CSI.parseListedCannabinoid('THC: 1,000mg', 'THC') === '1000mg',
     'listed cannabinoid accepts comma-grouped mg'
   );
+  const syThcaMg = CSI.extractProductData(
+    { cannabinoids: { THCA: '100mg' }, potency: { totalTHC: 0.17 } },
+    'https://www.sunnyside.shop/product/thca-mg'
+  );
+  assert(syThcaMg.cannabinoids?.THCA === '100mg', 'THCA mg preserved');
+  assert(syThcaMg.cannabinoids?.totalTHC == null, 'bare totalTHC % not added over THCA mg');
+  assert(
+    CSI.readListedThcDisplay({ totalTHC: 0.17, THCA: '100mg' })?.unit === 'mg' &&
+      CSI.readListedThcDisplay({ totalTHC: 0.17, THCA: '100mg' })?.mg === 100,
+    'listed display prefers THCA mg over bare totalTHC %'
+  );
 
   // Percent flower regression — still % on card + PDP
   const syFlowerHints = CSI.adapters.sunnyside.parseListingHints({

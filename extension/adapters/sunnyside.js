@@ -1,5 +1,12 @@
 /**
  * Sunnyside store adapter (primary).
+ *
+ * Potency (#115): read only from the primary product DOM node in this adapter.
+ * Listing primary = the selected button[data-cy="ProductListItem"] itself (never its
+ * shared parent). PDP primary = [data-cy="ProductSingle"] / [data-cy="PotencyDetailsCard"]
+ * only — no main/body/title-sliced fallback; related products are excluded.
+ * Host labels win in the printed unit; Total THC beats THC/THCA; never convert mg↔%;
+ * keep ranges as labeled. finalizeSunnysideCannabinoids is the only display exit.
  */
 (function (global) {
   'use strict';
@@ -7,6 +14,7 @@
   if (!CSI) throw new Error('CSI core missing');
 
   const HOSTS = ['www.sunnyside.shop', 'sunnyside.shop'];
+  const CANNABINOID_KEYS = ['THC', 'THCA', 'CBD', 'CBDa'];
 
   function matchesUrl(urlLike) {
     const host = CSI.adapterInterface.hostOf(urlLike);
@@ -72,6 +80,7 @@
     return hasImage && hasPrice;
   }
 
+  /** Mount host for badges/price — may be a shared parent of several cards. */
   function cardHost(cardEl) {
     return (
       cardEl.closest('[data-cy="ProductListItem"]')?.parentElement ||
@@ -79,6 +88,16 @@
       cardEl.parentElement ||
       cardEl
     );
+  }
+
+  /** Listing potency must come from this card button, never the shared parent. */
+  function listingPrimaryNode(cardEl) {
+    if (!cardEl) return null;
+    if (cardEl.matches?.('[data-cy="ProductListItem"]')) return cardEl;
+    const viaClosest = cardEl.closest?.('[data-cy="ProductListItem"]');
+    if (viaClosest) return viaClosest;
+    if (cardEl.getAttribute?.('data-cy') === 'ProductListItem') return cardEl;
+    return null;
   }
 
   function resolveProductUrlFromDom(cardEl) {
@@ -100,35 +119,188 @@
     return null;
   }
 
+  /**
+   * Join element boundaries with spaces so label/value pairs like
+   * <h6>Total THC</h6><h3>30.03%</h3> become "Total THC 30.03%" (not "Total THC30.03%").
+   */
+  function spacedText(root) {
+    if (!root) return '';
+    if (typeof root.innerHTML === 'string' && root.innerHTML) {
+      return String(root.innerHTML)
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/&nbsp;/gi, ' ')
+        .replace(/&amp;/gi, '&')
+        .replace(/\s+/g, ' ')
+        .trim();
+    }
+    return String(root.textContent || '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  /** PDP primary node: ProductSingle, else PotencyDetailsCard. Never main/body. */
+  function pdpPrimaryNode(doc) {
+    if (!doc || typeof doc.querySelector !== 'function') return null;
+    return (
+      doc.querySelector('[data-cy="ProductSingle"]') ||
+      doc.querySelector('[data-cy="PotencyDetailsCard"]') ||
+      null
+    );
+  }
+
+  function looksGramOrOz(text) {
+    return /\b\d+(?:\.\d+)?\s*(?:g|oz)\b/i.test(String(text || ''));
+  }
+
+  /**
+   * Host-visible potency for a label. Prefers "Total <label>" over bare label.
+   * Keeps ranges as labeled. Never converts mg↔%. Rejects serving/dose qualifiers.
+   */
+  function parseListedCannabinoid(text, label) {
+    const src = String(text || '');
+    const esc = String(label || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (!esc) return null;
+    const num = '(\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?)';
+    const toNum = (raw) => {
+      const n = parseFloat(String(raw).replace(/,/g, ''));
+      return Number.isNaN(n) ? null : n;
+    };
+    const servingAfter =
+      '(?!\\s*(?:each|per\\s+(?:piece|serving|unit|dose|gummy|troche|softgel|capsule|pill|tablet))\\b)';
+
+    const isServingContext = (index) => {
+      const before = src.slice(Math.max(0, index - 48), index);
+      return /(?:per\s+serving|serving|per\s+piece|per\s+dose|per\s+unit)\s*$/i.test(before);
+    };
+
+    const candidates = [];
+    const pushMatches = (re, kind) => {
+      const flags = re.flags.includes('g') ? re.flags : `${re.flags}g`;
+      const globalRe = new RegExp(re.source, flags);
+      let m;
+      while ((m = globalRe.exec(src)) !== null) {
+        if ((kind === 'mg' || kind === 'total-mg') && isServingContext(m.index)) continue;
+        candidates.push({ index: m.index, match: m, kind });
+      }
+    };
+
+    pushMatches(
+      new RegExp(`Total\\s+${esc}\\s*:?\\s*${num}\\s*(?:-|–|to)\\s*${num}\\s*%`, 'gi'),
+      'total-range'
+    );
+    pushMatches(new RegExp(`Total\\s+${esc}\\s*:?\\s*${num}\\s*%`, 'gi'), 'total-pct');
+    pushMatches(
+      new RegExp(`Total\\s+${esc}\\s*:?\\s*${num}\\s*mg\\b${servingAfter}`, 'gi'),
+      'total-mg'
+    );
+    // Bare label — Total preference is applied when sorting candidates.
+    pushMatches(
+      new RegExp(`(?<!Total\\s)\\b${esc}\\s*:?\\s*${num}\\s*(?:-|–|to)\\s*${num}\\s*%`, 'gi'),
+      'range'
+    );
+    pushMatches(new RegExp(`(?<!Total\\s)\\b${esc}\\s*:?\\s*${num}\\s*%`, 'gi'), 'pct');
+    pushMatches(
+      new RegExp(`(?<!Total\\s)\\b${esc}\\s*:?\\s*${num}\\s*mg\\b${servingAfter}`, 'gi'),
+      'mg'
+    );
+
+    if (!candidates.length) return null;
+
+    const isTotal = (c) => String(c.kind).startsWith('total');
+    candidates.sort((a, b) => {
+      const ta = isTotal(a) ? 0 : 1;
+      const tb = isTotal(b) ? 0 : 1;
+      if (ta !== tb) return ta - tb;
+      return a.index - b.index;
+    });
+
+    const best = candidates[0];
+    const m = best.match;
+    if (best.kind === 'total-range' || best.kind === 'range') {
+      const a = toNum(m[1]);
+      const b = toNum(m[2]);
+      if (a == null || b == null) return null;
+      const dash = /–/.test(m[0]) ? '–' : '-';
+      return `${a}${dash}${b}%`;
+    }
+    const n = toNum(m[1]);
+    if (n == null) return null;
+    if (best.kind === 'total-mg' || best.kind === 'mg') return `${n}mg`;
+    return `${n}%`;
+  }
+
+  /**
+   * Single display exit for listing hints and PDP HTML. Applies gram/oz guard to
+   * THC/THCA/CBD/CBDa (no package-mg totals on gram-labeled products). Unsure → omit.
+   */
+  function finalizeSunnysideCannabinoids(raw, scopeText) {
+    const out = {};
+    if (!raw || typeof raw !== 'object') return out;
+    const gram = looksGramOrOz(scopeText);
+    for (const key of CANNABINOID_KEYS) {
+      const v = raw[key];
+      if (v == null || v === '') continue;
+      if (gram && /mg$/i.test(String(v))) continue;
+      out[key] = v;
+    }
+    for (const [key, v] of Object.entries(raw)) {
+      if (CANNABINOID_KEYS.includes(key)) continue;
+      if (v == null || v === '') continue;
+      out[key] = v;
+    }
+    return out;
+  }
+
+  function collectHostCannabinoids(scopeText) {
+    const raw = {};
+    if (!scopeText) return raw;
+    const thc = parseListedCannabinoid(scopeText, 'THC');
+    if (thc != null) raw.THC = thc;
+    const thca = parseListedCannabinoid(scopeText, 'THCA');
+    if (thca != null) raw.THCA = thca;
+    const cbd = parseListedCannabinoid(scopeText, 'CBD');
+    if (cbd != null) raw.CBD = cbd;
+    const cbda = parseListedCannabinoid(scopeText, 'CBDa');
+    if (cbda != null) raw.CBDa = cbda;
+    const cbn = parseListedCannabinoid(scopeText, 'CBN');
+    if (cbn != null) raw.CBN = cbn;
+    const cbg = parseListedCannabinoid(scopeText, 'CBG');
+    if (cbg != null) raw.CBG = cbg;
+    return raw;
+  }
+
   function parseListingHints(cardEl) {
     const host = cardHost(cardEl);
-    const text = host?.textContent || '';
+    const hostText = host?.textContent || '';
+    const primary = listingPrimaryNode(cardEl);
+    // Potency: selected ProductListItem only. Price/sale/weight may use mount host.
+    const potencyText = primary ? spacedText(primary) : '';
+    const cannabinoids = finalizeSunnysideCannabinoids(
+      collectHostCannabinoids(potencyText),
+      potencyText
+    );
     return {
-      price: CSI.parsePrice(text),
+      price: CSI.parsePrice(hostText),
       onSale: CSI.detectSale(host),
-      weightText: (text.match(/(\d+(?:\.\d+)?\s*(?:g|mg|oz)\b)/i) || [])[1] || null
+      weightText: (hostText.match(/(\d+(?:\.\d+)?\s*(?:g|mg|oz)\b)/i) || [])[1] || null,
+      cannabinoids: Object.keys(cannabinoids).length ? cannabinoids : undefined
     };
   }
 
   /** Sunnyside cards already show THC/CBD potency in retail UI — avoid duplicate badges. */
   function shouldSuppressListingCannabinoidBadges(cardEl) {
-    const host = cardHost(cardEl);
-    const root =
-      host?.querySelector?.('[data-cy="ProductListItem"]') ||
-      cardEl?.closest?.('[data-cy="ProductListItem"]') ||
-      host ||
-      cardEl;
+    const root = listingPrimaryNode(cardEl) || cardEl;
     if (!root) return false;
     if (
       root.querySelector?.(
-        '[data-cy="ProductCardPotency"], [data-cy="product-potency"], [data-testid="product-potency"]'
+        '[data-cy="ProductCardPotency"], [data-cy="product-potency"], [data-testid="product-potency"], .product-potency'
       )
     ) {
       return true;
     }
-    const text = String(root.textContent || '').replace(/\s+/g, ' ');
-    if (/\bTHC\b[^%]{0,24}\d+(?:\.\d+)?\s*%/i.test(text)) return true;
-    if (/\bCBD\b[^%]{0,24}\d+(?:\.\d+)?\s*%/i.test(text)) return true;
+    const text = spacedText(root);
+    if (/\b(?:Total\s+)?THC\b[^0-9%]{0,24}\d+(?:\.\d+)?\s*(?:%|mg\b)/i.test(text)) return true;
+    if (/\b(?:Total\s+)?CBD\b[^0-9%]{0,24}\d+(?:\.\d+)?\s*(?:%|mg\b)/i.test(text)) return true;
     return false;
   }
 
@@ -136,24 +308,27 @@
   function parseProductHtml(html, url) {
     const parser = new DOMParser();
     const doc = parser.parseFromString(html, 'text/html');
-    const cannabinoids = {};
-    const cannabinoidText = doc.body?.textContent || '';
-
-    const thcMatch = cannabinoidText.match(/THC[:\s]+(\d+\.?\d*)%/i);
-    if (thcMatch) cannabinoids.THC = thcMatch[1];
-    const thcaMatch = cannabinoidText.match(/THCA[:\s]+(\d+\.?\d*)%/i);
-    if (thcaMatch) cannabinoids.THCA = thcaMatch[1];
-    const cbdMatch = cannabinoidText.match(/CBD[:\s]+(\d+\.?\d*)%/i);
-    if (cbdMatch) cannabinoids.CBD = cbdMatch[1];
-    const cbdaMatch = cannabinoidText.match(/CBDa[:\s]+(\d+\.?\d*)%/i);
-    if (cbdaMatch) cannabinoids.CBDa = cbdaMatch[1];
+    const primary = pdpPrimaryNode(doc);
+    const potencyText = primary ? spacedText(primary) : '';
+    const cannabinoids = finalizeSunnysideCannabinoids(
+      collectHostCannabinoids(potencyText),
+      potencyText
+    );
 
     const terpenes = [];
-    const terpeneHeading = Array.from(doc.querySelectorAll('h6, h5, h4, h3')).find(
-      (h) => h.textContent.trim().toLowerCase() === 'terpenes'
+    // Terpenes stay scoped to the primary product when present.
+    const terpeneRoot = primary || doc;
+    const terpeneHeading = Array.from(terpeneRoot.querySelectorAll?.('h6, h5, h4, h3') || []).find(
+      (h) => String(h.textContent || '').trim().toLowerCase() === 'terpenes'
     );
     const terpeneSection = terpeneHeading ? terpeneHeading.closest('section, div, article') : null;
-    const sectionText = (terpeneSection ? terpeneSection.innerText : doc.body?.innerText || '').trim();
+    const sectionText = (
+      terpeneSection
+        ? spacedText(terpeneSection)
+        : primary
+          ? spacedText(primary)
+          : ''
+    ).trim();
 
     CSI.TERPENE_CANON.forEach(({ name, keys }) => {
       const synPattern = keys.map((s) => CSI.escapeRegExp(s)).join('|');
@@ -172,17 +347,22 @@
     if (terpenes.length > 0) {
       terpeneResult = terpenes;
     } else {
-      const totalTerpsMatch = (sectionText || cannabinoidText).match(
-        /Total\s*Terpenes\s*:?[\s]*([0-9]+(?:\.[0-9]+)?)%/i
-      );
+      const totalTerpsMatch = sectionText.match(/Total\s*Terpenes\s*:?[\s]*([0-9]+(?:\.[0-9]+)?)%/i);
       if (totalTerpsMatch) {
         const totalVal = parseFloat(totalTerpsMatch[1]);
         if (!Number.isNaN(totalVal)) terpeneResult = { 'Total Terpenes': totalVal };
       }
     }
 
-    const title = doc.querySelector('h1')?.textContent?.trim() || doc.title?.split('|')[0]?.trim();
-    const price = CSI.parsePrice(doc.body?.innerText || '');
+    const titleEl =
+      primary?.querySelector?.('h2.product-name, .product-name, h1') ||
+      doc.querySelector?.('h2.product-name, h1');
+    const title =
+      String(titleEl?.textContent || '').trim() ||
+      doc.title?.split('|')[0]?.trim() ||
+      undefined;
+    const priceScope = primary ? spacedText(primary) : '';
+    const price = CSI.parsePrice(priceScope) || CSI.parsePrice(doc.body?.innerText || '');
     const provenance = CSI.scrapeProvenanceFromHtml(html);
 
     const result = {
@@ -213,8 +393,8 @@
       link: 'a[href*="/product/"]'
     },
     pdpSelectors: {
-      root: '[data-cy*="Product"], main',
-      title: 'h1'
+      root: '[data-cy="ProductSingle"], [data-cy="PotencyDetailsCard"]',
+      title: 'h1, h2.product-name'
     },
     buildProductUrl,
     parseProductHtml,
@@ -225,9 +405,15 @@
     parseListingHints,
     shouldSuppressListingCannabinoidBadges,
     isAllowedFetchUrl,
+    // Adapter-local helpers (tests / debugging).
+    parseListedCannabinoid,
+    finalizeSunnysideCannabinoids,
+    listingPrimaryNode,
+    pdpPrimaryNode,
+    spacedText,
     bridgeStrategy: 'sunnyside',
     pdpChemSurface: 'floating-panel',
-    notes: 'Primary built-in adapter. React fiber bridge supplies listing/PDP props.'
+    notes: 'Primary built-in adapter. Potency from primary DOM node only (#115).'
   };
 
   CSI.adapters = CSI.adapters || {};

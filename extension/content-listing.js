@@ -208,6 +208,13 @@
   }
 
   function renderBadges(cardEl, product, status) {
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    const restoreFocus =
+      active &&
+      (active.classList?.contains('cannabis-sage-select-btn') ||
+        active.classList?.contains('cannabis-sage-save-btn'))
+        ? active
+        : null;
     const actions = detachListingActionButtons(cardEl);
     const row = ensureBadgeRow(cardEl);
     const adapter = CSI.registry?.getActiveAdapter?.();
@@ -225,6 +232,13 @@
     const note = CSI.ui.buildProvenanceListingNote?.(product?.provenance);
     if (note) row.insertAdjacentHTML('beforeend', note);
     restoreListingActionButtons(cardEl, actions);
+    if (restoreFocus && actions.includes(restoreFocus)) {
+      try {
+        restoreFocus.focus({ preventScroll: true });
+      } catch {
+        /* ignore */
+      }
+    }
     CSI.glossary?.wireTerpeneClicks(row);
     wireBoughtBefore(row);
   }

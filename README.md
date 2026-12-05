@@ -1,6 +1,6 @@
 # CannabisSage
 
-Chrome extension (**Manifest V3**, v1.3) that enhances supported dispensary listing and product pages with retailer-published cannabinoid and terpene information, comparison, filters, sorting, and a local taste-map match score. Optional **Pro** unlocks via Stripe Checkout on the website (never inside the extension).
+Chrome extension (**Manifest V3**, v1.3) that enhances supported dispensary listing and product pages with retailer-published cannabinoid and terpene information, comparison, filters, sorting, and a local taste-profile match (a plain-words reason, never a score). Optional **Pro** unlocks via Stripe Checkout on the website (never inside the extension).
 
 **Stores:** Supported dispensary menus via in-repo adapters — see [`docs/ADAPTERS.md`](docs/ADAPTERS.md). The public **Supported** list is the partner registry — see [`docs/PARTNERS.md`](docs/PARTNERS.md). Ops can pause a host without a rebuild — see [`docs/DENYLIST.md`](docs/DENYLIST.md).
 
@@ -28,7 +28,7 @@ Creates `dist/cannabis-sage-<version>.zip`.
 
 **Free:** hover tooltips, basic badges, compare tray, PDP panel on supported dispensary menus, optional on-device taste profile.
 
-**Pro (launch promo $9/yr or $4/mo for 30 days after `LAUNCH_DATE`, then $59/yr or $9/mo):** taste-map match, filters/sort, export, deal badges, chem insights across more stores you shop, picks for you from your local profile + cached menus, and one daily restock and deal digest for products saved on this device.
+**Pro ($59/yr or $9/mo):** taste-profile match, filters/sort, export, deal badges, close matches from other supported menus you have browsed, picks for you from your local profile + cached menus, and one daily restock and deal digest for products saved on this device.
 
 **P0–P2:** compare, PDP, badges, TTL cache, taste-map/filters/sort/glossary/export/deals, in-repo store adapters.
 

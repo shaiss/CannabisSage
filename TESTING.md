@@ -486,7 +486,7 @@ Prereq for existing-license and local entitlement checks: `cd web && npm i && np
 | Landing `/` has no checkout button and no price (coming-soon section) | |
 | Public checkout is not applicable while Pro is coming soon | |
 | Issuing a license from a public checkout success page is not applicable while Pro is coming soon | |
-| Popup → Activate license → status Pro (existing key) | |
+| Popup → Activate license → status Pro, using a local test license from the local/test Checkout steps in `docs/MONETIZATION.md` (with `ALLOW_TEST_MODE_FULFILLMENT=1` set only outside production). Live licenses activate only against production, so check an existing live key there, not against the local server | |
 | Sunnyside: filters unlock with an active license; Free shows in-extension **Pro is coming soon** copy on the filter bar and does not open the website | |
 | Zen Leaf (and other partners) without Pro: listing badges + PDP panel same as Sunnyside; no multi-store coverage gate banner | |
 | Zen Leaf with Pro: taste-map / filters / cross-store soft match unlock | |

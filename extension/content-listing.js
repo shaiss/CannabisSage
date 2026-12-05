@@ -74,7 +74,7 @@
   let listingCssText = null;
   let listingCssPromise = null;
   const FALLBACK_LISTING_CSS = `
-.csi-badge-row{display:flex;flex-wrap:wrap;gap:4px;justify-content:center;align-items:center;margin:6px 4px 0;position:relative;z-index:15;flex:0 0 auto;align-self:stretch;height:auto;min-height:0;width:100%;max-width:100%;box-sizing:border-box}
+.csi-badge-row{display:flex;flex-wrap:wrap;gap:4px;justify-content:center;align-items:center;margin:6px 4px 0;position:relative;z-index:15;flex:0 0 auto;align-self:stretch;height:auto;min-height:0;width:auto;max-width:100%;box-sizing:border-box}
 .csi-badge{display:inline-block;font-size:10px;font-weight:700;padding:2px 6px;border-radius:3px;background:#fff;border:1px solid #ddd;color:#2c3e50;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;flex:0 0 auto;align-self:flex-start;height:auto;min-height:0;width:auto;box-sizing:border-box}
 .csi-badge-thc{border-color:#ff6b35;color:#ff6b35}
 .csi-badge-terp{border-color:#6e7781;cursor:pointer}

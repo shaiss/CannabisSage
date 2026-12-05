@@ -35,9 +35,10 @@ export default function PrivacyPage() {
             number of products, filter/sort visible cards, and score products against a local taste
             preference map. Optional <strong>Pro</strong> is coming soon and is not available for
             purchase yet. Cards are never collected inside the extension. When purchase is offered,
-            Pro will unlock after a subscription on the CannabisSage website via{' '}
-            <strong>Stripe Checkout</strong> (not inside the extension). If you already have a
-            license key, you can activate it in the popup.
+            Pro will unlock after a subscription on the CannabisSage website, handled by a
+            third-party payment provider (never inside the extension). We will update this policy to
+            name that provider before purchase opens. If you already have a license key, you can
+            activate it in the popup.
           </p>
 
           <h2>Summary</h2>
@@ -119,12 +120,12 @@ export default function PrivacyPage() {
             <li>
               <strong>Cards are never collected in the extension UI.</strong> Upgrade opens the
               CannabisSage website, which currently shows Pro as coming soon. There is no live
-              checkout yet. When purchase is offered, it will use <strong>Stripe Checkout</strong> on
-              the website (hosted by Stripe).
+              checkout yet. When purchase is offered, it will be on the CannabisSage website through
+              a hosted payment provider.
             </li>
             <li>
-              If you pay when purchase is offered, or if you already have a subscription, Stripe may
-              process your <strong>email</strong> and payment details under Stripe’s privacy policy.
+              If you already have a subscription or license key, Stripe may process your{' '}
+              <strong>email</strong> and payment details under Stripe’s privacy policy.
               CannabisSage’s server may store license key, Stripe customer/subscription ids,
               subscription status, period end, and checkout email to fulfill entitlement.
             </li>
@@ -294,8 +295,8 @@ export default function PrivacyPage() {
               <code>trulieve.com</code> shopd)
             </li>
             <li>
-              <strong>Stripe</strong> (Checkout, Billing, Customer Portal) when purchase is offered,
-              or if you already manage a Pro subscription — see{' '}
+              <strong>Stripe</strong> (Checkout, Billing, Customer Portal) if you already have a Pro
+              subscription or license key — see{' '}
               <a href="https://stripe.com/privacy" rel="noopener noreferrer">
                 Stripe Privacy Policy
               </a>

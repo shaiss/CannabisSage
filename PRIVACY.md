@@ -3,7 +3,7 @@
 **Last updated:** December 5, 2026  
 **Extension version covered:** 1.3.x
 
-CannabisSage is a Chrome extension that helps shoppers view cannabinoid and terpene information on supported retailer product listing and detail pages, compare a small number of products, filter/sort visible cards, and score products against a local taste preference map. Optional **Pro** is coming soon and is not available for purchase yet. Cards are never collected inside the extension. When purchase is offered, Pro will unlock after a subscription on the CannabisSage website via **Stripe Checkout** (not inside the extension). If you already have a license key, you can activate it in the popup.
+CannabisSage is a Chrome extension that helps shoppers view cannabinoid and terpene information on supported retailer product listing and detail pages, compare a small number of products, filter/sort visible cards, and score products against a local taste preference map. Optional **Pro** is coming soon and is not available for purchase yet. Cards are never collected inside the extension. When purchase is offered, Pro will unlock after a subscription on the CannabisSage website, handled by a third-party payment provider (never inside the extension). We will update this policy to name that provider before purchase opens. If you already have a license key, you can activate it in the popup.
 
 ## Summary
 
@@ -21,8 +21,8 @@ When you use CannabisSage on a supported store page:
 
 ## Payments & Pro entitlement
 
-- **Cards are never collected in the extension UI.** Upgrade opens the CannabisSage website, which currently shows Pro as coming soon. There is no live checkout yet. When purchase is offered, it will use **Stripe Checkout** on the website (hosted by Stripe).
-- If you pay when purchase is offered, or if you already have a subscription, Stripe may process your **email** and payment details under Stripe’s privacy policy. CannabisSage’s server may store license key, Stripe customer/subscription ids, subscription status, period end, and checkout email to fulfill entitlement.
+- **Cards are never collected in the extension UI.** Upgrade opens the CannabisSage website, which currently shows Pro as coming soon. There is no live checkout yet. When purchase is offered, it will be on the CannabisSage website through a hosted payment provider.
+- If you already have a subscription or license key, Stripe may process your **email** and payment details under Stripe’s privacy policy. CannabisSage’s server may store license key, Stripe customer/subscription ids, subscription status, period end, and checkout email to fulfill entitlement.
 - The extension calls the CannabisSage HTTPS API (`/api/license/activate`, `/api/license/validate`) to activate or refresh Pro status. The request body is the license key only, sent over HTTPS to `cannabissage.app`: once when you activate a license, and again each time you open the toolbar popup while a license key is stored (that is when Pro status is refreshed). Taste data, saved products and page content are not included. The server’s reply includes the purchaser email, which the extension stores locally (see above). **Manage** opens the CannabisSage account page with the license key in the URL fragment (`#key=…`), which browsers do not send to the server. No remote extension code is downloaded.
 
 ## Data we do not collect
@@ -58,7 +58,7 @@ The Chrome Web Store package does not include localhost host permissions. Unpack
 ## Third parties and service providers
 
 - Retailer hosts you already browse (`sunnyside.shop`, `zenleafdispensaries.com`, `curaleaf.com` Sweed menus, `risecannabis.com`, `beyond-hello.com` Jane Boost menus, `dutchie.com` embedded menus, `libertycannabis.com`, `trulieve.com` shopd)
-- **Stripe** (Checkout, Billing, Customer Portal) when purchase is offered, or if you already manage a Pro subscription — see [Stripe Privacy Policy](https://stripe.com/privacy)
+- **Stripe** (Checkout, Billing, Customer Portal) if you already have a Pro subscription or license key — see [Stripe Privacy Policy](https://stripe.com/privacy)
 - **Vercel** hosts the CannabisSage website and API (`cannabissage.app`), so it handles those requests, including license activate/validate and the denylist and partners JSON.
 - **Neon** (Postgres) hosts the license database that holds license records (license key, status, Stripe customer and subscription ids, period end, and checkout email).
 

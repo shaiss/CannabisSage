@@ -11,7 +11,7 @@ Use this copy when submitting **v1.3+** to the Chrome Web Store. Keep claims fac
 | **Category** | Shopping (or Productivity) |
 | **Language** | English |
 | **Support email** | support@cannabissage.app |
-| **Single purpose** | Surface cannabinoid/terpene details on supported dispensary listings and product pages; compare products. Optional Pro tools (filters, taste-map, multi-store) are coming soon; there is no live checkout yet. |
+| **Single purpose** | Surface cannabinoid/terpene details on supported dispensary listings and product pages and compare products. Optional Pro tools (filters, taste-map match) are coming soon; there is no live checkout yet. |
 
 ## Release notes (v1.3.33)
 
@@ -73,14 +73,14 @@ Free features:
 Pro features (coming soon; not available for purchase yet):
 • Taste-map match, listing filters & sort
 • CSV/JSON export and deal badges
-• Chem insights across more stores you shop
-• Picks for you across nearby supported menus (from your local profile + cached listings)
+• Cross-store picks from cached menus
+• Picks for you from your local profile and cached listings (same store access as Free at every supported store)
 • One daily restock and deal digest for products you save on this device
 
 Payments:
 • There is no live checkout yet; Pro is coming soon
 • Cards are never collected inside the extension
-• When purchase is offered, it will use Stripe Checkout on our website
+• When purchase is offered, it will be on our website, never inside the extension
 • If you already have a license key, activate it in the extension popup; manage/cancel via the website account page
 
 What it does not do
@@ -89,7 +89,7 @@ What it does not do
 • Remote code / sideloaded plugins
 
 Privacy
-• See PRIVACY.md — retailer page reads, optional Stripe email for Pro, on-device storage
+• See PRIVACY.md — retailer page reads, optional license email if you already have a Pro key, on-device storage
 
 Packaging
 • Upload the zip from ./scripts/pack-extension.sh

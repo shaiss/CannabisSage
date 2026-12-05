@@ -28,7 +28,7 @@ Creates `dist/cannabis-sage-<version>.zip`.
 
 **Free:** hover tooltips, basic badges, compare tray, PDP panel on supported dispensary menus, optional on-device taste profile.
 
-**Pro (coming soon; not available for purchase yet):** taste-map match, filters/sort, export, deal badges, chem insights across more stores you shop, picks for you from your local profile + cached menus, and one daily restock and deal digest for products saved on this device.
+**Pro (coming soon; not available for purchase yet):** taste-map match, filters/sort, export, deal badges, cross-store picks from cached menus (same store access as Free at every supported store), and one daily restock and deal digest for products saved on this device.
 
 **P0–P2:** compare, PDP, badges, TTL cache, taste-map/filters/sort/glossary/export/deals, in-repo store adapters.
 

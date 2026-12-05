@@ -1708,6 +1708,14 @@ assert(manifest.version === '1.3.34', 'version bump');
     /coming soon/i.test(notes),
     'notes mention Pro coming soon'
   );
+  assert(
+    /license|activate/i.test(notes),
+    'notes mention license key entry / Activate'
+  );
+  assert(
+    /no live checkout|checkout prompts/i.test(notes),
+    'notes mention checkout prompts or no live checkout'
+  );
 }
 
 const mockCard = {

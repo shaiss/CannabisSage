@@ -15,7 +15,7 @@ Use this copy when submitting **v1.3+** to the Chrome Web Store. Keep claims fac
 
 ## Release notes (v1.3.34)
 
-The product-page panel now opens collapsed so it does not cover the store's purchase controls. The website shows Pro as coming soon. No new permissions and no network changes.
+The product-page panel now opens collapsed so it does not cover the store's purchase controls. The website shows Pro as coming soon. Extension upgrade and checkout prompts now say Pro is coming soon instead of starting a purchase; license key entry and Activate still work for existing keys. Public and operator docs are aligned with that copy, including that there is no live checkout yet. No new permissions and no network changes.
 
 ## Release notes (v1.3.33)
 

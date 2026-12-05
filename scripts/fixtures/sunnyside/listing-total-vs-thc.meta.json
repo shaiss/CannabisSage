@@ -1,6 +1,8 @@
 {
-  "url": "https://www.sunnyside.shop/products/flower",
+  "url": "synthetic://sunnyside/listing-total-vs-thc",
   "expectedThc": "30.03%",
   "category": "flower-total-vs-thc",
+  "provenance": "synthetic",
+  "note": "Synthetic listing card for Total THC vs THC/THCA preference; not a live page capture.",
   "capturedAt": "2026-12-05T09:39:18.034Z"
 }

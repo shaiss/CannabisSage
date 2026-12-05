@@ -19,7 +19,7 @@ Each fixture has a sidecar `<name>.meta.json`: `{ url, expectedThc, category, ca
 | `listing-flower.html` | https://www.sunnyside.shop/products/flower | `Total THC: 30.03%` (Cresco 8” Bagel Premium Small Flower, 7g; also `29.35%`, `30.83%`) | `30.03%` | flower |
 | `listing-vape.html` | https://www.sunnyside.shop/products/vapes | `Total THC: 74.64%` (Cresco Billy Ocean Liquid Live Resin Cartridge, 1g; also `78.96%` w/ CBD, `73.68%`) | `74.64%` | vape |
 | `listing-edible.html` | https://www.sunnyside.shop/products/capsules (`/products/edibles` redirects to troches) | `THC: 100mg` (Remedi Relax Capsules 100mg (10ct); also 1:1 Capsules `THC: 100mg`+`CBD: 100mg`, Renew `THC: 50mg`) | `100mg` | edible |
-| `listing-total-vs-thc.html` | synthetic listing card (flower preference case) | `Total THC: 30.03%` plus `THC: 0.58%` / `THCA: 29.45%` on the same card | `30.03%` | flower-total-vs-thc |
+| `listing-total-vs-thc.html` | synthetic (meta `provenance: synthetic`; not a live capture) | `Total THC: 30.03%` plus `THC: 0.58%` / `THCA: 29.45%` on the same card | `30.03%` | flower-total-vs-thc |
 | `pdp-troche.html` | https://www.sunnyside.shop/product/7785851 | Label `THC` / value `100mg (5mg each)` (Bits Acai Embrace Soft Troches, $25.00, 20ct). Related Products section removed. | `100mg` | troche |
 | `pdp-flower.html` | https://www.sunnyside.shop/product/7864477 | Label `Total THC` / value `30.03%` (Cresco 8” Bagel Premium Small Flower, 7g); chips `THC: 0.58%`, `THCA: 29.45%`. Related Products section removed. | `30.03%` | flower |
 | `pdp-vape.html` | structure from live PotencyDetailsCard + listing-vape first card | Label `Total THC` / value `74.64%` (Billy Ocean LLR Cartridge, 1g) | `74.64%` | vape |

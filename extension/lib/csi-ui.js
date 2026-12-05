@@ -130,6 +130,8 @@
     if (!cannabinoids) return null;
     for (const raw of [cannabinoids.THC, cannabinoids.thc]) {
       const pot = CSI.parsePotency ? CSI.parsePotency(raw) : null;
+      // Ranges keep rangeText with value:null — still displayable in compare/CSV.
+      if (pot && pot.rangeText) return pot;
       if (pot && pot.value > 0) return pot;
       const n = CSI.parsePercent(raw);
       if (n != null && n > 0) return { value: n, unit: 'percent' };
@@ -397,12 +399,14 @@
       ? CSI.parsePotency(product?.cannabinoids?.CBD ?? product?.cannabinoids?.cbd)
       : null;
     const cbd =
-      cbdPot && cbdPot.value > 0
+      cbdPot && cbdPot.rangeText
         ? cbdPot
-        : (() => {
-            const n = CSI.parsePercent(product?.cannabinoids?.CBD ?? product?.cannabinoids?.cbd);
-            return n != null && n > 0 ? { value: n, unit: 'percent' } : null;
-          })();
+        : cbdPot && cbdPot.value > 0
+          ? cbdPot
+          : (() => {
+              const n = CSI.parsePercent(product?.cannabinoids?.CBD ?? product?.cannabinoids?.cbd);
+              return n != null && n > 0 ? { value: n, unit: 'percent' } : null;
+            })();
     const top = CSI.topTerpene(product?.terpenes);
     const suppressCann = shouldSuppressListingCannabinoidBadges(adapter, cardEl);
     const match = product?.matchScore;
@@ -425,8 +429,11 @@
             chips.push(`<span class="csi-badge csi-badge-thc">${CSI.escapeHtml(thcLead)}</span>`);
           }
           if (cbd) {
-            const cbdLabel =
-              cbd.unit === 'mg' ? `CBD ${cbd.value.toFixed(1)}mg` : `CBD ${cbd.value.toFixed(1)}%`;
+            const cbdLabel = cbd.rangeText
+              ? `CBD ${cbd.rangeText}`
+              : cbd.unit === 'mg'
+                ? `CBD ${cbd.value.toFixed(1)}mg`
+                : `CBD ${cbd.value.toFixed(1)}%`;
             chips.push(`<span class="csi-badge csi-badge-thc">${cbdLabel}</span>`);
           }
         }

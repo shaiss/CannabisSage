@@ -1585,6 +1585,18 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
       CSI.adapters.sunnyside.parseListedCannabinoid('THC: 5mg (per serving)', 'THC') == null,
       'parenthesized (per serving) rejected'
     );
+    assert(
+      CSI.adapters.sunnyside.parseListedCannabinoid('Per serving: THC: 5mg', 'THC') == null,
+      'Per serving: punctuation keeps serving context'
+    );
+    assert(
+      CSI.adapters.sunnyside.parseListedCannabinoid('Total THC: 20%–25%', 'THC') === '20–25%',
+      'Total THC range with % on both ends'
+    );
+    assert(
+      CSI.adapters.sunnyside.parseListedCannabinoid('THC: 20%–25%', 'THC') === '20–25%',
+      'THC range with % on both ends'
+    );
     const listedRange = CSI.readListedThcDisplay({ THC: '20.1–20.3%' });
     assert(
       listedRange?.rangeText === '20.1–20.3%',
@@ -3620,6 +3632,8 @@ assert(
   assert(/100mg/.test(csvMg) && /200mg/.test(csvMg), 'compare CSV keeps mg potency');
   const csvPct = CSI.ui.exportCompareCsv([{ name: 'F', cannabinoids: { THC: 22.5, CBD: 1.2 } }]);
   assert(/,22\.5,/.test(csvPct) && /,1\.2,/.test(csvPct), 'compare CSV keeps percent numbers');
+  const csvRange = CSI.ui.exportCompareCsv([{ name: 'R', cannabinoids: { THC: '20.1–20.3%' } }]);
+  assert(/20\.1–20\.3%/.test(csvRange), 'CSV export keeps THC rangeText');
   const fmtMg = CSI.ui.formatCannabinoids({ THC: '100.00MG', CBD: '200mg' });
   assert(/THC:\s*100\.00mg/.test(fmtMg) && !/THC:[^<]*%/.test(fmtMg), 'formatCannabinoids shows mg not %');
   assert(/CBD:\s*200\.00mg/.test(fmtMg), 'formatCannabinoids CBD mg');

@@ -160,8 +160,9 @@
     const s = String(value).trim();
     if (!s) return null;
     // Labeled ranges stay labeled (no midpoint). Used by Sunnyside host strings.
+    // Optional % on the first endpoint covers "20%–25%" as well as "20–25%".
     const range = s.match(
-      /^([0-9]+(?:\.[0-9]+)?)\s*(?:-|–|to)\s*([0-9]+(?:\.[0-9]+)?)\s*(%|mg)\s*$/i
+      /^([0-9]+(?:\.[0-9]+)?)\s*%?\s*(?:-|–|to)\s*([0-9]+(?:\.[0-9]+)?)\s*(%|mg)\s*$/i
     );
     if (range) {
       const unitTok = String(range[3] || '').toLowerCase();

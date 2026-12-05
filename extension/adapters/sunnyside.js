@@ -171,7 +171,10 @@
 
     const isServingContext = (index) => {
       const before = src.slice(Math.max(0, index - 48), index);
-      return /(?:per\s+serving|serving|per\s+piece|per\s+dose|per\s+unit)\s*$/i.test(before);
+      // Allow label punctuation: "Per serving: THC: 5mg" / "serving — THC 5mg".
+      return /(?:per\s+serving|serving|per\s+piece|per\s+dose|per\s+unit)\s*[:\-–,]?\s*$/i.test(
+        before
+      );
     };
     const isMgKind = (kind) => /mg/.test(String(kind));
 
@@ -187,8 +190,9 @@
     };
 
     const dash = '(?:-|–|to)';
+    // Optional % on the first endpoint covers "20%–25%" as well as "20–25%".
     pushMatches(
-      new RegExp(`Total\\s+${esc}\\s*:?\\s*${num}\\s*${dash}\\s*${num}\\s*%`, 'gi'),
+      new RegExp(`Total\\s+${esc}\\s*:?\\s*${num}\\s*%?\\s*${dash}\\s*${num}\\s*%`, 'gi'),
       'total-range'
     );
     pushMatches(new RegExp(`Total\\s+${esc}\\s*:?\\s*${num}\\s*%`, 'gi'), 'total-pct');
@@ -206,7 +210,7 @@
     );
     // Bare label — Total preference is applied when sorting candidates.
     pushMatches(
-      new RegExp(`(?<!Total\\s)\\b${esc}\\s*:?\\s*${num}\\s*${dash}\\s*${num}\\s*%`, 'gi'),
+      new RegExp(`(?<!Total\\s)\\b${esc}\\s*:?\\s*${num}\\s*%?\\s*${dash}\\s*${num}\\s*%`, 'gi'),
       'range'
     );
     pushMatches(new RegExp(`(?<!Total\\s)\\b${esc}\\s*:?\\s*${num}\\s*%`, 'gi'), 'pct');

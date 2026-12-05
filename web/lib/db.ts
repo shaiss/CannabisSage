@@ -22,6 +22,19 @@ export function allowDevFileStore(): boolean {
   return process.env.ALLOW_DEV_MOCK === '1' && !hasDatabaseUrl() && !isProductionEnv();
 }
 
+/**
+ * Whether the dev-mock license mint may run. False when a database is
+ * configured, and false when the optional licenses.source column is not
+ * present. The file store records source on the row, so a missing column
+ * applies only when a database is in use. The call site also applies the
+ * existing environment flags.
+ */
+export async function allowDevMockMint(): Promise<boolean> {
+  const databaseConfigured = hasDatabaseUrl();
+  const sourcePresent = !databaseConfigured || (await hasSourceColumn());
+  return !databaseConfigured && sourcePresent;
+}
+
 export function getSql(): NeonQueryFunction<false, false> {
   const url = databaseUrl();
   if (!url) {

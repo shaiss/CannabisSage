@@ -478,22 +478,22 @@ async function sectionCheckoutPortalMock() {
 
   // dev mock + file store
   for (const envName of Object.keys(ENVS)) {
-    await withEnv(envFor(envName, 'test', { ALLOW_DEV_MOCK: '1' }), async () => {
-      const { h, neon } = boot();
-      const res = await h.load('app/api/license/activate/route.ts').POST(makeRequest({ json: { mock: true } }));
-      const tag = `mock ${envName}`;
-      if (envName === 'preview') {
-        eq(res.status, 200, `${tag} mints in non-production with both flags`);
-        eq(neon.rows.length, 1, `${tag} row`);
-      } else {
-        eq(res.status, 400, `${tag} closed`);
+    for (const sourceColumn of [false, true]) {
+      await withEnv(envFor(envName, 'test', { ALLOW_DEV_MOCK: '1' }), async () => {
+        const { h, neon } = boot({ neonOpts: { sourceColumn } });
+        const res = await h.load('app/api/license/activate/route.ts').POST(makeRequest({ json: { mock: true } }));
+        const tag = `mock ${envName} sourceColumn=${sourceColumn}`;
+        eq(res.status, 400, `${tag} refused when a database is configured`);
         eq(neon.rows.length, 0, `${tag} no row`);
-      }
-    });
+      });
+    }
     await withEnv(envFor(envName, 'test', { ALLOW_DEV_MOCK: '1', DATABASE_URL: undefined }), async () => {
       const { h } = boot();
-      const want = !isProd(envName);
-      eq(h.load('lib/db.ts').allowDevFileStore(), want, `file store ${envName}`);
+      const wantFile = !isProd(envName);
+      eq(h.load('lib/db.ts').allowDevFileStore(), wantFile, `file store ${envName}`);
+      // No database URL: the file store can record source, so the mint helper is open.
+      // Production stays closed at the call site (testBillingEnabled).
+      eq(await h.load('lib/db.ts').allowDevMockMint(), true, `mock mint helper file store ${envName}`);
     });
   }
 }
@@ -681,12 +681,26 @@ const SC = {
     });
   },
   async mockClosedInProd(t) {
-    await withEnv(envFor('prod', 'test', { ALLOW_DEV_MOCK: '1' }), async () => {
+    // No database URL, so the new mint helper is open; production must
+    // still be closed by testBillingEnabled at the call site.
+    await withEnv(envFor('prod', 'test', { ALLOW_DEV_MOCK: '1', DATABASE_URL: undefined }), async () => {
       const { h, neon } = boot({ transform: t });
       const res = await h.load('app/api/license/activate/route.ts').POST(makeRequest({ json: { mock: true } }));
       eq(res.status, 400, 'mock path closed');
       eq(neon.rows.length, 0, 'no mock row');
     });
+  },
+  async mockRefusedWhenDatabaseConfigured(t) {
+    // Flags would otherwise allow a mint; the new guard must still refuse
+    // when a database is configured (column present or missing).
+    for (const sourceColumn of [true, false]) {
+      await withEnv(envFor('preview', 'test', { ALLOW_DEV_MOCK: '1' }), async () => {
+        const { h, neon } = boot({ transform: t, neonOpts: { sourceColumn } });
+        const res = await h.load('app/api/license/activate/route.ts').POST(makeRequest({ json: { mock: true } }));
+        eq(res.status, 400, `mock mint refused when a database is configured (sourceColumn=${sourceColumn})`);
+        eq(neon.rows.length, 0, `no mock row (sourceColumn=${sourceColumn})`);
+      });
+    }
   },
   async fileStoreClosedInProd(t) {
     await withEnv(envFor('prod', 'test', { ALLOW_DEV_MOCK: '1', DATABASE_URL: undefined }), async () => {
@@ -726,6 +740,7 @@ const MUTATIONS = [
   ['checkout route closed', 'checkoutClosedInProd', only('app/api/checkout/route.ts', rep(/!testBillingEnabled\(\)/, 'false'))],
   ['testBillingEnabled ignores production', 'checkoutClosedInProd', only('lib/billing-mode.ts', rep(/return !isProductionEnv\(env\) && testFlagOn\(env\);/, 'return testFlagOn(env);'))],
   ['dev mock closed in production', 'mockClosedInProd', only('app/api/license/activate/route.ts', rep(/testBillingEnabled\(\) &&/, 'true &&'))],
+  ['dev mock refused when a database is configured', 'mockRefusedWhenDatabaseConfigured', only('app/api/license/activate/route.ts', rep(/\(await allowDevMockMint\(\)\) &&/, ''))],
   ['dev file store closed in production', 'fileStoreClosedInProd', only('lib/db.ts', rep(/ && !isProductionEnv\(\);/, ';'))],
   ['comp rows sticky on conflict', 'compStickySql', only('lib/licenses.ts', rep(/CASE WHEN licenses\.source = 'comp' THEN 'comp' ELSE COALESCE\(EXCLUDED\.source, licenses\.source\) END/, 'COALESCE(EXCLUDED.source, licenses.source)'))]
 ];

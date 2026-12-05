@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getLicense, toEntitlementResponse, upsertLicense, generateLicenseKey } from '@/lib/licenses';
 import { lookupLicenseViaStripe, requireEntitledRecord } from '@/lib/fulfillment';
 import { testBillingEnabled } from '@/lib/billing-mode';
+import { allowDevMockMint } from '@/lib/db';
 
 export async function POST(req: NextRequest) {
   try {
@@ -10,12 +11,15 @@ export async function POST(req: NextRequest) {
       .trim()
       .toUpperCase();
 
-    // Dev mock: create a 1-year active license without Stripe.
-    // Closed in production regardless of flags; elsewhere needs both explicit flags.
+    // Dev mock: create a 1-year active license without a billing provider.
+    // Closed in production regardless of flags; elsewhere needs both explicit
+    // flags, and allowDevMockMint (refuses when a database is configured or
+    // the licenses.source column is not present).
     if (
       !licenseKey &&
       process.env.ALLOW_DEV_MOCK === '1' &&
       testBillingEnabled() &&
+      (await allowDevMockMint()) &&
       body.mock === true
     ) {
       licenseKey = generateLicenseKey();

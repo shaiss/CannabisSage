@@ -5,11 +5,10 @@
 -- runner). It is a production database write: apply it by hand, once, only after
 -- explicit sign-off, and run 002_licenses_source.dry-run.sql first to see the counts.
 --
--- Backfill rule (requested by Security):
+-- Backfill rule:
 --   rows WITH a stripe_subscription_id    -> 'test'
 --   rows WITHOUT a stripe_subscription_id -> 'comp'
--- Effect: after this runs, activate/validate reject every existing row that came from
--- a billing subscription (they are all treated as test-mode) and keep comp rows valid.
+-- Rows with a billing subscription id are classified as test; rows without one as comp.
 -- Rows written afterwards are stamped by the app ('live' in production).
 --
 -- Additive only: one new nullable column, one UPDATE limited to rows where source IS

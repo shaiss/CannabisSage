@@ -54,6 +54,8 @@ assert(popupHtml.includes('placeholder="CSG-XXXX-XXXX-XXXX"'), 'license key plac
 assert(popupHtml.includes('id="activate"'), 'Activate control still renders');
 assert(/>Activate</.test(popupHtml), 'Activate button label unchanged');
 assert(popupHtml.includes('Activate license key'), 'license label still renders');
+assert(/Enter it above to activate/.test(popupHtml), 'license hint points above to the key field');
+assert(!/Enter it below/.test(popupHtml), 'license hint does not say below');
 assert(popupHtml.includes('id="manage"'), 'Manage stays for existing licenses');
 assert(popupCss.includes('.pro-coming-soon'), 'popup styles coming-soon note');
 assert(!popupJs.includes("getElementById('upgrade')"), 'popup does not wire #upgrade to checkout');

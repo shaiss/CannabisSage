@@ -200,14 +200,183 @@
   }
 
   /**
+   * Collapsed PDP tab peek parts.
+   * Ready: cannabinoid lead FIRST (unit-aware % or mg — never invent %), then top terpene.
+   * Loading / empty / error: STATUS_COPY only (no retailer names).
+   */
+  function buildPdpPanelPeekParts(product) {
+    const status = product && product.status;
+    if (!product || status === 'loading') return { kind: 'status', text: STATUS_COPY.loading };
+    if (status === 'error') return { kind: 'status', text: STATUS_COPY.loadError };
+    if (status === 'empty') return { kind: 'status', text: STATUS_COPY.empty };
+    const lead = formatListedThcLead(product.cannabinoids) || '';
+    const top = CSI.topTerpene(product.terpenes);
+    let terp = '';
+    if (top && top.name) {
+      const shown = formatListedPercent(top.percentage);
+      terp = shown ? `${top.name} ${shown}%` : top.name;
+    }
+    if (!lead && !terp) return { kind: 'status', text: STATUS_COPY.empty };
+    return { kind: 'chem', lead, terp };
+  }
+
+  /** Flat peek string (cannabinoid lead first when present). */
+  function buildPdpPanelPeek(product) {
+    const parts = buildPdpPanelPeekParts(product);
+    if (parts.kind === 'status') return parts.text;
+    return [parts.lead, parts.terp].filter(Boolean).join(' · ');
+  }
+
+  /** Intersection area of two axis-aligned rects (0 when none). */
+  function rectIntersectionArea(a, b) {
+    if (!a || !b) return 0;
+    const left = Math.max(a.left, b.left);
+    const top = Math.max(a.top, b.top);
+    const right = Math.min(a.right, b.right);
+    const bottom = Math.min(a.bottom, b.bottom);
+    const w = right - left;
+    const h = bottom - top;
+    if (!(w > 0) || !(h > 0)) return 0;
+    return w * h;
+  }
+
+  /** Normalize host control labels (nbsp / thin spaces → space). */
+  function normalizeHostControlText(raw) {
+    return String(raw || '')
+      .replace(/[\u00a0\u202f\u2007\u2009\u200a\u200b]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  /**
+   * Build match text for a host control so element boundaries count as word
+   * separators (e.g. <span>Add to</span><span>Bag</span> → "Add to Bag").
+   * Falls back to textContent when there are no child nodes.
+   */
+  function hostControlMatchText(el) {
+    if (!el) return '';
+    const nodes = el.childNodes;
+    if (!nodes || !nodes.length) return String(el.textContent || '');
+    const bits = [];
+    for (let i = 0; i < nodes.length; i += 1) {
+      const n = nodes[i];
+      if (!n) continue;
+      if (n.nodeType === 3) bits.push(String(n.nodeValue || ''));
+      else if (n.nodeType === 1) bits.push(String(n.textContent || ''));
+    }
+    return bits.length ? bits.join(' ') : String(el.textContent || '');
+  }
+
+  /**
+   * Purchase CTA text match for placement obstacles.
+   * Accepts Add to Cart / Add to Bag (any casing) after whitespace normalization.
+   */
+  function isPurchaseControlText(raw) {
+    const text = normalizeHostControlText(raw);
+    if (!text || text.length > 160) return false;
+    return /\badd\s+to\s+(cart|bag)\b/i.test(text);
+  }
+
+  function inflateRect(rect, pad) {
+    const p = Math.max(0, Number(pad) || 0);
+    if (!rect || !p) return rect;
+    return {
+      left: rect.left - p,
+      top: rect.top - p,
+      right: rect.right + p,
+      bottom: rect.bottom + p
+    };
+  }
+
+  /**
+   * Pick a collapsed-tab corner that clears host title / ATC / price rects.
+   * Tries bottom-right, bottom-left, top-right, then top-left (below headerClear).
+   * Prefers zero overlap; otherwise the slot with the smallest overlap area.
+   * bottomInset must match rendered CSS bottom (16px); margin is the side inset (12px).
+   * clearance pads obstacles so a near-miss sliver still forces a move.
+   */
+  function pickCollapsedTabSlot({
+    tabW,
+    tabH,
+    viewport,
+    obstacles = [],
+    margin = 12,
+    bottomInset = 16,
+    headerClear = 72,
+    clearance = 8
+  } = {}) {
+    const vw = Math.max(0, Number(viewport && viewport.width) || 0);
+    const vh = Math.max(0, Number(viewport && viewport.height) || 0);
+    const w = Math.max(1, Number(tabW) || 1);
+    const h = Math.max(1, Number(tabH) || 1);
+    const m = Math.max(0, Number(margin) || 0);
+    const b = Math.max(0, Number(bottomInset) || 0);
+    const pad = Math.max(0, Number(clearance) || 0);
+    const topClear = Math.max(0, Number(headerClear) || 0);
+    const padded = (obstacles || []).map((o) => inflateRect(o, pad)).filter(Boolean);
+    const slots = [
+      { name: 'bottom-right', left: vw - m - w, top: vh - b - h },
+      { name: 'bottom-left', left: m, top: vh - b - h },
+      { name: 'top-right', left: vw - m - w, top: topClear },
+      { name: 'top-left', left: m, top: topClear }
+    ];
+    let best = null;
+    for (const slot of slots) {
+      // Skip candidates whose vertical extent falls outside the viewport.
+      if (slot.top < 0 || slot.top + h > vh) continue;
+      const cand = {
+        left: slot.left,
+        top: slot.top,
+        right: slot.left + w,
+        bottom: slot.top + h
+      };
+      const overlap = padded.reduce((sum, o) => sum + rectIntersectionArea(cand, o), 0);
+      if (overlap === 0) return { name: slot.name, left: slot.left, top: slot.top, overlap: 0 };
+      if (!best || overlap < best.overlap) {
+        best = { name: slot.name, left: slot.left, top: slot.top, overlap };
+      }
+    }
+    return best || { name: 'bottom-left', left: m, top: Math.max(0, vh - b - h), overlap: 0 };
+  }
+
+  /**
    * Floating PDP header. Chem stays in this panel (never the buy column).
    * Chip lives in the header so it is visible while loading and after render.
+   * Collapse control is available in every expanded state (including loading).
    */
-  function buildPdpHeader({ showClose = false } = {}) {
+  function buildPdpHeader({ showClose = false, showCollapse = false } = {}) {
+    const collapse = showCollapse
+      ? '<button type="button" class="csi-pdp-collapse" aria-label="Collapse panel" aria-expanded="true">Hide</button>'
+      : '';
     const close = showClose
       ? '<button type="button" class="csi-pdp-close" aria-label="Close">✕</button>'
       : '';
-    return `<div class="csi-pdp-header"><div class="csi-pdp-header-row"><strong>CannabisSage</strong>${close}</div>${buildWhatSageAddsChip()}</div>`;
+    const actions =
+      collapse || close ? `<span class="csi-pdp-header-actions">${collapse}${close}</span>` : '';
+    return `<div class="csi-pdp-header"><div class="csi-pdp-header-row"><strong>CannabisSage</strong>${actions}</div>${buildWhatSageAddsChip()}</div>`;
+  }
+
+  /**
+   * Compact tab markup when the PDP panel is collapsed.
+   * Cannabinoid lead (with unit) is a non-truncating span; terpene may ellipsis.
+   * Caller wraps this in a button with aria-expanded="false".
+   */
+  function buildPdpCollapsedTab(product) {
+    const parts = buildPdpPanelPeekParts(product);
+    let peekHtml = '';
+    if (parts.kind === 'status') {
+      // Status copy may ellipsis; chem lead below must not.
+      peekHtml = `<span class="csi-pdp-tab-status">${CSI.escapeHtml(parts.text)}</span>`;
+    } else {
+      if (parts.lead) {
+        peekHtml += `<span class="csi-pdp-tab-lead">${CSI.escapeHtml(parts.lead)}</span>`;
+      }
+      if (parts.terp) {
+        const sep = parts.lead ? ' · ' : '';
+        peekHtml += `<span class="csi-pdp-tab-terp">${CSI.escapeHtml(sep + parts.terp)}</span>`;
+      }
+    }
+    return `<span class="csi-pdp-tab-brand">CannabisSage</span><span class="csi-pdp-tab-peek">${peekHtml}</span><span class="csi-pdp-tab-show" aria-hidden="true">Show ▾</span>`;
   }
 
   /**
@@ -1260,6 +1429,15 @@
     formatTerpenes,
     buildWhatSageAddsChip,
     buildPartnerChip,
+    buildPdpPanelPeek,
+    buildPdpPanelPeekParts,
+    buildPdpCollapsedTab,
+    rectIntersectionArea,
+    normalizeHostControlText,
+    hostControlMatchText,
+    isPurchaseControlText,
+    inflateRect,
+    pickCollapsedTabSlot,
     buildPdpHeader,
     buildDealVsMedianBadge,
     buildDealVsMedianStrip,

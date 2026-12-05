@@ -9,6 +9,20 @@
   const BRIDGE_SOURCE = 'cannabis-sage-bridge';
   let active = false;
   let pdpTasteProfile = { enabled: false };
+  /** In-memory expand preference; default collapsed until storage says otherwise. */
+  let panelExpanded = false;
+  /** Last product (or loading stub) painted into the panel / tab. */
+  let panelProduct = null;
+  /** True after the user hits ✕ this visit — pending load must not remount. */
+  let panelDismissed = false;
+  let tabPlaceTimer = null;
+  let tabResizeHandler = null;
+  let tabScrollHandler = null;
+  let tabMutationObserver = null;
+  /** Open shadow roots already watched for late Jane Boost / chat chrome. */
+  let tabObservedRoots = null;
+  /** Polls for attachShadow on pre-existing hosts (no childList event). */
+  let tabShadowScanTimer = null;
 
   function requestPdpBridge(timeoutMs = 1000) {
     return new Promise((resolve) => {
@@ -346,13 +360,458 @@
       .forEach((n) => n.remove());
   }
 
-  function applyPdpPanelBox(el) {
+  function disconnectCollapsedTabPlacement() {
+    if (tabPlaceTimer) {
+      clearTimeout(tabPlaceTimer);
+      tabPlaceTimer = null;
+    }
+    if (tabShadowScanTimer) {
+      clearInterval(tabShadowScanTimer);
+      tabShadowScanTimer = null;
+    }
+    if (tabResizeHandler) {
+      window.removeEventListener('resize', tabResizeHandler);
+      tabResizeHandler = null;
+    }
+    if (tabScrollHandler) {
+      window.removeEventListener('scroll', tabScrollHandler, true);
+      tabScrollHandler = null;
+    }
+    if (tabMutationObserver) {
+      tabMutationObserver.disconnect();
+      tabMutationObserver = null;
+    }
+    tabObservedRoots = null;
+  }
+
+  /** Light + open shadow roots (Beyond Hello Jane Boost keeps ATC in #shadow-host). */
+  function queryHostAll(selector) {
+    if (CSI.querySelectorAllDeep) return CSI.querySelectorAllDeep(selector);
+    try {
+      return Array.from(document.querySelectorAll(selector));
+    } catch {
+      return [];
+    }
+  }
+
+  function elementIsFixedOrSticky(el) {
+    let n = el;
+    while (n && n.nodeType === 1) {
+      try {
+        const pos = getComputedStyle(n).position;
+        if (pos === 'fixed' || pos === 'sticky') return true;
+      } catch {
+        /* ignore */
+      }
+      n = n.parentElement || n.getRootNode?.()?.host || null;
+    }
+    return false;
+  }
+
+  /**
+   * Generic host obstacles for collapsed-tab placement: product titles (h1),
+   * add-to-cart/bag controls, size pickers, compact price-like leaves, and
+   * fixed chat launchers. Not retailer-specific. Scans open shadow roots.
+   */
+  function collectHostObstacleRects() {
+    const out = [];
+    const seen = new Set();
+    const pushEl = (el) => {
+      if (!el || !el.getBoundingClientRect) return false;
+      // closest() stays inside the current root; fine for light-DOM CSI chrome.
+      if (el.closest?.('#csi-pdp-panel, [data-csi-pdp]')) return false;
+      if (seen.has(el)) return false;
+      const r = el.getBoundingClientRect();
+      if (!(r.width > 1) || !(r.height > 1)) return false;
+      if (r.bottom < 0 || r.top > window.innerHeight || r.right < 0 || r.left > window.innerWidth) {
+        return false;
+      }
+      seen.add(el);
+      out.push({ left: r.left, top: r.top, right: r.right, bottom: r.bottom });
+      return true;
+    };
+
+    /** True when el sits under an already-collected purchase CTA or price leaf. */
+    const insideSeenAncestor = (el) => {
+      let node = el?.parentElement || el?.parentNode || null;
+      while (node) {
+        if (seen.has(node)) return true;
+        node = node.parentElement || node.parentNode || null;
+      }
+      return false;
+    };
+
+    queryHostAll('h1').forEach(pushEl);
+
+    // Purchase CTAs: buttons/links/role=button/submit — nested spans OK; match
+    // boundary-spaced text / aria-label / value / title (covers Add to Bag).
+    const matchPurchase = CSI.ui?.isPurchaseControlText
+      ? (raw) => CSI.ui.isPurchaseControlText(raw)
+      : (raw) => /\badd\s+to\s+(cart|bag)\b/i.test(String(raw || ''));
+    const controlText = (el) =>
+      CSI.ui?.hostControlMatchText?.(el) || el.textContent || '';
+    queryHostAll('button, a, [role="button"], input[type="submit"], input[type="button"]').forEach(
+      (el) => {
+        const bits = [
+          controlText(el),
+          el.getAttribute?.('aria-label') || '',
+          el.getAttribute?.('title') || '',
+          el.value || ''
+        ];
+        if (bits.some((bit) => matchPurchase(bit))) pushEl(el);
+      }
+    );
+
+    // Compact price leaves ($12 / $12.00). Cap accepted visible rects only.
+    let priceHits = 0;
+    queryHostAll('span, p, strong, b, [class*="price" i], [data-testid*="price" i]').forEach(
+      (el) => {
+        if (priceHits >= 24) return;
+        if (el.children && el.children.length > 2) return;
+        if (el.querySelector?.('button, a, [role="button"]')) return;
+        const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (text.length > 48) return;
+        if (!/^\$\s?\d+(?:\.\d{1,2})?\b/.test(text)) return;
+        if (pushEl(el)) priceHits += 1;
+      }
+    );
+
+    // Size pickers: visible native <select> and listbox/combobox roles.
+    // Skip when already nested under a collected purchase control or price leaf.
+    queryHostAll('select, [role="listbox"], [role="combobox"]').forEach((el) => {
+      if (insideSeenAncestor(el)) return;
+      pushEl(el);
+    });
+
+    // Fixed/sticky corner chat launchers only (Zendesk #launcher, Intercom-style).
+    // Require fixed/sticky + bottom-corner so in-page "help"/"chat" copy is ignored.
+    const pushCornerChat = (el, maxSide = 160) => {
+      if (!el || seen.has(el)) return;
+      if (!elementIsFixedOrSticky(el)) return;
+      const r = el.getBoundingClientRect();
+      if (r.width > maxSide || r.height > maxSide) return;
+      const nearBottom = r.bottom > window.innerHeight - 140;
+      const nearSide = r.left < 140 || r.right > window.innerWidth - 140;
+      if (nearBottom && nearSide) pushEl(el);
+    };
+    queryHostAll(
+      [
+        'iframe#launcher',
+        '#launcher',
+        'iframe[title*="chat" i]',
+        'iframe[title*="help" i]',
+        'iframe[title*="messaging" i]',
+        'button[aria-label*="chat" i]',
+        'button[aria-label*="help" i]',
+        '[role="button"][aria-label*="chat" i]',
+        '[role="button"][aria-label*="help" i]'
+      ].join(', ')
+    ).forEach((el) => pushCornerChat(el, 160));
+    queryHostAll('iframe').forEach((el) => pushCornerChat(el, 120));
+
+    return out;
+  }
+
+  function placeCollapsedTab(panel) {
+    if (!panel || !panel.isConnected || !CSI.ui?.pickCollapsedTabSlot) return;
+    // No full shadow discovery here — scroll/resize/mutation already throttle that.
+    // Full scans stay on watcher startup + the bounded late-attachShadow poll.
+    const applyOnce = () => {
+      if (!panel.isConnected) return;
+      const box = panel.getBoundingClientRect();
+      const tabW = Math.max(Math.ceil(box.width) || 0, 200);
+      const tabH = Math.max(Math.ceil(box.height) || 0, 40);
+      const slot = CSI.ui.pickCollapsedTabSlot({
+        tabW,
+        tabH,
+        viewport: { width: window.innerWidth, height: window.innerHeight },
+        obstacles: collectHostObstacleRects(),
+        margin: 12,
+        bottomInset: 16,
+        headerClear: 72,
+        clearance: 8
+      });
+      if (slot && slot.name) panel.setAttribute('data-csi-tab-slot', slot.name);
+    };
+    applyOnce();
+    // Recompute after layout so the measured tab size matches the painted slot.
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => applyOnce());
+    }
+  }
+
+  function scheduleCollapsedTabPlacement(panel, delayMs = 120) {
+    if (!panel) return;
+    if (tabPlaceTimer) clearTimeout(tabPlaceTimer);
+    tabPlaceTimer = setTimeout(() => {
+      tabPlaceTimer = null;
+      placeCollapsedTab(panel);
+    }, delayMs);
+  }
+
+  // Keep in sync with collectHostObstacleRects (CTA / title / size / price / launcher).
+  const PLACEMENT_CHROME_SEL =
+    'button, a, [role="button"], h1, iframe, input[type="submit"], input[type="button"], select, [role="listbox"], [role="combobox"], [class*="price" i], [data-testid*="price" i]';
+
+  function nodeLooksLikePriceLeaf(el) {
+    if (!el || el.nodeType !== 1) return false;
+    try {
+      if (!el.matches?.('span, p, strong, b, [class*="price" i], [data-testid*="price" i]')) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+    if (el.children && el.children.length > 2) return false;
+    if (el.querySelector?.('button, a, [role="button"]')) return false;
+    const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+    if (text.length > 48) return false;
+    return /^\$\s?\d+(?:\.\d{1,2})?\b/.test(text);
+  }
+
+  function rootLooksLikePlacementChrome(root, depth = 0) {
+    if (!root?.querySelector || depth > 6) return false;
+    try {
+      if (root.querySelector(PLACEMENT_CHROME_SEL)) return true;
+      const leaves = root.querySelectorAll(
+        'span, p, strong, b, [class*="price" i], [data-testid*="price" i]'
+      );
+      for (let i = 0; i < leaves.length && i < 24; i += 1) {
+        if (nodeLooksLikePriceLeaf(leaves[i])) return true;
+      }
+      // Recurse into nested open shadows (querySelector cannot cross boundaries).
+      const hosts = root.querySelectorAll('*');
+      for (let i = 0; i < hosts.length; i += 1) {
+        if (hosts[i].shadowRoot && rootLooksLikePlacementChrome(hosts[i].shadowRoot, depth + 1)) {
+          return true;
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+    return false;
+  }
+
+  function nodeLooksLikePlacementChrome(el) {
+    if (!el || el.nodeType !== 1) return false;
+    try {
+      if (el.matches?.(PLACEMENT_CHROME_SEL)) return true;
+      if (el.querySelector?.(PLACEMENT_CHROME_SEL)) return true;
+    } catch {
+      /* invalid matches in this root */
+    }
+    if (nodeLooksLikePriceLeaf(el)) return true;
+    try {
+      const leaves = el.querySelectorAll?.('span, p, strong, b, [class*="price" i], [data-testid*="price" i]');
+      if (leaves) {
+        for (let i = 0; i < leaves.length && i < 24; i += 1) {
+          if (nodeLooksLikePriceLeaf(leaves[i])) return true;
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+    // querySelector cannot see into open shadow — recurse nested carts (reinsert path).
+    if (el.shadowRoot && rootLooksLikePlacementChrome(el.shadowRoot)) return true;
+    try {
+      const hosts = el.querySelectorAll?.('*');
+      if (hosts) {
+        for (let i = 0; i < hosts.length; i += 1) {
+          if (hosts[i].shadowRoot && rootLooksLikePlacementChrome(hosts[i].shadowRoot)) {
+            return true;
+          }
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+    return false;
+  }
+
+  function mutationTouchesHostChrome(records) {
+    for (const rec of records || []) {
+      const isShadowTarget = rec.target && (rec.target.nodeType === 11 || rec.target.host);
+      if (isShadowTarget) {
+        // Ignore toast/spinner churn inside Jane Boost; only CTA / title / launcher structure.
+        for (const node of rec.addedNodes || []) {
+          if (nodeLooksLikePlacementChrome(node)) return true;
+        }
+        for (const node of rec.removedNodes || []) {
+          if (nodeLooksLikePlacementChrome(node)) return true;
+        }
+        continue;
+      }
+      const nodes = [];
+      if (rec.target) nodes.push(rec.target);
+      if (rec.addedNodes && rec.addedNodes.length) nodes.push(...rec.addedNodes);
+      if (rec.removedNodes && rec.removedNodes.length) nodes.push(...rec.removedNodes);
+      for (const node of nodes) {
+        const el = node.nodeType === 1 ? node : node.parentElement;
+        if (!el || !el.closest) continue;
+        if (el.closest('#csi-pdp-panel, [data-csi-pdp]')) continue;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Walk light children and nested open shadow roots under a newly added host
+   * (no full-document scan). Nested roots with pre-hydrated ATC must be observed.
+   * Depth cap matches rootLooksLikePlacementChrome (6).
+   */
+  function collectOpenShadowRootsFrom(node, out, depth = 0) {
+    if (!node || node.nodeType !== 1 || depth > 6) return;
+    if (node.shadowRoot) {
+      out.push(node.shadowRoot);
+      let shadowKids;
+      try {
+        shadowKids = node.shadowRoot.querySelectorAll('*');
+      } catch {
+        shadowKids = null;
+      }
+      if (shadowKids) {
+        for (let i = 0; i < shadowKids.length; i += 1) {
+          const nested = shadowKids[i];
+          if (nested.shadowRoot) collectOpenShadowRootsFrom(nested, out, depth + 1);
+        }
+      }
+    }
+    const kids = node.children;
+    if (!kids || !kids.length) return;
+    for (let i = 0; i < kids.length; i += 1) collectOpenShadowRootsFrom(kids[i], out, depth);
+  }
+
+  /**
+   * Observe document.body plus open shadow roots so late ATC chrome triggers re-place.
+   * Prefer `{ fromNodes }` on mutations; use `{ full: true }` only for initial / late attachShadow polls.
+   * @returns {number} count of newly observed roots.
+   */
+  function observePlacementRoots({ full = false, fromNodes = null } = {}) {
+    if (!tabMutationObserver || !document.body) return 0;
+    if (!tabObservedRoots) tabObservedRoots = new WeakSet();
+    let added = 0;
+    const tryObserve = (root) => {
+      if (!root || tabObservedRoots.has(root)) return;
+      try {
+        tabMutationObserver.observe(root, { childList: true, subtree: true });
+        tabObservedRoots.add(root);
+        added += 1;
+      } catch {
+        /* closed shadow / detached */
+      }
+    };
+    tryObserve(document.body);
+    if (full) {
+      queryHostAll('*').forEach((el) => {
+        if (el.shadowRoot) tryObserve(el.shadowRoot);
+      });
+    } else if (fromNodes && fromNodes.length) {
+      const roots = [];
+      for (const node of fromNodes) collectOpenShadowRootsFrom(node, roots);
+      roots.forEach(tryObserve);
+    }
+    return added;
+  }
+
+  /**
+   * Pre-existing hosts may call attachShadow after watch starts — that is silent to
+   * childList observers. Poll while the tab is watched (throttled; not on every place)
+   * so a late root is observed before CTA hydrate and can trigger re-placement.
+   */
+  function startLateShadowRootScan(panel) {
+    if (tabShadowScanTimer) {
+      clearInterval(tabShadowScanTimer);
+      tabShadowScanTimer = null;
+    }
+    if (typeof setInterval !== 'function') return;
+    let ticks = 0;
+    tabShadowScanTimer = setInterval(() => {
+      ticks += 1;
+      if (!panel?.isConnected) {
+        clearInterval(tabShadowScanTimer);
+        tabShadowScanTimer = null;
+        return;
+      }
+      // Fast for ~10s (Jane Boost hydrate), then every 2s for the rest of the visit.
+      if (ticks > 20 && ticks % 4 !== 0) return;
+      if (observePlacementRoots({ full: true }) > 0) scheduleCollapsedTabPlacement(panel, 50);
+    }, 500);
+  }
+
+  function watchCollapsedTabPlacement(panel) {
+    disconnectCollapsedTabPlacement();
+    tabResizeHandler = () => scheduleCollapsedTabPlacement(panel, 80);
+    tabScrollHandler = () => scheduleCollapsedTabPlacement(panel, 80);
+    window.addEventListener('resize', tabResizeHandler, { passive: true });
+    // Capture phase so nested scroll containers also re-place the fixed tab.
+    window.addEventListener('scroll', tabScrollHandler, { passive: true, capture: true });
+    if (typeof MutationObserver !== 'undefined' && document.body) {
+      // childList only — ignore characterData churn from live menus.
+      tabMutationObserver = new MutationObserver((records) => {
+        const addedEls = [];
+        for (const rec of records || []) {
+          for (const n of rec.addedNodes || []) {
+            if (n.nodeType === 1) addedEls.push(n);
+          }
+        }
+        // Only walk newly added hosts — not a full deep '*' scan per mutation.
+        // If we just observed a nested root that already holds ATC, re-place even when
+        // light-DOM querySelector cannot see into that shadow (count would otherwise be lost).
+        const newlyObserved = addedEls.length
+          ? observePlacementRoots({ fromNodes: addedEls })
+          : 0;
+        if (newlyObserved > 0 || mutationTouchesHostChrome(records)) {
+          scheduleCollapsedTabPlacement(panel, 200);
+        }
+      });
+      // Observe body + current open shadows before the first place pass.
+      observePlacementRoots({ full: true });
+      startLateShadowRootScan(panel);
+    }
+    placeCollapsedTab(panel);
+  }
+
+  function applyPdpPanelBox(el, { collapsed = false } = {}) {
     if (!el) return;
+    if (collapsed) {
+      el.style.cssText = [
+        'position:fixed',
+        'top:auto',
+        'bottom:16px',
+        'right:12px',
+        'left:auto',
+        'width:auto',
+        'max-width:min(360px, calc(100vw - 24px))',
+        'max-height:none',
+        'overflow:visible',
+        'z-index:2147483646',
+        'background:#fff',
+        'border:2px solid #ff6b35',
+        'border-radius:999px',
+        'padding:8px 12px',
+        'box-shadow:0 8px 20px rgba(0,0,0,.22)',
+        'font:12px/1.35 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif',
+        'color:#2c3e50',
+        'display:inline-flex',
+        'align-items:center',
+        'gap:8px',
+        'visibility:visible',
+        'opacity:1',
+        'pointer-events:auto',
+        'transform:none',
+        'box-sizing:border-box',
+        'cursor:pointer',
+        'text-align:left'
+      ].join(';');
+      return;
+    }
     el.style.cssText = [
       'position:fixed',
       'top:72px',
       'right:12px',
       'left:auto',
+      'bottom:auto',
       'width:min(340px, calc(100vw - 24px))',
       'max-height:calc(100vh - 96px)',
       'overflow-y:auto',
@@ -369,17 +828,123 @@
       'opacity:1',
       'pointer-events:auto',
       'transform:none',
-      'box-sizing:border-box'
+      'box-sizing:border-box',
+      'cursor:auto',
+      'text-align:left'
     ].join(';');
   }
 
-  function renderPanel(product) {
-    clearPdpBuyboxChemInject();
+  async function setPanelExpanded(expanded) {
+    panelExpanded = !!expanded;
+    await CSI.storage?.savePdpPanelExpanded?.(panelExpanded);
+  }
+
+  function removePdpPanelNodes() {
+    disconnectCollapsedTabPlacement();
     document.querySelectorAll('#csi-pdp-panel,[data-csi-pdp]').forEach((n) => n.remove());
+  }
+
+  function activeElementIsBodyOrGone() {
+    const ae = document.activeElement;
+    return !ae || ae === document.body || ae === document.documentElement;
+  }
+
+  /**
+   * After Show/Hide remount, keep keyboard focus on the replacement toggle.
+   * Call only when the initiating control had focus and the user did not move
+   * elsewhere during the storage wait; remount typically drops focus to body.
+   */
+  function focusReplacementToggle(shouldFocus) {
+    if (!shouldFocus) return;
+    const root = document.getElementById('csi-pdp-panel');
+    if (!root) return;
+    const ae = document.activeElement;
+    // Don't steal focus if the user already moved to another control.
+    if (ae && !activeElementIsBodyOrGone() && !root.contains(ae)) return;
+    if (root.matches('[data-csi-pdp-tab]')) {
+      root.focus();
+      return;
+    }
+    root.querySelector('.csi-pdp-collapse')?.focus();
+  }
+
+  /** True when focus is still on the initiating toggle, or already on body/html. */
+  function shouldTransferToggleFocus(toggle, hadFocus) {
+    if (!hadFocus || !toggle) return false;
+    const ae = document.activeElement;
+    return ae === toggle || activeElementIsBodyOrGone();
+  }
+
+  function wirePanelChrome(panel) {
+    panel.querySelector('.csi-pdp-close')?.addEventListener('click', () => {
+      panelDismissed = true;
+      panel.remove();
+    });
+    panel.querySelector('.csi-pdp-collapse')?.addEventListener('click', async (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const toggle = event.currentTarget;
+      const hadFocus = document.activeElement === toggle;
+      await setPanelExpanded(false);
+      if (!active || panelDismissed || !panelProduct) return;
+      // Re-check after storage wait — do not steal if the user moved elsewhere.
+      const transfer = shouldTransferToggleFocus(toggle, hadFocus);
+      // Use latest panelProduct — the click may have started on a loading stub.
+      renderPanel(panelProduct);
+      // Remount removes the toggle; focus usually falls to body — restore then.
+      focusReplacementToggle(transfer);
+    });
+  }
+
+  function renderCollapsedTab(product) {
+    clearPdpBuyboxChemInject();
+    removePdpPanelNodes();
+    const panel = document.createElement('button');
+    panel.type = 'button';
+    panel.id = 'csi-pdp-panel';
+    panel.setAttribute('data-csi-pdp', '1');
+    panel.setAttribute('data-csi-pdp-tab', '1');
+    panel.className = 'csi-pdp-tab';
+    panel.setAttribute('aria-expanded', 'false');
+    const peek = CSI.ui.buildPdpPanelPeek(product);
+    panel.setAttribute('aria-label', `CannabisSage, ${peek}. Show panel`);
+    applyPdpPanelBox(panel, { collapsed: true });
+    panel.setAttribute('data-csi-tab-slot', 'bottom-right');
+    panel.innerHTML = CSI.ui.buildPdpCollapsedTab(product);
+    (document.documentElement || document.body).appendChild(panel);
+    watchCollapsedTabPlacement(panel);
+    panel.addEventListener('click', async (event) => {
+      const toggle = event.currentTarget;
+      const hadFocus = document.activeElement === toggle;
+      await setPanelExpanded(true);
+      if (!active || panelDismissed || !panelProduct) return;
+      const transfer = shouldTransferToggleFocus(toggle, hadFocus);
+      // Prefer the latest product; expand must not repaint a stale loading stub.
+      renderPanel(panelProduct);
+      focusReplacementToggle(transfer);
+    });
+  }
+
+  function renderExpandedPanel(product) {
+    clearPdpBuyboxChemInject();
+    removePdpPanelNodes();
     const panel = document.createElement('div');
     panel.id = 'csi-pdp-panel';
     panel.setAttribute('data-csi-pdp', '1');
-    applyPdpPanelBox(panel);
+    panel.setAttribute('aria-expanded', 'true');
+    applyPdpPanelBox(panel, { collapsed: false });
+
+    const isLoading = product.status === 'loading';
+    if (isLoading) {
+      panel.innerHTML = `${CSI.ui.buildPdpHeader({
+        showClose: true,
+        showCollapse: true
+      })}<div class="csi-status csi-status-loading">${CSI.escapeHtml(CSI.ui.STATUS_COPY.loading)}</div>`;
+      (document.documentElement || document.body).appendChild(panel);
+      CSI.partners?.mountChip?.(panel);
+      wirePanelChrome(panel);
+      return;
+    }
 
     let body = '';
     if (product.status === 'error') {
@@ -405,7 +970,7 @@
     }
 
     panel.innerHTML = `
-      ${CSI.ui.buildPdpHeader({ showClose: true })}
+      ${CSI.ui.buildPdpHeader({ showClose: true, showCollapse: true })}
       ${CSI.ui.buildProvenanceStrip(product.provenance)}
       ${prefMatch}
       ${boughtPanel}
@@ -424,7 +989,7 @@
     CSI.glossary?.wireTerpeneClicks(panel);
     CSI.partners?.mountChip?.(panel);
 
-    panel.querySelector('.csi-pdp-close').addEventListener('click', () => panel.remove());
+    wirePanelChrome(panel);
     panel.querySelector('[data-csi-cross-store-upgrade]')?.addEventListener('click', () => {
       CSI.entitlement?.openUpgrade?.();
     });
@@ -507,21 +1072,54 @@
     }
   }
 
+  /** True when keyboard focus is on the Show/Hide toggle about to be remounted. */
+  function panelToggleHeldFocus(root) {
+    if (!root) return false;
+    const ae = document.activeElement;
+    if (!ae) return false;
+    if (root.matches?.('[data-csi-pdp-tab]') && ae === root) return true;
+    if (ae.matches?.('.csi-pdp-collapse') && root.contains?.(ae)) return true;
+    return false;
+  }
+
+  /**
+   * Paint the PDP chrome for the current expand preference.
+   * Loading → loaded must reuse panelExpanded (never auto-expand).
+   * ✕ dismissal keeps pending loads from remounting until the next startPdp.
+   * When the remount replaces a focused Show/Hide toggle, restore focus on the
+   * replacement only — never steal focus from host page controls.
+   */
+  function renderPanel(product) {
+    if (panelDismissed) return;
+    const existing = document.getElementById('csi-pdp-panel');
+    const restoreToggleFocus = panelToggleHeldFocus(existing);
+    panelProduct = product;
+    if (panelExpanded) renderExpandedPanel(product);
+    else renderCollapsedTab(product);
+    focusReplacementToggle(restoreToggleFocus);
+  }
+
   function teardownPdp() {
     active = false;
+    panelProduct = null;
+    panelDismissed = false;
+    disconnectCollapsedTabPlacement();
     clearPdpBuyboxChemInject();
-    document.getElementById('csi-pdp-panel')?.remove();
+    removePdpPanelNodes();
   }
 
   async function startPdp() {
     if (active) {
       // Re-entered same PDP mode (e.g. product→product SPA): refresh panel
-      document.getElementById('csi-pdp-panel')?.remove();
+      removePdpPanelNodes();
     }
     active = true;
+    panelDismissed = false;
     CSI.log(`pdp start v${CSI.VERSION}`, location.href);
     await CSI.entitlement?.refreshIsPro?.();
     await CSI.glossary.ensureGlossary();
+    // Default collapsed; only expand when the user previously chose expanded.
+    panelExpanded = !!(await CSI.storage?.loadPdpPanelExpanded?.());
 
     const mount = () => {
       if (!document.body) {
@@ -531,15 +1129,8 @@
       if (!active) return;
       const adapter = CSI.registry?.refreshActiveAdapter?.() || CSI.registry?.getActiveAdapter?.();
       if (!adapter || adapter.routeMode(location.pathname) !== 'pdp') return;
-      clearPdpBuyboxChemInject();
-      document.getElementById('csi-pdp-panel')?.remove();
-      const loading = document.createElement('div');
-      loading.id = 'csi-pdp-panel';
-      loading.setAttribute('data-csi-pdp', '1');
-      applyPdpPanelBox(loading);
-      loading.innerHTML = `${CSI.ui.buildPdpHeader({ showClose: false })}<div class="csi-status csi-status-loading">${CSI.escapeHtml(CSI.ui.STATUS_COPY.loading)}</div>`;
-      (document.documentElement || document.body).appendChild(loading);
-      CSI.partners?.mountChip?.(loading);
+      // Do not force-expand on load; paint loading with the remembered preference.
+      renderPanel({ status: 'loading' });
       loadProfile()
         .then((product) => {
           if (!active) return;

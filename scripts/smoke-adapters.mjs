@@ -1980,9 +1980,10 @@ assert(chipHtml.includes('data-csi-adds="1"'), 'chip marker');
 assert(chipHtml.includes('<summary>'), 'one-line summary');
 assert(chipHtml.includes('csi-adds-detail'), 'optional expand');
 assert(!/<button|openUpgrade|Upgrade/i.test(chipHtml), 'chip has no Pro CTA button');
-const headerHtml = CSI.ui.buildPdpHeader({ showClose: true });
+const headerHtml = CSI.ui.buildPdpHeader({ showClose: true, showCollapse: true });
 assert(headerHtml.includes('csi-pdp-header') && headerHtml.includes('data-csi-adds="1"'), 'chip in PDP header');
 assert(headerHtml.includes('csi-pdp-close'), 'PDP close stays in header');
+assert(headerHtml.includes('csi-pdp-collapse') && headerHtml.includes('aria-expanded="true"'), 'PDP collapse in expanded header');
 const cardBadges = CSI.ui.buildListingBadgeChips({ product: { cannabinoids: { THC: 20 } }, status: 'ok' });
 assert(!cardBadges.join('').includes('data-csi-adds'), 'chip is not a per-card badge');
 assert(!cardBadges.join('').includes('data-csi-partner'), 'partner chrome is not a per-card badge');
@@ -2014,9 +2015,506 @@ const renderBadgesFn = listingSrc.slice(
   listingSrc.indexOf('async function enrichCard')
 );
 assert(!renderBadgesFn.includes('buildWhatSageAddsChip'), 'listing badges stay chem-only');
-assert(pdpSrc.includes('CSI.ui.buildPdpHeader({ showClose: true })'), 'loaded PDP uses header helper');
-assert(pdpSrc.includes('CSI.ui.buildPdpHeader({ showClose: false })'), 'loading PDP includes chip');
+assert(pdpSrc.includes('CSI.ui.buildPdpHeader({ showClose: true, showCollapse: true })'), 'loaded PDP uses header helper with collapse');
+assert(
+  (pdpSrc.match(/buildPdpHeader\(\{\s*showClose:\s*true,\s*showCollapse:\s*true\s*\}\)/g) || []).length >= 2,
+  'loading + loaded expanded headers include collapse and close'
+);
 assert(pdpSrc.includes('clearPdpBuyboxChemInject'), 'PDP still refuses buy-column chem');
+
+// PDP panel collapsed-by-default (#99) — tab peek, toggle, persisted preference, no auto-expand
+{
+  assert(typeof CSI.ui.buildPdpPanelPeek === 'function', 'peek helper exported');
+  assert(typeof CSI.ui.buildPdpCollapsedTab === 'function', 'collapsed tab helper exported');
+  assert(
+    CSI.ui.buildPdpPanelPeek({ status: 'loading' }) === CSI.ui.STATUS_COPY.loading,
+    'peek uses loading STATUS_COPY'
+  );
+  assert(
+    CSI.ui.buildPdpPanelPeek({ status: 'empty' }) === CSI.ui.STATUS_COPY.empty,
+    'peek uses empty STATUS_COPY'
+  );
+  assert(
+    CSI.ui.buildPdpPanelPeek({ status: 'error', error: 'boom' }) === CSI.ui.STATUS_COPY.loadError,
+    'peek uses loadError STATUS_COPY'
+  );
+  assert(
+    CSI.ui.buildPdpPanelPeek({
+      status: 'ok',
+      cannabinoids: { THC: 22.5 },
+      terpenes: [{ name: 'Limonene', percentage: 0.4 }]
+    }) === 'THC 22.5% · Limonene 0.4%',
+    'peek puts cannabinoid lead first with percent unit'
+  );
+  assert(
+    CSI.ui.buildPdpPanelPeek({
+      status: 'ok',
+      cannabinoids: { THC: '100mg' },
+      terpenes: [{ name: 'Limonene', percentage: 0.5 }]
+    }) === 'THC 100.0mg · Limonene 0.5%',
+    'peek puts cannabinoid lead first with mg unit'
+  );
+  assert(
+    /THC 100\.0mg/.test(
+      CSI.ui.buildPdpPanelPeek({ status: 'ok', cannabinoids: { THC: '100mg' } })
+    ) &&
+      !/THC [^·]*%/.test(
+        CSI.ui.buildPdpPanelPeek({ status: 'ok', cannabinoids: { THC: '100mg' } })
+      ),
+    'mg-only THC peek never invents a percent'
+  );
+  assert(
+    CSI.ui.buildPdpPanelPeek({
+      status: 'ok',
+      terpenes: [{ name: 'Limonene', percentage: 0.53 }]
+    }) === 'Limonene 0.53%',
+    'terpene-only peek is fine when no cannabinoid lead is published'
+  );
+  const chemTabHtml = CSI.ui.buildPdpCollapsedTab({
+    status: 'ok',
+    cannabinoids: { THC: '100mg' },
+    terpenes: [{ name: 'Limonene', percentage: 0.5 }]
+  });
+  assert(chemTabHtml.includes('csi-pdp-tab-lead') && chemTabHtml.includes('THC 100.0mg'), 'tab lead span keeps mg unit');
+  assert(chemTabHtml.includes('csi-pdp-tab-terp') && chemTabHtml.includes('Limonene'), 'tab terp is a separate truncatable span');
+  assert(
+    chemTabHtml.indexOf('csi-pdp-tab-lead') < chemTabHtml.indexOf('csi-pdp-tab-terp'),
+    'tab markup places lead before terpene'
+  );
+  const tabHtml = CSI.ui.buildPdpCollapsedTab({ status: 'loading' });
+  assert(tabHtml.includes('csi-pdp-tab-brand') && tabHtml.includes('CannabisSage'), 'tab shows brand');
+  assert(tabHtml.includes('csi-pdp-tab-status') && tabHtml.includes(CSI.ui.STATUS_COPY.loading), 'tab status uses truncatable status span');
+  assert(tabHtml.includes('csi-pdp-tab-show') && /Show/.test(tabHtml), 'tab has Show affordance');
+  assert(!tabHtml.includes('csi-pdp-tab-lead'), 'loading status is not forced into the non-truncating lead span');
+  assert(
+    !/sunnyside|zen\s*leaf|dutchie|liberty|trulieve|beyond\s*hello/i.test(tabHtml + CSI.ui.buildPdpPanelPeek({ status: 'loading' })),
+    'collapsed tab copy has no retailer names'
+  );
+
+  // Collapsed-tab placement: stack of ATC buttons over the default bottom-right slot → 0 overlap elsewhere
+  {
+    assert(typeof CSI.ui.pickCollapsedTabSlot === 'function', 'slot picker exported');
+    assert(typeof CSI.ui.rectIntersectionArea === 'function', 'rect intersection exported');
+    const viewport = { width: 1280, height: 800 };
+    const tabW = 320;
+    const tabH = 44;
+    const margin = 12;
+    const bottomInset = 16;
+    const br = {
+      left: viewport.width - margin - tabW,
+      top: viewport.height - bottomInset - tabH,
+      right: viewport.width - margin,
+      bottom: viewport.height - bottomInset
+    };
+    // Stack of Add to Cart / price / title rects covering the default bottom-right corner.
+    const obstacles = [
+      { left: 900, top: 700, right: 1260, bottom: 790 }, // ATC stack
+      { left: 920, top: 660, right: 1100, bottom: 690 }, // price
+      { left: 900, top: 120, right: 1180, bottom: 170 } // title (not overlapping BR)
+    ];
+    assert(CSI.ui.rectIntersectionArea(br, obstacles[0]) > 0, 'fixture ATC overlaps default bottom-right');
+    const picked = CSI.ui.pickCollapsedTabSlot({
+      tabW,
+      tabH,
+      viewport,
+      obstacles,
+      margin,
+      bottomInset,
+      headerClear: 72
+    });
+    assert(picked.name === 'bottom-left', `ATC stack moves tab off bottom-right, got ${picked.name}`);
+    const placed = {
+      left: picked.left,
+      top: picked.top,
+      right: picked.left + tabW,
+      bottom: picked.top + tabH
+    };
+    const overlap = obstacles.reduce((sum, o) => sum + CSI.ui.rectIntersectionArea(placed, o), 0);
+    assert(overlap === 0, `chosen slot must clear host controls, overlap=${overlap}`);
+
+    // Bottoms blocked + top-right title blocked → clear top-left (not min-overlap onto title).
+    const crowded = CSI.ui.pickCollapsedTabSlot({
+      tabW,
+      tabH,
+      viewport,
+      obstacles: [
+        { left: 0, top: 700, right: 1280, bottom: 800 },
+        { left: 1000, top: 72, right: 1200, bottom: 116 }
+      ],
+      margin,
+      bottomInset,
+      headerClear: 72
+    });
+    assert(crowded.name === 'top-left', `crowded viewport prefers top-left, got ${crowded.name}`);
+    assert(
+      CSI.ui.rectIntersectionArea(
+        {
+          left: crowded.left,
+          top: crowded.top,
+          right: crowded.left + tabW,
+          bottom: crowded.top + tabH
+        },
+        { left: 1000, top: 72, right: 1200, bottom: 116 }
+      ) === 0,
+      'top-left clears the top-right title'
+    );
+
+    // Short viewport: top slots (headerClear + tabH) fall outside vh → skipped.
+    {
+      const shortVh = 100;
+      const shortTabH = 44;
+      const shortHeader = 72;
+      assert(shortHeader + shortTabH > shortVh, 'fixture: top slots exceed short viewport');
+      const shortPick = CSI.ui.pickCollapsedTabSlot({
+        tabW,
+        tabH: shortTabH,
+        viewport: { width: 1280, height: shortVh },
+        obstacles: [
+          // Block bottom-right so we would otherwise prefer a top slot.
+          {
+            left: 900,
+            top: shortVh - bottomInset - shortTabH,
+            right: 1260,
+            bottom: shortVh - bottomInset
+          }
+        ],
+        margin,
+        bottomInset,
+        headerClear: shortHeader
+      });
+      assert(
+        shortPick.name === 'bottom-left',
+        `short viewport skips clipped top slots, got ${shortPick.name}`
+      );
+      assert(
+        shortPick.top >= 0 && shortPick.top + shortTabH <= shortVh,
+        'short-viewport pick stays inside the viewport'
+      );
+    }
+
+    // Bottom-right <select> size picker forces a different slot (issue #99).
+    {
+      const selectObstacle = {
+        left: viewport.width - margin - tabW,
+        top: viewport.height - bottomInset - tabH,
+        right: viewport.width - margin,
+        bottom: viewport.height - bottomInset
+      };
+      assert(
+        CSI.ui.rectIntersectionArea(br, selectObstacle) > 0,
+        'fixture size select overlaps default bottom-right'
+      );
+      const selectPick = CSI.ui.pickCollapsedTabSlot({
+        tabW,
+        tabH,
+        viewport,
+        obstacles: [selectObstacle],
+        margin,
+        bottomInset,
+        headerClear: 72,
+        clearance: 8
+      });
+      assert(
+        selectPick.name !== 'bottom-right',
+        `BR size select forces a different slot, got ${selectPick.name}`
+      );
+      const selectPlaced = {
+        left: selectPick.left,
+        top: selectPick.top,
+        right: selectPick.left + tabW,
+        bottom: selectPick.top + tabH
+      };
+      assert(
+        CSI.ui.rectIntersectionArea(selectPlaced, CSI.ui.inflateRect(selectObstacle, 8)) === 0,
+        'chosen slot clears the size select with 8px clearance'
+      );
+    }
+
+    assert(pdpSrc.includes('collectHostObstacleRects'), 'PDP collects generic host CTA/title/price rects');
+    assert(
+      pdpSrc.includes('select, [role="listbox"], [role="combobox"]') ||
+        (pdpSrc.includes('select') &&
+          pdpSrc.includes('[role="listbox"]') &&
+          pdpSrc.includes('[role="combobox"]')),
+      'PDP collects native select and listbox/combobox size pickers as obstacles'
+    );
+    assert(pdpSrc.includes('insideSeenAncestor'), 'size pickers skip ancestors already collected as CTA/price');
+    assert(pdpSrc.includes('watchCollapsedTabPlacement'), 'PDP rechecks placement on resize/DOM');
+    assert(
+      /addEventListener\(\s*['"]scroll['"]\s*,\s*tabScrollHandler/.test(pdpSrc),
+      'PDP registers scroll listener for tab placement'
+    );
+    assert(pdpSrc.includes('bottomInset: 16'), 'placement uses CSS-matching bottom inset');
+    assert(pdpSrc.includes('clearance: 8'), 'placement keeps an 8px clearance around obstacles');
+    assert(pdpSrc.includes('input[type="submit"]'), 'CTA scan includes submit inputs');
+    assert(pdpSrc.includes('isPurchaseControlText'), 'CTA scan uses shared purchase-text helper');
+    assert(pdpSrc.includes('hostControlMatchText'), 'CTA scan joins child text with boundary spaces');
+    assert(pdpSrc.includes('requestAnimationFrame'), 'placement recomputes after layout');
+    assert(pdpSrc.includes('querySelectorAllDeep'), 'PDP obstacle scan pierces open shadow roots');
+    assert(pdpSrc.includes('queryHostAll'), 'PDP uses deep host query helper');
+    assert(pdpSrc.includes('iframe#launcher'), 'PDP treats Zendesk launcher as obstacle');
+    assert(pdpSrc.includes('pushCornerChat'), 'chat/help obstacles require fixed corner placement');
+    assert(pdpSrc.includes('elementIsFixedOrSticky'), 'chat launchers must be fixed/sticky');
+    assert(pdpSrc.includes('observePlacementRoots'), 'PDP observes open shadow roots for late ATC');
+    assert(pdpSrc.includes('startLateShadowRootScan'), 'PDP scans for late attachShadow on existing hosts');
+    assert(pdpSrc.includes('tabShadowScanTimer'), 'late shadow scan is cleaned up with placement watchers');
+    assert(pdpSrc.includes('full: true'), 'full shadow discovery is limited to initial/late scans');
+    assert(pdpSrc.includes('fromNodes'), 'mutation path only walks newly added hosts for shadow roots');
+    assert(
+      pdpSrc.includes('observePlacementRoots({ full: true })'),
+      'new shadow roots from the late scan trigger re-place'
+    );
+    assert(
+      !/placeCollapsedTab[\s\S]{0,200}observePlacementRoots\(\{\s*full:\s*true/.test(pdpSrc),
+      'placeCollapsedTab does not full-scan shadows on every scroll/resize'
+    );
+    assert(
+      /ticks\s*>\s*20\s*&&\s*ticks\s*%\s*4/.test(pdpSrc) && !/ticks\s*>\s*40/.test(pdpSrc),
+      'late attachShadow poll continues (throttled) for the whole watch, not a 20s cutoff'
+    );
+    assert(pdpSrc.includes('nodeLooksLikePlacementChrome'), 'shadow churn ignores non-CTA mutations');
+    assert(
+      pdpSrc.includes('nodeLooksLikePriceLeaf') && pdpSrc.includes('[class*="price" i]'),
+      'shadow mutation filter includes price leaves used as obstacles'
+    );
+    assert(
+      pdpSrc.includes('collectOpenShadowRootsFrom') &&
+        /shadowRoot\.querySelectorAll\('\*'\)/.test(pdpSrc),
+      'added-host walk discovers nested open shadow roots'
+    );
+    assert(
+      /function collectOpenShadowRootsFrom\([^)]*depth\s*=\s*0/.test(pdpSrc) &&
+        /depth\s*>\s*6/.test(pdpSrc) &&
+        /collectOpenShadowRootsFrom\(\s*nested\s*,\s*out\s*,\s*depth\s*\+\s*1\s*\)/.test(pdpSrc),
+      'collectOpenShadowRootsFrom depth-caps nested shadows at 6 (matches chrome predicate)'
+    );
+    assert(
+      pdpSrc.includes('newlyObserved') && pdpSrc.includes('newlyObserved > 0'),
+      'newly observed nested shadow roots trigger re-place (not discarded)'
+    );
+    assert(
+      pdpSrc.includes('rootLooksLikePlacementChrome') && pdpSrc.includes('el.shadowRoot'),
+      'placement chrome check pierces open shadow roots'
+    );
+    assert(
+      pdpSrc.includes('rootLooksLikePlacementChrome(hosts[i].shadowRoot, depth + 1)'),
+      'placement chrome check recurses nested open shadow roots'
+    );
+    assert(
+      !/function rootLooksLikePlacementChrome\([^)]*\)\s*\{[^}]*return false;\s*\}/.test(
+        pdpSrc.replace(/\s+/g, ' ')
+      ),
+      'rootLooksLikePlacementChrome is not a non-recursive stub'
+    );
+
+    // Regression: pre-existing host that attaches an open shadow root after watch starts.
+    // attachShadow emits no childList — discovery must come from the late scan / re-place path.
+    {
+      const seen = new WeakSet();
+      const discoverNew = (hosts) => {
+        const neu = [];
+        for (const el of hosts || []) {
+          if (el?.shadowRoot && !seen.has(el.shadowRoot)) neu.push(el.shadowRoot);
+        }
+        return neu;
+      };
+      const host = { id: 'shadow-host', shadowRoot: null };
+      assert(discoverNew([host]).length === 0, 'no shadow yet → nothing to observe');
+      const root = { host, querySelectorAll: () => [] };
+      host.shadowRoot = root;
+      const first = discoverNew([host]);
+      assert(first.length === 1 && first[0] === root, 'late attachShadow is discovered on next scan');
+      seen.add(root);
+      assert(discoverNew([host]).length === 0, 'already-observed root is not rediscovered');
+    }
+
+    // Purchase CTA text: nested spans / nbsp / bag (Beyond Hello style).
+    assert(typeof CSI.ui.hostControlMatchText === 'function', 'hostControlMatchText exported');
+    assert(CSI.ui.isPurchaseControlText('Add to Bag'), 'plain Add to Bag');
+    assert(CSI.ui.isPurchaseControlText('ADD TO BAG'), 'cased Add to Bag');
+    assert(CSI.ui.isPurchaseControlText('Add\u00a0to\u00a0Bag'), 'nbsp Add to Bag');
+    assert(
+      CSI.ui.isPurchaseControlText('  Add   to   Bag  — 3.5g '),
+      'nested/odd whitespace Add to Bag still matches'
+    );
+    assert(CSI.ui.isPurchaseControlText('Add to Cart'), 'Add to Cart still matches');
+    assert(!CSI.ui.isPurchaseControlText('Added to wishlist'), 'non-purchase copy is ignored');
+    // Split across element boundaries: textContent glues "Add to"+"Bag" → "Add toBag".
+    {
+      const splitEl = {
+        textContent: 'Add toBag',
+        childNodes: [
+          { nodeType: 1, textContent: 'Add to', childNodes: [] },
+          { nodeType: 1, textContent: 'Bag', childNodes: [] }
+        ]
+      };
+      const joined = CSI.ui.hostControlMatchText(splitEl);
+      assert(joined.includes('Add to') && joined.includes('Bag'), 'boundary join keeps both halves');
+      assert(/\badd\s+to\s+bag\b/i.test(joined) || CSI.ui.isPurchaseControlText(joined), 'Add to+Bag across elements matches');
+      assert(
+        !CSI.ui.isPurchaseControlText(splitEl.textContent),
+        'raw glued AddtoBag without boundary spaces would miss (documents the bug)'
+      );
+    }
+
+    // BH-like: Add to Bag near bottom-right of the 1280×800 viewport (+ chat launcher).
+    {
+      const bhViewport = { width: 1280, height: 800 };
+      const bhTabW = 264;
+      const bhTabH = 44;
+      const bhBrTop = bhViewport.height - bottomInset - bhTabH; // 740
+      // Live Flashbang @1280: button ≈ (986,693)-(1201,741); tab BR top ~740 → ~9×197 sliver.
+      const bhCta = {
+        left: 986,
+        top: 693,
+        right: 1201,
+        bottom: 741
+      };
+      const bhChat = {
+        left: 1185,
+        top: 721,
+        right: 1249,
+        bottom: 785
+      };
+      const brRect = {
+        left: bhViewport.width - margin - bhTabW,
+        top: bhBrTop,
+        right: bhViewport.width - margin,
+        bottom: bhViewport.height - bottomInset
+      };
+      assert(
+        CSI.ui.rectIntersectionArea(brRect, bhCta) > 0,
+        'BH fixture Add to Bag overlaps default bottom-right'
+      );
+      assert(
+        CSI.ui.rectIntersectionArea(brRect, bhChat) > 0,
+        'BH fixture chat launcher overlaps default bottom-right'
+      );
+      const bhPick = CSI.ui.pickCollapsedTabSlot({
+        tabW: bhTabW,
+        tabH: bhTabH,
+        viewport: bhViewport,
+        obstacles: [bhCta, bhChat],
+        margin,
+        bottomInset,
+        headerClear: 72,
+        clearance: 8
+      });
+      assert(bhPick.name === 'bottom-left', `BH near-BR Add to Bag falls back, got ${bhPick.name}`);
+      const bhPlaced = {
+        left: bhPick.left,
+        top: bhPick.top,
+        right: bhPick.left + bhTabW,
+        bottom: bhPick.top + bhTabH
+      };
+      assert(
+        CSI.ui.rectIntersectionArea(bhPlaced, CSI.ui.inflateRect(bhCta, 8)) === 0,
+        'BH fixture chosen slot clears Add to Bag with 8px clearance'
+      );
+      assert(
+        CSI.ui.rectIntersectionArea(bhPlaced, CSI.ui.inflateRect(bhChat, 8)) === 0,
+        'BH fixture chosen slot clears chat launcher'
+      );
+    }
+
+    // Deep query reaches a shadow-hosted Add to Bag (Beyond Hello #shadow-host shape).
+    {
+      const shadowBtn = {
+        matches: (sel) => sel === 'button' || String(sel).includes('button'),
+        tagName: 'BUTTON',
+        textContent: 'Add to Bag',
+        getAttribute: () => null
+      };
+      const shadowRoot = {
+        querySelectorAll: (sel) => (String(sel).includes('button') ? [shadowBtn] : [])
+      };
+      const host = {
+        shadowRoot,
+        querySelectorAll: () => [],
+        matches: () => false,
+        tagName: 'DIV',
+        id: 'shadow-host'
+      };
+      const fakeDoc = {
+        querySelectorAll: (sel) => {
+          if (sel === '*') return [host];
+          return [];
+        }
+      };
+      const found = CSI.querySelectorAllDeep('button', fakeDoc);
+      assert(found.includes(shadowBtn), 'deep query finds Add to Bag inside open shadow root');
+    }
+  }
+
+  const storageSrcPanel = fs.readFileSync(path.join(ext, 'lib/csi-storage.js'), 'utf8');
+  assert(
+    storageSrcPanel.includes("PDP_PANEL_EXPANDED: 'csi_pdp_panel_expanded'"),
+    'single boolean storage key for panel expand pref'
+  );
+  assert(storageSrcPanel.includes('loadPdpPanelExpanded'), 'storage load expand pref');
+  assert(storageSrcPanel.includes('savePdpPanelExpanded'), 'storage save expand pref');
+  assert(pdpSrc.includes('loadPdpPanelExpanded'), 'PDP reads expand preference');
+  assert(pdpSrc.includes('savePdpPanelExpanded'), 'PDP writes expand preference');
+  assert(pdpSrc.includes('panelExpanded'), 'PDP keeps in-memory expand state');
+  assert(pdpSrc.includes("aria-expanded', 'false'") || pdpSrc.includes('aria-expanded="false"') || pdpSrc.includes("aria-expanded\", \"false\""), 'collapsed tab sets aria-expanded false');
+  assert(pdpSrc.includes('renderCollapsedTab') && pdpSrc.includes('renderExpandedPanel'), 'PDP has collapsed and expanded painters');
+  assert(pdpSrc.includes('data-csi-pdp-tab'), 'collapsed tab marker');
+  assert(pdpSrc.includes('csi-pdp-collapse'), 'collapse control wired');
+  assert(pdpSrc.includes('max-width:min(360px, calc(100vw - 24px))'), 'collapsed tab may grow for chem lead');
+  assert(pdpSrc.includes('max-height:calc(100vh - 96px)'), 'expanded panel capped to viewport under top offset');
+  assert(pdpSrc.includes('panelDismissed'), 'close dismissal blocks remount after load');
+  assert(pdpSrc.includes('renderPanel(panelProduct)'), 'expand/collapse re-renders latest panelProduct');
+  assert(pdpSrc.includes('!panelProduct'), 'expand/collapse skips when panelProduct is cleared');
+  assert(pdpSrc.includes('focusReplacementToggle'), 'Show/Hide remount restores keyboard focus');
+  assert(pdpSrc.includes('shouldTransferToggleFocus'), 'Show/Hide re-checks focus after storage wait');
+  assert(
+    pdpSrc.includes('activeElementIsBodyOrGone') &&
+      pdpSrc.includes('shouldTransferToggleFocus(toggle, hadFocus)'),
+    'focus transfers when toggle had focus or remount dropped focus to body; not when user moved elsewhere'
+  );
+  assert(
+    (pdpSrc.match(/focusReplacementToggle\(transfer\)/g) || []).length >= 2,
+    'both Show and Hide paths restore focus on the replacement toggle'
+  );
+  assert(pdpSrc.includes('panelToggleHeldFocus'), 'loading→loaded remount checks whether the toggle held focus');
+  assert(
+    /function renderPanel\(product\)[\s\S]*?focusReplacementToggle\(restoreToggleFocus\)/.test(pdpSrc),
+    'renderPanel restores focus on the replacement toggle only when the removed toggle held focus'
+  );
+  // Loading → loaded must reuse panelExpanded; never force true on product paint.
+  const startPdpSrc = pdpSrc.slice(pdpSrc.indexOf('async function startPdp'), pdpSrc.indexOf('CSI.routes = CSI.routes'));
+  assert(startPdpSrc.includes("renderPanel({ status: 'loading' })"), 'start paints loading via renderPanel');
+  assert(startPdpSrc.includes('loadPdpPanelExpanded'), 'pref loaded before first paint');
+  assert(startPdpSrc.includes('panelDismissed = false'), 'startPdp clears close dismissal');
+  {
+    const loadThenIdx = startPdpSrc.indexOf('loadProfile()');
+    const catchIdx = startPdpSrc.indexOf('.catch', loadThenIdx);
+    const loadThenSrc =
+      loadThenIdx >= 0 && catchIdx > loadThenIdx ? startPdpSrc.slice(loadThenIdx, catchIdx) : '';
+    assert(loadThenSrc.includes('notePdpSavedObservation'), 'load fulfillment records saved observations');
+    assert(/if\s*\(\s*!active\s*\)\s*return;/.test(loadThenSrc), 'load fulfillment checks active only');
+    assert(
+      !/if\s*\([^)]*panelDismissed[^)]*\)\s*return/.test(loadThenSrc),
+      'saved observations are not gated on panelDismissed'
+    );
+  }
+  assert(!/panelExpanded\s*=\s*true/.test(startPdpSrc), 'startPdp never force-expands');
+  const renderPanelSrc = pdpSrc.slice(pdpSrc.indexOf('function renderPanel(product)'), pdpSrc.indexOf('function teardownPdp'));
+  assert(!/panelExpanded\s*=\s*true/.test(renderPanelSrc), 'renderPanel never auto-expands on load');
+  assert(renderPanelSrc.includes('panelExpanded'), 'renderPanel branches on remembered expand state');
+  assert(renderPanelSrc.includes('panelDismissed'), 'renderPanel skips after close');
+  const cssSrc = fs.readFileSync(path.join(ext, 'content.css'), 'utf8');
+  assert(cssSrc.includes('#csi-pdp-panel.csi-pdp-tab') || cssSrc.includes("[data-csi-pdp-tab='1']"), 'CSS styles collapsed tab');
+  assert(cssSrc.includes("data-csi-tab-slot='bottom-left'"), 'CSS supports bottom-left slot');
+  assert(cssSrc.includes("data-csi-tab-slot='top-right'"), 'CSS supports top-right slot');
+  assert(cssSrc.includes("data-csi-tab-slot='top-left'"), 'CSS supports top-left slot');
+  assert(cssSrc.includes('.csi-pdp-tab-lead'), 'CSS keeps lead untruncated');
+  assert(cssSrc.includes('.csi-pdp-tab-status'), 'CSS allows status ellipsis');
+  assert(cssSrc.includes('.csi-pdp-tab-terp'), 'CSS allows terpene ellipsis');
+  assert(cssSrc.includes('max-height: calc(100vh - 96px)'), 'CSS caps expanded height under top offset');
+  assert(pdpSrc.includes('mutationTouchesHostChrome') || pdpSrc.includes('childList: true'), 'mutation watch stays childList-scoped');
+  assert(!/characterData:\s*true/.test(pdpSrc), 'placement observer does not watch characterData');
+}
 
 // Compare tray terpene overlap (v1.3.8) — free, quiet empty/error, no brand or effects copy
 const COPY = CSI.ui.TERP_OVERLAP_COPY;

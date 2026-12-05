@@ -14,7 +14,9 @@
     CACHE_PREFIX: 'csi_pdp:',
     CATEGORY_MEDIANS: 'csi_category_medians',
     SOFT_UNLOCK_DISMISS: 'csi_soft_unlock_dismissed',
-    SAVED_WATCH: 'csi_saved_watch'
+    SAVED_WATCH: 'csi_saved_watch',
+    /** Boolean: true = PDP panel opens expanded. Default missing/false = collapsed. */
+    PDP_PANEL_EXPANDED: 'csi_pdp_panel_expanded'
   };
 
   const DEFAULT_TASTE = {
@@ -463,6 +465,16 @@
 
   async function saveSoftUnlockDismissed() {
     await storageSetBestEffort({ [KEYS.SOFT_UNLOCK_DISMISS]: true });
+  }
+
+  /** PDP floating panel preference. Missing key → collapsed (false). */
+  async function loadPdpPanelExpanded() {
+    const data = await storageGet([KEYS.PDP_PANEL_EXPANDED]);
+    return data[KEYS.PDP_PANEL_EXPANDED] === true;
+  }
+
+  async function savePdpPanelExpanded(expanded) {
+    await storageSetBestEffort({ [KEYS.PDP_PANEL_EXPANDED]: !!expanded });
   }
 
   function normalizeStoredOrOff(raw) {
@@ -1102,6 +1114,8 @@
     saveCategoryMedians,
     loadSoftUnlockDismissed,
     saveSoftUnlockDismissed,
+    loadPdpPanelExpanded,
+    savePdpPanelExpanded,
     loadTasteProfile,
     loadTasteProfileStrict,
     peekTasteProfile,

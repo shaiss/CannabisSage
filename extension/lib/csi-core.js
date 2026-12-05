@@ -390,17 +390,15 @@
       ['THCA', cannabinoids.THCA],
       ['THCA', cannabinoids.thca]
     ];
-    // Prefer any listed mg over a bare % total (potency totals must not shadow THCA/THC mg).
-    let firstPct = null;
     for (const [label, raw] of candidates) {
       const pot = parsePotency(raw);
       if (!pot || !(pot.value > 0)) continue;
       if (pot.unit === 'mg') {
         return { label, unit: 'mg', mg: pot.value, percent: null };
       }
-      if (!firstPct) firstPct = { label, unit: 'percent', percent: pot.value, mg: null };
+      return { label, unit: 'percent', percent: pot.value, mg: null };
     }
-    return firstPct;
+    return null;
   }
 
   /**
@@ -479,27 +477,26 @@
       CBG: productObj.cbg ?? potency.cbg ?? productObj.potency_cbg ?? productObj.bt_potency_cbg,
       CBC: productObj.cbc ?? potency.cbc ?? productObj.potency_cbc ?? productObj.bt_potency_cbc
     };
+    const familyHasMg = (keys) =>
+      keys.some((k) => {
+        const pot = cannabinoids[k] != null ? parsePotency(cannabinoids[k]) : null;
+        return pot && pot.unit === 'mg';
+      });
+    const listedThcFamilyMg = familyHasMg(['THC', 'THCA']);
+    const listedCbdFamilyMg = familyHasMg(['CBD', 'CBDA']);
+
     Object.entries(cannabinoidFields).forEach(([key, value]) => {
       if (value === undefined || value === null || Number.isNaN(value)) return;
-      // Keep explicit mg from the bridge/adapter — bare potency numbers are % and must not replace them.
-      const existing = cannabinoids[key];
-      if (existing != null) {
-        const pot = parsePotency(existing);
-        if (pot && pot.unit === 'mg') return;
-      }
+      // Keep bridge/adapter listed values (mg or %) — do not let bare potency overwrite them.
+      if (cannabinoids[key] != null) return;
+      // Do not invent a sibling THC/CBD % that would outrank an existing mg listing.
+      if (listedThcFamilyMg && (key === 'THC' || key === 'THCA')) return;
+      if (listedCbdFamilyMg && (key === 'CBD' || key === 'CBDA')) return;
       cannabinoids[key] = value;
     });
 
     const totalTHC = productObj.totalTHC ?? productObj.total_thc ?? potency.totalTHC ?? potency.total_thc ?? productObj.usable_thc;
     const totalCBD = productObj.totalCBD ?? productObj.total_cbd ?? potency.totalCBD ?? potency.total_cbd ?? productObj.usable_cbd;
-    const existingThcPot = cannabinoids.THC != null ? parsePotency(cannabinoids.THC) : null;
-    const existingThcaPot = cannabinoids.THCA != null ? parsePotency(cannabinoids.THCA) : null;
-    const existingCbdPot = cannabinoids.CBD != null ? parsePotency(cannabinoids.CBD) : null;
-    const existingCbdaPot = cannabinoids.CBDA != null ? parsePotency(cannabinoids.CBDA) : null;
-    const listedThcFamilyMg =
-      (existingThcPot && existingThcPot.unit === 'mg') || (existingThcaPot && existingThcaPot.unit === 'mg');
-    const listedCbdFamilyMg =
-      (existingCbdPot && existingCbdPot.unit === 'mg') || (existingCbdaPot && existingCbdaPot.unit === 'mg');
     if (totalTHC != null && !Number.isNaN(totalTHC) && !listedThcFamilyMg) {
       cannabinoids.totalTHC = totalTHC;
     }

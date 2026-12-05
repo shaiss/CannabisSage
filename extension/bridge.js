@@ -170,7 +170,7 @@
     return n == null ? null : `${n}mg`;
   }
 
-  /** Keep totals/terps; drop bare % keys that would overwrite listed mg in extractProductData. */
+  /** Keep totals/terps; drop bare keys that would overwrite host-listed cannabinoids. */
   function sunnysidePotencyForExtract(potency, cannabinoids) {
     if (!potency || typeof potency !== 'object' || Array.isArray(potency)) return undefined;
     const out = { ...potency };
@@ -184,7 +184,8 @@
       ['cbg', 'CBG'],
       ['cbc', 'CBC']
     ].forEach(([low, up]) => {
-      if (isMg(cannabinoids[up])) delete out[low];
+      // Host already listed this cannabinoid (mg or %) — do not forward a competing bare value.
+      if (cannabinoids[up] != null) delete out[low];
     });
     if (isMg(cannabinoids.THC) || isMg(cannabinoids.THCA)) {
       delete out.totalTHC;

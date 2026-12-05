@@ -1243,9 +1243,16 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
   );
   assert(syBridgeMg.cannabinoids?.THC === '100mg', `sy bridge host mg wins, got ${syBridgeMg.cannabinoids?.THC}`);
   assert(syBridgeMg.potency?.terps === 0.4, 'sy bridge keeps potency terps');
-  assert(syBridgeMg.potency?.thc == null, 'sy bridge drops bare thc % when host listed mg');
+  assert(syBridgeMg.potency?.thc == null, 'sy bridge drops bare thc when host listed THC');
   assert(syBridgeMg.potency?.totalTHC == null, 'sy bridge drops totalTHC % when host listed mg');
   assert(syBridgeMg.price === 25, `sy bridge price ${syBridgeMg.price}`);
+  const syBridgeHostPct = syBridgeFns.summarizeSunnyside(
+    { id: 2, name: 'Blue Dream', potency: { thc: 20.1, terps: 1.2 }, price: '$45.00' },
+    { textContent: 'Blue Dream THC: 25.5% 3.5g $45.00', querySelector: () => null }
+  );
+  assert(syBridgeHostPct.cannabinoids?.THC === 25.5, 'sy bridge host % wins');
+  assert(syBridgeHostPct.potency?.thc == null, 'sy bridge drops bare thc when host listed %');
+  assert(syBridgeHostPct.potency?.terps === 1.2, 'sy bridge keeps terps when host listed %');
   const syExtracted = CSI.extractProductData(
     {
       id: syBridgeMg.id,
@@ -1261,15 +1268,25 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
     'listed cannabinoid accepts comma-grouped mg'
   );
   const syThcaMg = CSI.extractProductData(
-    { cannabinoids: { THCA: '100mg' }, potency: { totalTHC: 0.17 } },
+    { cannabinoids: { THCA: '100mg' }, potency: { totalTHC: 0.17, thc: 0.2 } },
     'https://www.sunnyside.shop/product/thca-mg'
   );
   assert(syThcaMg.cannabinoids?.THCA === '100mg', 'THCA mg preserved');
   assert(syThcaMg.cannabinoids?.totalTHC == null, 'bare totalTHC % not added over THCA mg');
+  assert(syThcaMg.cannabinoids?.THC == null, 'bare potency thc not added when only THCA mg listed');
+  const syHostPct = CSI.extractProductData(
+    { cannabinoids: { THC: 25.5 }, potency: { thc: 20.1 } },
+    'https://www.sunnyside.shop/product/flower-host-pct'
+  );
+  assert(syHostPct.cannabinoids?.THC === 25.5, 'host-listed % not overwritten by potency');
   assert(
-    CSI.readListedThcDisplay({ totalTHC: 0.17, THCA: '100mg' })?.unit === 'mg' &&
-      CSI.readListedThcDisplay({ totalTHC: 0.17, THCA: '100mg' })?.mg === 100,
-    'listed display prefers THCA mg over bare totalTHC %'
+    CSI.readListedThcDisplay({ THC: 25.5, THCA: '100mg' })?.unit === 'percent' &&
+      CSI.readListedThcDisplay({ THC: 25.5, THCA: '100mg' })?.percent === 25.5,
+    'listed display keeps earlier THC % ahead of later THCA mg'
+  );
+  assert(
+    CSI.readListedThcDisplay({ THCA: '100mg' })?.unit === 'mg',
+    'listed display shows THCA mg when it is the only listing'
   );
 
   // Percent flower regression — still % on card + PDP

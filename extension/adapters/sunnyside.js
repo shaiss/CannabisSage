@@ -145,16 +145,16 @@
    * the bridge value is left alone. Cut before related-products sections.
    */
   function primaryProductChemText(doc) {
-    const titleEl =
+    let titleEl =
       doc.querySelector?.('h1') ||
       doc.querySelector?.(
         '[data-cy*="ProductName"], [data-cy*="product-title"], [data-testid*="product-name"], [data-testid*="product-title"]'
       ) ||
       null;
-    const title =
-      String(titleEl?.textContent || '').trim() ||
-      doc.title?.split('|')[0]?.trim() ||
-      '';
+    const titleFromEl = String(titleEl?.textContent || '').trim();
+    // Empty first h1 / product-name: same path as when there is no title element.
+    if (titleEl && !titleFromEl) titleEl = null;
+    const title = titleFromEl || doc.title?.split('|')[0]?.trim() || '';
     const full = String(doc.body?.textContent || '');
     let scoped = '';
 

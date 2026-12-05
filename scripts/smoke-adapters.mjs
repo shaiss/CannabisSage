@@ -24,21 +24,29 @@ class FakeDOMParser {
   parseFromString(html) {
     const src = String(html || '');
     const bodyText = src.replace(/<[^>]+>/g, ' ');
+    const titleTag = src.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
+    const docTitle = titleTag ? titleTag[1].replace(/<[^>]+>/g, '').trim() : '';
     const h1m = src.match(/<h1\b[^>]*>([\s\S]*?)<\/h1>/i);
+    const h1Present = !!h1m;
     const h1Text = h1m ? h1m[1].replace(/<[^>]+>/g, '').trim() : '';
     // Chem scope starts at the h1 markup so earlier recommendations cannot win.
     let chemScope = bodyText;
-    if (h1m) {
+    if (h1m && h1Text) {
       const h1At = src.toLowerCase().indexOf('<h1');
       const fromH1 = h1At >= 0 ? src.slice(h1At) : src;
       chemScope = fromH1.replace(/<[^>]+>/g, ' ');
     }
-    const h1El = h1Text
-      ? { textContent: h1Text, contains: () => false, _chemScopeText: chemScope }
+    // Keep an empty h1 element when present so empty-heading fallback is testable.
+    const h1El = h1Present
+      ? {
+          textContent: h1Text,
+          contains: () => false,
+          ...(h1Text ? { _chemScopeText: chemScope } : {})
+        }
       : null;
     return {
       body: { textContent: bodyText, innerText: bodyText },
-      title: '',
+      title: docTitle,
       createTreeWalker: undefined,
       querySelector: (sel) => {
         const s = String(sel || '');
@@ -1360,6 +1368,18 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
   assert(
     syTitlelessMerged.THC === 25.5,
     `title-less page keeps bridge 25.5, got ${syTitlelessMerged.THC}`
+  );
+  // Empty first h1: fall back like no h1 (doc.title word-bound match)
+  const syEmptyH1 = CSI.adapters.sunnyside.parseProductHtml(
+    `<html><head><title>Blue Dream | Shop</title></head><body>
+      <h1></h1>
+      <p>Blue Dream THC: 25.5% 3.5g $45.00</p>
+    </body></html>`,
+    'https://www.sunnyside.shop/product/flower-empty-h1'
+  );
+  assert(
+    syEmptyH1.cannabinoids?.THC === '25.5%',
+    `empty first h1 falls back to title match, got ${syEmptyH1.cannabinoids?.THC}`
   );
 
   // Bridge host-text mg wins over bare React weight-% numbers

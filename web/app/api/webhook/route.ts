@@ -1,12 +1,20 @@
 import { NextRequest, NextResponse } from 'next/server';
 import type Stripe from 'stripe';
-import { getStripe } from '@/lib/stripe';
+import { getStripe, objectAllowed } from '@/lib/stripe';
 import { ensureLicenseForSubscription, syncSubscription } from '@/lib/fulfillment';
+import { BillingUnavailableError } from '@/lib/billing-mode';
 
 export const runtime = 'nodejs';
 
 export async function POST(req: NextRequest) {
-  const stripe = getStripe();
+  let stripe: Stripe;
+  try {
+    stripe = getStripe();
+  } catch (err) {
+    // Environment/key mismatch: acknowledge and ignore.
+    if (err instanceof BillingUnavailableError) return NextResponse.json({ received: true });
+    throw err;
+  }
   const secret = process.env.STRIPE_WEBHOOK_SECRET;
   const body = await req.text();
   const signature = req.headers.get('stripe-signature') || '';
@@ -20,6 +28,11 @@ export async function POST(req: NextRequest) {
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Invalid signature';
     return NextResponse.json({ error: message }, { status: 400 });
+  }
+
+  // Out-of-mode event (live in production, test only outside it): acknowledge, ignore.
+  if (!objectAllowed(event, 'webhook-event')) {
+    return NextResponse.json({ received: true });
   }
 
   // Log event type only — never dump secrets, signatures, or full payloads.

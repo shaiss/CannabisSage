@@ -1,7 +1,14 @@
 import { randomBytes } from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { allowDevFileStore, ensureLicenseSchema, getSql, hasDatabaseUrl } from './db';
+import {
+  allowDevFileStore,
+  ensureLicenseSchema,
+  getSql,
+  hasDatabaseUrl,
+  hasSourceColumn
+} from './db';
+import { LICENSE_SOURCES, type LicenseSource } from './billing-mode';
 
 export type LicenseRecord = {
   licenseKey: string;
@@ -10,6 +17,11 @@ export type LicenseRecord = {
   stripeCustomerId: string | null;
   stripeSubscriptionId: string | null;
   currentPeriodEnd: string | null;
+  /**
+   * Where the row came from (comp | live | test). null = unknown: the optional
+   * column is absent or the row predates it.
+   */
+  source: LicenseSource | null;
   createdAt: string;
   updatedAt: string;
 };
@@ -21,6 +33,8 @@ type LicenseRow = {
   stripe_customer_id: string | null;
   stripe_subscription_id: string | null;
   current_period_end: string | Date | null;
+  /** Present only when the optional source column exists. */
+  source?: string | null;
   created_at: string | Date;
   updated_at: string | Date;
 };
@@ -56,6 +70,12 @@ function toIso(value: string | Date | null | undefined): string | null {
   return Number.isNaN(d.getTime()) ? String(value) : d.toISOString();
 }
 
+function asSource(v: unknown): LicenseSource | null {
+  return typeof v === 'string' && (LICENSE_SOURCES as readonly string[]).includes(v)
+    ? (v as LicenseSource)
+    : null;
+}
+
 function rowToRecord(row: LicenseRow): LicenseRecord {
   return {
     licenseKey: row.license_key,
@@ -64,6 +84,7 @@ function rowToRecord(row: LicenseRow): LicenseRecord {
     stripeCustomerId: row.stripe_customer_id,
     stripeSubscriptionId: row.stripe_subscription_id,
     currentPeriodEnd: toIso(row.current_period_end),
+    source: asSource(row.source),
     createdAt: toIso(row.created_at) || new Date().toISOString(),
     updatedAt: toIso(row.updated_at) || new Date().toISOString()
   };
@@ -84,14 +105,56 @@ function assertStoreAvailable(): void {
   );
 }
 
-async function upsertLicenseDb(
-  partial: Omit<LicenseRecord, 'createdAt' | 'updatedAt'> & { createdAt?: string }
-): Promise<LicenseRecord> {
+export type UpsertLicenseInput = Omit<LicenseRecord, 'createdAt' | 'updatedAt' | 'source'> & {
+  createdAt?: string;
+  /** Row provenance; omit/null when unknown. Comp rows are never overwritten by a sync. */
+  source?: LicenseSource | null;
+};
+
+async function upsertLicenseDb(partial: UpsertLicenseInput): Promise<LicenseRecord> {
   await ensureLicenseSchema();
   const db = getSql();
   const now = new Date().toISOString();
   const licenseKey = partial.licenseKey.trim().toUpperCase();
-  const rows = (await db`
+  const source = asSource(partial.source);
+  // The source column is optional (additive migration 002, applied manually).
+  // Without it the insert is unchanged and rows are classified at read time.
+  const withSource = await hasSourceColumn();
+  const rows = (
+    withSource
+      ? await db`
+    INSERT INTO licenses (
+      license_key,
+      email,
+      stripe_customer_id,
+      stripe_subscription_id,
+      status,
+      current_period_end,
+      source,
+      created_at,
+      updated_at
+    ) VALUES (
+      ${licenseKey},
+      ${partial.email},
+      ${partial.stripeCustomerId},
+      ${partial.stripeSubscriptionId},
+      ${partial.status},
+      ${partial.currentPeriodEnd},
+      ${source},
+      ${partial.createdAt || now},
+      ${now}
+    )
+    ON CONFLICT (license_key) DO UPDATE SET
+      email = COALESCE(EXCLUDED.email, licenses.email),
+      stripe_customer_id = COALESCE(EXCLUDED.stripe_customer_id, licenses.stripe_customer_id),
+      stripe_subscription_id = COALESCE(EXCLUDED.stripe_subscription_id, licenses.stripe_subscription_id),
+      status = EXCLUDED.status,
+      current_period_end = EXCLUDED.current_period_end,
+      source = CASE WHEN licenses.source = 'comp' THEN 'comp' ELSE COALESCE(EXCLUDED.source, licenses.source) END,
+      updated_at = EXCLUDED.updated_at
+    RETURNING *
+  `
+      : await db`
     INSERT INTO licenses (
       license_key,
       email,
@@ -118,22 +181,16 @@ async function upsertLicenseDb(
       status = EXCLUDED.status,
       current_period_end = EXCLUDED.current_period_end,
       updated_at = EXCLUDED.updated_at
-    RETURNING
-      license_key,
-      status,
-      email,
-      stripe_customer_id,
-      stripe_subscription_id,
-      current_period_end,
-      created_at,
-      updated_at
-  `) as LicenseRow[];
-  return rowToRecord(rows[0]);
+    RETURNING *
+  `
+  ) as LicenseRow[];
+  const record = rowToRecord(rows[0]);
+  // The caller's value came from a guard-approved object in this request, so it
+  // is authoritative even when the column is absent and nothing was persisted.
+  return source === null || record.source === 'comp' ? record : { ...record, source: record.source ?? source };
 }
 
-function upsertLicenseFile(
-  partial: Omit<LicenseRecord, 'createdAt' | 'updatedAt'> & { createdAt?: string }
-): LicenseRecord {
+function upsertLicenseFile(partial: UpsertLicenseInput): LicenseRecord {
   const all = readAllFile();
   const existing = all[partial.licenseKey];
   const now = new Date().toISOString();
@@ -144,6 +201,10 @@ function upsertLicenseFile(
     stripeCustomerId: partial.stripeCustomerId,
     stripeSubscriptionId: partial.stripeSubscriptionId,
     currentPeriodEnd: partial.currentPeriodEnd,
+    source:
+      asSource(existing?.source) === 'comp'
+        ? 'comp'
+        : (asSource(partial.source) ?? asSource(existing?.source)),
     createdAt: existing?.createdAt || partial.createdAt || now,
     updatedAt: now
   };
@@ -153,9 +214,7 @@ function upsertLicenseFile(
 }
 
 /** Sole license upsert used by webhook / activate / validate / fulfillment. */
-export async function upsertLicense(
-  partial: Omit<LicenseRecord, 'createdAt' | 'updatedAt'> & { createdAt?: string }
-): Promise<LicenseRecord> {
+export async function upsertLicense(partial: UpsertLicenseInput): Promise<LicenseRecord> {
   assertStoreAvailable();
   const licenseKey = String(partial.licenseKey || '').trim().toUpperCase();
   const payload = { ...partial, licenseKey };
@@ -169,16 +228,7 @@ async function getLicenseDb(licenseKey: string): Promise<LicenseRecord | null> {
   await ensureLicenseSchema();
   const db = getSql();
   const rows = (await db`
-    SELECT
-      license_key,
-      status,
-      email,
-      stripe_customer_id,
-      stripe_subscription_id,
-      current_period_end,
-      created_at,
-      updated_at
-    FROM licenses
+    SELECT * FROM licenses
     WHERE license_key = ${licenseKey}
     LIMIT 1
   `) as LicenseRow[];
@@ -204,16 +254,7 @@ async function findBySubscriptionIdDb(subscriptionId: string): Promise<LicenseRe
   await ensureLicenseSchema();
   const db = getSql();
   const rows = (await db`
-    SELECT
-      license_key,
-      status,
-      email,
-      stripe_customer_id,
-      stripe_subscription_id,
-      current_period_end,
-      created_at,
-      updated_at
-    FROM licenses
+    SELECT * FROM licenses
     WHERE stripe_subscription_id = ${subscriptionId}
     LIMIT 1
   `) as LicenseRow[];

@@ -31,7 +31,7 @@ function SuccessInner() {
 
   return (
     <main className="panel">
-      <h1>You’re subscribed</h1>
+      <h1>{licenseKey ? 'You’re subscribed' : 'License lookup'}</h1>
       <p className="muted">
         Copy your license key and paste it into the CannabisSage extension popup → Activate license.
         Payments were handled on Stripe Checkout — nothing was entered in the extension.

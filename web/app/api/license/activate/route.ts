@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getLicense, toEntitlementResponse, upsertLicense, generateLicenseKey } from '@/lib/licenses';
-import { lookupLicenseViaStripe } from '@/lib/fulfillment';
+import { lookupLicenseViaStripe, requireEntitledRecord } from '@/lib/fulfillment';
+import { testBillingEnabled } from '@/lib/billing-mode';
 
 export async function POST(req: NextRequest) {
   try {
@@ -9,8 +10,14 @@ export async function POST(req: NextRequest) {
       .trim()
       .toUpperCase();
 
-    // Dev mock: create a 1-year active license without Stripe
-    if (!licenseKey && process.env.ALLOW_DEV_MOCK === '1' && body.mock === true) {
+    // Dev mock: create a 1-year active license without Stripe.
+    // Closed in production regardless of flags; elsewhere needs both explicit flags.
+    if (
+      !licenseKey &&
+      process.env.ALLOW_DEV_MOCK === '1' &&
+      testBillingEnabled() &&
+      body.mock === true
+    ) {
       licenseKey = generateLicenseKey();
       const end = new Date();
       end.setFullYear(end.getFullYear() + 1);
@@ -20,7 +27,8 @@ export async function POST(req: NextRequest) {
         email: body.email || 'dev@example.com',
         stripeCustomerId: null,
         stripeSubscriptionId: null,
-        currentPeriodEnd: end.toISOString()
+        currentPeriodEnd: end.toISOString(),
+        source: 'test'
       });
       return NextResponse.json({
         ...toEntitlementResponse(record),
@@ -41,6 +49,8 @@ export async function POST(req: NextRequest) {
       const fromStripe = await lookupLicenseViaStripe(licenseKey);
       if (fromStripe) record = fromStripe;
     }
+    // Only records entitled in this environment can activate (otherwise: same as not found).
+    record = await requireEntitledRecord(record, 'activate');
 
     const response = toEntitlementResponse(record);
     if (!response.ok) {

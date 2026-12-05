@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getStripe, siteUrl } from '@/lib/stripe';
+import { BillingUnavailableError } from '@/lib/billing-mode';
 import { getLicense } from '@/lib/licenses';
-import { lookupLicenseViaStripe } from '@/lib/fulfillment';
+import { lookupLicenseViaStripe, requireEntitledRecord } from '@/lib/fulfillment';
 
 export async function POST(req: NextRequest) {
   try {
@@ -13,12 +14,11 @@ export async function POST(req: NextRequest) {
     if (licenseKey && !record) {
       record = await lookupLicenseViaStripe(licenseKey);
     }
-    const customerId = record?.stripeCustomerId || body.customerId;
+    record = await requireEntitledRecord(record, 'portal');
+    // The customer comes only from an entitled license record, never from the request body.
+    const customerId = record?.stripeCustomerId;
     if (!customerId) {
-      return NextResponse.json(
-        { error: 'Activate a license first, or pass a Stripe customer id.' },
-        { status: 400 }
-      );
+      return NextResponse.json({ error: 'Activate a license first.' }, { status: 400 });
     }
 
     const stripe = getStripe();
@@ -28,6 +28,9 @@ export async function POST(req: NextRequest) {
     });
     return NextResponse.json({ url: portal.url });
   } catch (err) {
+    if (err instanceof BillingUnavailableError) {
+      return NextResponse.json({ error: 'Not available' }, { status: 503 });
+    }
     const message = err instanceof Error ? err.message : 'Portal session failed';
     return NextResponse.json({ error: message }, { status: 500 });
   }

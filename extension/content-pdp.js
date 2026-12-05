@@ -398,12 +398,22 @@
 
     document.querySelectorAll('h1').forEach(pushEl);
 
-    // textContent (not innerText) avoids forced layout while scanning.
-    document.querySelectorAll('button, a, [role="button"]').forEach((el) => {
-      const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
-      if (text.length > 64) return;
-      if (/add\s+to\s+(cart|bag)/i.test(text)) pushEl(el);
-    });
+    // Purchase CTAs: buttons/links/role=button/submit — nested spans OK; match
+    // normalized textContent / aria-label / value / title (covers Add to Bag).
+    const matchPurchase = CSI.ui?.isPurchaseControlText
+      ? (raw) => CSI.ui.isPurchaseControlText(raw)
+      : (raw) => /\badd\s+to\s+(cart|bag)\b/i.test(String(raw || ''));
+    document
+      .querySelectorAll('button, a, [role="button"], input[type="submit"], input[type="button"]')
+      .forEach((el) => {
+        const bits = [
+          el.textContent || '',
+          el.getAttribute?.('aria-label') || '',
+          el.getAttribute?.('title') || '',
+          el.value || ''
+        ];
+        if (bits.some((bit) => matchPurchase(bit))) pushEl(el);
+      });
 
     // Compact price leaves ($12 / $12.00). Cap accepted visible rects only.
     let priceHits = 0;
@@ -424,19 +434,28 @@
 
   function placeCollapsedTab(panel) {
     if (!panel || !panel.isConnected || !CSI.ui?.pickCollapsedTabSlot) return;
-    const box = panel.getBoundingClientRect();
-    const tabW = Math.max(Math.ceil(box.width) || 0, 200);
-    const tabH = Math.max(Math.ceil(box.height) || 0, 40);
-    const slot = CSI.ui.pickCollapsedTabSlot({
-      tabW,
-      tabH,
-      viewport: { width: window.innerWidth, height: window.innerHeight },
-      obstacles: collectHostObstacleRects(),
-      margin: 12,
-      bottomInset: 16,
-      headerClear: 72
-    });
-    if (slot && slot.name) panel.setAttribute('data-csi-tab-slot', slot.name);
+    const applyOnce = () => {
+      if (!panel.isConnected) return;
+      const box = panel.getBoundingClientRect();
+      const tabW = Math.max(Math.ceil(box.width) || 0, 200);
+      const tabH = Math.max(Math.ceil(box.height) || 0, 40);
+      const slot = CSI.ui.pickCollapsedTabSlot({
+        tabW,
+        tabH,
+        viewport: { width: window.innerWidth, height: window.innerHeight },
+        obstacles: collectHostObstacleRects(),
+        margin: 12,
+        bottomInset: 16,
+        headerClear: 72,
+        clearance: 8
+      });
+      if (slot && slot.name) panel.setAttribute('data-csi-tab-slot', slot.name);
+    };
+    applyOnce();
+    // Recompute after layout so the measured tab size matches the painted slot.
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => applyOnce());
+    }
   }
 
   function scheduleCollapsedTabPlacement(panel, delayMs = 120) {

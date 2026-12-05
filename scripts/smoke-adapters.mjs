@@ -1958,7 +1958,68 @@ assert(pdpSrc.includes('clearPdpBuyboxChemInject'), 'PDP still refuses buy-colum
     assert(pdpSrc.includes('watchCollapsedTabPlacement'), 'PDP rechecks placement on resize/DOM');
     assert(pdpSrc.includes("scroll', tabScrollHandler") || pdpSrc.includes('tabScrollHandler'), 'PDP rechecks on scroll');
     assert(pdpSrc.includes('bottomInset: 16'), 'placement uses CSS-matching bottom inset');
-    assert(pdpSrc.includes('add to') || pdpSrc.includes('add\\s+to'), 'obstacle scan matches add to cart/bag');
+    assert(pdpSrc.includes('clearance: 8'), 'placement keeps an 8px clearance around obstacles');
+    assert(pdpSrc.includes('input[type="submit"]'), 'CTA scan includes submit inputs');
+    assert(pdpSrc.includes('isPurchaseControlText'), 'CTA scan uses shared purchase-text helper');
+    assert(pdpSrc.includes('requestAnimationFrame'), 'placement recomputes after layout');
+
+    // Purchase CTA text: nested spans / nbsp / bag (Beyond Hello style).
+    assert(CSI.ui.isPurchaseControlText('Add to Bag'), 'plain Add to Bag');
+    assert(CSI.ui.isPurchaseControlText('ADD TO BAG'), 'cased Add to Bag');
+    assert(CSI.ui.isPurchaseControlText('Add\u00a0to\u00a0Bag'), 'nbsp Add to Bag');
+    assert(
+      CSI.ui.isPurchaseControlText('  Add   to   Bag  — 3.5g '),
+      'nested/odd whitespace Add to Bag still matches'
+    );
+    assert(CSI.ui.isPurchaseControlText('Add to Cart'), 'Add to Cart still matches');
+    assert(!CSI.ui.isPurchaseControlText('Added to wishlist'), 'non-purchase copy is ignored');
+
+    // BH-like: Add to Bag CTA sits just above the default bottom-right tab (≈9px sliver).
+    {
+      const bhViewport = { width: 1280, height: 800 };
+      const bhTabW = 320;
+      const bhTabH = 44;
+      const bhBrTop = bhViewport.height - bottomInset - bhTabH; // 740
+      const bhCta = {
+        left: 1040,
+        top: bhBrTop - 8,
+        right: 1240,
+        bottom: bhBrTop + 9 // overlaps tab top by ~9px (live: 196.7×9.2 sliver)
+      };
+      assert(
+        CSI.ui.rectIntersectionArea(
+          {
+            left: bhViewport.width - margin - bhTabW,
+            top: bhBrTop,
+            right: bhViewport.width - margin,
+            bottom: bhViewport.height - bottomInset
+          },
+          bhCta
+        ) > 0,
+        'BH fixture CTA overlaps default bottom-right without clearance'
+      );
+      const bhPick = CSI.ui.pickCollapsedTabSlot({
+        tabW: bhTabW,
+        tabH: bhTabH,
+        viewport: bhViewport,
+        obstacles: [bhCta],
+        margin,
+        bottomInset,
+        headerClear: 72,
+        clearance: 8
+      });
+      assert(bhPick.name === 'bottom-left', `BH near-miss CTA moves tab, got ${bhPick.name}`);
+      const bhPlaced = {
+        left: bhPick.left,
+        top: bhPick.top,
+        right: bhPick.left + bhTabW,
+        bottom: bhPick.top + bhTabH
+      };
+      assert(
+        CSI.ui.rectIntersectionArea(bhPlaced, CSI.ui.inflateRect(bhCta, 8)) === 0,
+        'BH fixture chosen slot clears CTA with 8px clearance'
+      );
+    }
   }
 
   const storageSrcPanel = fs.readFileSync(path.join(ext, 'lib/csi-storage.js'), 'utf8');

@@ -240,11 +240,41 @@
     return w * h;
   }
 
+  /** Normalize host control labels (nbsp / thin spaces → space). */
+  function normalizeHostControlText(raw) {
+    return String(raw || '')
+      .replace(/[\u00a0\u202f\u2007\u2009\u200a\u200b]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  /**
+   * Purchase CTA text match for placement obstacles.
+   * Accepts Add to Cart / Add to Bag (any casing) after whitespace normalization.
+   */
+  function isPurchaseControlText(raw) {
+    const text = normalizeHostControlText(raw);
+    if (!text || text.length > 160) return false;
+    return /\badd\s+to\s+(cart|bag)\b/i.test(text);
+  }
+
+  function inflateRect(rect, pad) {
+    const p = Math.max(0, Number(pad) || 0);
+    if (!rect || !p) return rect;
+    return {
+      left: rect.left - p,
+      top: rect.top - p,
+      right: rect.right + p,
+      bottom: rect.bottom + p
+    };
+  }
+
   /**
    * Pick a collapsed-tab corner that clears host title / ATC / price rects.
    * Tries bottom-right, bottom-left, top-right, then top-left (below headerClear).
    * Prefers zero overlap; otherwise the slot with the smallest overlap area.
    * bottomInset must match rendered CSS bottom (16px); margin is the side inset (12px).
+   * clearance pads obstacles so a near-miss sliver still forces a move.
    */
   function pickCollapsedTabSlot({
     tabW,
@@ -253,7 +283,8 @@
     obstacles = [],
     margin = 12,
     bottomInset = 16,
-    headerClear = 72
+    headerClear = 72,
+    clearance = 8
   } = {}) {
     const vw = Math.max(0, Number(viewport && viewport.width) || 0);
     const vh = Math.max(0, Number(viewport && viewport.height) || 0);
@@ -261,7 +292,9 @@
     const h = Math.max(1, Number(tabH) || 1);
     const m = Math.max(0, Number(margin) || 0);
     const b = Math.max(0, Number(bottomInset) || 0);
+    const pad = Math.max(0, Number(clearance) || 0);
     const topClear = Math.max(0, Number(headerClear) || 0);
+    const padded = (obstacles || []).map((o) => inflateRect(o, pad)).filter(Boolean);
     const slots = [
       { name: 'bottom-right', left: vw - m - w, top: vh - b - h },
       { name: 'bottom-left', left: m, top: vh - b - h },
@@ -276,7 +309,7 @@
         right: slot.left + w,
         bottom: slot.top + h
       };
-      const overlap = (obstacles || []).reduce((sum, o) => sum + rectIntersectionArea(cand, o), 0);
+      const overlap = padded.reduce((sum, o) => sum + rectIntersectionArea(cand, o), 0);
       if (overlap === 0) return { name: slot.name, left: slot.left, top: slot.top, overlap: 0 };
       if (!best || overlap < best.overlap) {
         best = { name: slot.name, left: slot.left, top: slot.top, overlap };
@@ -1379,6 +1412,9 @@
     buildPdpPanelPeekParts,
     buildPdpCollapsedTab,
     rectIntersectionArea,
+    normalizeHostControlText,
+    isPurchaseControlText,
+    inflateRect,
     pickCollapsedTabSlot,
     buildPdpHeader,
     buildDealVsMedianBadge,

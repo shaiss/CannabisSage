@@ -175,9 +175,13 @@
       const n = toNum(single[1]);
       return n == null ? null : `${n}%`;
     }
-    // Package total only — reject per-piece "5mg each" / "5mg per".
+    // Package total only — reject per-piece/serving ("5mg each", "5mg per piece").
+    // Keep "100mg per package" / bare "100mg".
     const mg = src.match(
-      new RegExp(`${esc}\\s*:?\\s*${num}\\s*mg\\b(?!\\s*(?:each|per)\\b)`, 'i')
+      new RegExp(
+        `${esc}\\s*:?\\s*${num}\\s*mg\\b(?!\\s*(?:each|per\\s+(?:piece|serving|unit|gummy|troche|softgel|capsule))\\b)`,
+        'i'
+      )
     );
     if (!mg) return null;
     const n = toNum(mg[1]);
@@ -282,24 +286,47 @@
       CBN: product.cbn ?? potency.cbn ?? product.usable_cbn,
       CBG: product.cbg ?? potency.cbg ?? product.usable_cbg
     };
-    // Pass 1: host-visible labels (mg or %).
-    Object.entries(fields).forEach(([k]) => {
-      const listed = parseListedCannabinoid(hostText, k);
-      if (listed != null) cannabinoids[k] = listed;
-    });
-    // Pass 1b: fiber display/usable mg totals (live edibles: displayTHC + usable_thc).
-    // Fill when empty or bare sub-1 fiber %. Only overwrite a labeled host % when the
-    // host looks page-wide (PDP main/body or multiple THC labels) so related-product
-    // % in main cannot beat the primary package mg — card-scoped listing % stays.
+    // Pass 1: host-visible labels (mg or %). On page-wide PDP hosts, prefer labels
+    // that follow the product name so related-product chem above the fold is ignored.
     const hostTag = String(host?.tagName || '').toLowerCase();
     const hostLooksPageWide =
       hostTag === 'main' ||
       hostTag === 'body' ||
       ((hostText.match(/\bTHC\s*:?\s*\d/gi) || []).length > 1);
+    const productName = String(name || '').trim();
+    const nameNeedle = productName.length >= 4 ? productName.slice(0, 32).toLowerCase() : '';
+    const nameIdx = nameNeedle ? hostText.toLowerCase().indexOf(nameNeedle) : -1;
+    const primaryHostText =
+      hostLooksPageWide && nameIdx >= 0 ? hostText.slice(nameIdx) : hostText;
+    Object.entries(fields).forEach(([k]) => {
+      const listed = parseListedCannabinoid(primaryHostText, k);
+      if (listed != null) cannabinoids[k] = listed;
+    });
+    // Pass 1b: fiber display/usable mg totals (live edibles: displayTHC + usable_thc).
+    // Fill when empty or bare sub-1 fiber %. Keep a primary-product labeled %;
+    // overwrite only leftover related-product % that slipped through.
+    const labeledPctLooksPrimary = (existingPct) => {
+      const pct = String(existingPct || '').trim();
+      if (!/%\s*$/.test(pct)) return false;
+      if (nameIdx < 0) return !hostLooksPageWide; // card-scoped keep; unknown PDP drop
+      const pctNum = pct.replace(/%$/, '').replace(/\./g, '\\.');
+      const labelRe = new RegExp(`THC\\s*:?\\s*${pctNum}\\s*%`, 'ig');
+      let m;
+      const src = String(hostText);
+      while ((m = labelRe.exec(src))) {
+        // Primary when product name precedes this label within 160 chars.
+        if (nameIdx < m.index && m.index - nameIdx <= 160) return true;
+      }
+      return false;
+    };
     const canTakePackageMg = (existing) => {
       if (existing == null) return true;
       if (typeof existing === 'number' && existing > 0 && existing < 1) return true;
-      if (typeof existing === 'string' && /%\s*$/.test(existing)) return hostLooksPageWide;
+      if (typeof existing === 'string' && /%\s*$/.test(existing)) {
+        // Card-scoped: never overwrite host %. Page-wide: only overwrite non-primary %.
+        if (!hostLooksPageWide) return false;
+        return !labeledPctLooksPrimary(existing);
+      }
       return false;
     };
     const thcMg = sunnysidePackageMgTotal(

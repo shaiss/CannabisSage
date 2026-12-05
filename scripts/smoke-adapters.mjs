@@ -1276,6 +1276,14 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
     'listed cannabinoid rejects per-piece mg each'
   );
   assert(
+    CSI.parseListedCannabinoid('THC: 5mg per piece', 'THC') == null,
+    'listed cannabinoid rejects per-piece qualifier'
+  );
+  assert(
+    CSI.parseListedCannabinoid('THC: 100mg per package', 'THC') === '100mg',
+    'listed cannabinoid keeps per-package total'
+  );
+  assert(
     CSI.parseListedCannabinoid('THC 100mg (5mg each)', 'THC') === '100mg',
     'listed cannabinoid keeps package total ahead of each'
   );
@@ -1382,7 +1390,27 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
     `card-scoped host % kept over usable_thc, got ${syCardPctKeeps.cannabinoids?.THC}`
   );
   assert(syCardPctKeeps.price === 45, `numeric fiber price preferred, got ${syCardPctKeeps.price}`);
-  // Wide PDP main with a related-product % still yields package mg for the primary edible
+  // Wide PDP main: primary flower % near product name must stay % (not package-mg heuristic)
+  const syPdpMainPrimaryPct = syBridgeFns.summarizeSunnyside(
+    {
+      id: 5,
+      name: 'Blue Dream',
+      usable_thc: 80,
+      weight: '3.5g',
+      potency: { thc: 0.5 },
+      price: 45
+    },
+    {
+      textContent: 'Blue Dream THC: 25.5% 3.5g $45.00 Related Bud THC: 31.89%',
+      querySelector: () => null,
+      tagName: 'MAIN'
+    }
+  );
+  assert(
+    syPdpMainPrimaryPct.cannabinoids?.THC === '25.5%',
+    `wide PDP keeps primary host %, got ${syPdpMainPrimaryPct.cannabinoids?.THC}`
+  );
+  // Wide PDP main with only a related-product % yields package mg for the primary edible
   const syPdpMainPkg = syBridgeFns.summarizeSunnyside(
     {
       id: 7744403,
@@ -1393,14 +1421,14 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
       price: 25
     },
     {
-      textContent: 'Related Flower THC: 31.89% Bits Acai Embrace Soft Troches THC: 100mg $25.00',
+      textContent: 'Related Flower THC: 31.89% Bits Acai Embrace Soft Troches $25.00',
       querySelector: () => null,
       tagName: 'MAIN'
     }
   );
   assert(
     syPdpMainPkg.cannabinoids?.THC === '100mg',
-    `wide PDP main keeps package mg, got ${syPdpMainPkg.cannabinoids?.THC}`
+    `wide PDP related-only % yields package mg, got ${syPdpMainPkg.cannabinoids?.THC}`
   );
   assert(syPdpMainPkg.price === 25, `wide PDP uses numeric product price, got ${syPdpMainPkg.price}`);
 

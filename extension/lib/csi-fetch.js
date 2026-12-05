@@ -151,7 +151,13 @@
       ecomm_display_name: bridgeProduct.name,
       cannabinoids: bridgeProduct.cannabinoids,
       potency: bridgeProduct.potency,
-      terpenes: bridgeProduct.terpenes
+      terpenes: bridgeProduct.terpenes,
+      usable_thc: bridgeProduct.usable_thc,
+      usable_cbd: bridgeProduct.usable_cbd,
+      displayTHC: bridgeProduct.displayTHC,
+      displayCBD: bridgeProduct.displayCBD,
+      weight: bridgeProduct.weight,
+      weightUnit: bridgeProduct.weightUnit
     };
     const extracted = CSI.extractProductData(productObj, cardEl.dataset.csiUrl || bridgeProduct.slug);
     if (extracted) {
@@ -200,10 +206,12 @@
     const merged = {
       ...existing,
       ...incoming,
-      cannabinoids: {
-        ...(existing.cannabinoids || {}),
-        ...(incoming.cannabinoids || {})
-      }
+      cannabinoids: CSI.mergeCannabinoidsPreferMg
+        ? CSI.mergeCannabinoidsPreferMg(existing.cannabinoids, incoming.cannabinoids)
+        : {
+            ...(existing.cannabinoids || {}),
+            ...(incoming.cannabinoids || {})
+          }
     };
     if (incoming.terpenes !== undefined) {
       if (Array.isArray(incoming.terpenes)) {

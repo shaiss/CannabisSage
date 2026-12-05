@@ -311,7 +311,10 @@
     product.onSale = onSale;
     if (hints.weightText && !product.weightText) product.weightText = hints.weightText;
     if (hints.cannabinoids) {
-      product.cannabinoids = { ...(hints.cannabinoids || {}), ...(product.cannabinoids || {}) };
+      // Host card labels (THC: 100mg) must win over fiber weight-% (0.17).
+      product.cannabinoids = CSI.mergeCannabinoidsPreferMg
+        ? CSI.mergeCannabinoidsPreferMg(product.cannabinoids, hints.cannabinoids)
+        : { ...(product.cannabinoids || {}), ...(hints.cannabinoids || {}) };
     }
     if (hints.terpenes && !CSI.hasTerpeneInfo(product.terpenes)) {
       product.terpenes = hints.terpenes;
@@ -343,7 +346,9 @@
           ...product,
           url: data.url || url,
           name: data.name || product.name,
-          cannabinoids: { ...(product.cannabinoids || {}), ...(data.cannabinoids || {}) },
+          cannabinoids: CSI.mergeCannabinoidsPreferMg
+            ? CSI.mergeCannabinoidsPreferMg(data.cannabinoids, product.cannabinoids)
+            : { ...(data.cannabinoids || {}), ...(product.cannabinoids || {}) },
           // Prefer detailed PDP terps; otherwise keep listing totals (do not replace with []).
           terpenes: fetchHasDetailed
             ? fetchTerpenes

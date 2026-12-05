@@ -1340,6 +1340,98 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
   );
   assert(syBridgePct.cannabinoids?.THC === 25.5, 'sy bridge percent flower unchanged');
   assert(syBridgePct.weightText === '3.5g', `sy bridge flower weight, got ${syBridgePct.weightText}`);
+
+  // Live Phoenixville capture (Dec 5 2026): fiber potency.thc is weight-% while
+  // usable_thc / displayTHC are package mg. Host text may be absent on the fiber node.
+  const liveBitsListing = {
+    id: 7744403,
+    name: 'Bits Acai Embrace Soft Troches 100mg (20ct)',
+    usable_thc: 100,
+    price: 25,
+    potency: { thc: 0.17, thca: 0, thc_o: 0.17, total_terps: 0, cbg: 0.01 }
+  };
+  const liveBitsNoHost = syBridgeFns.summarizeSunnyside(liveBitsListing, {
+    textContent: 'Bits Acai Embrace Soft Troches 20ct Hybrid $25.00',
+    querySelector: () => null
+  });
+  assert(
+    liveBitsNoHost.cannabinoids?.THC === '100mg',
+    `live bits usable_thc→mg without host label, got ${liveBitsNoHost.cannabinoids?.THC}`
+  );
+  assert(liveBitsNoHost.potency?.thc == null, 'live bits drops weight-% thc when usable_thc is mg');
+  const liveBitsExtract = CSI.extractProductData(
+    {
+      id: liveBitsListing.id,
+      name: liveBitsListing.name,
+      cannabinoids: liveBitsNoHost.cannabinoids,
+      potency: liveBitsNoHost.potency,
+      usable_thc: liveBitsListing.usable_thc,
+      weightUnit: 'mg',
+      weight: '100mg'
+    },
+    'https://www.sunnyside.shop/product/7744403'
+  );
+  assert(liveBitsExtract.cannabinoids?.THC === '100mg', 'live bits extract keeps mg');
+  assert(
+    Math.abs(CSI.dollarsPerMgThc(25, liveBitsExtract.cannabinoids, null) - 0.25) < 1e-9,
+    'live bits $/mg = $25/100mg'
+  );
+  assert(
+    CSI.mergeCannabinoidsPreferMg({ THC: 0.17 }, { THC: '100mg' }).THC === '100mg',
+    'merge prefers host mg over fiber weight-%'
+  );
+  assert(
+    CSI.mergeCannabinoidsPreferMg({ THC: '100mg' }, { THC: 0.17 }).THC === '100mg',
+    'merge keeps existing mg when overlay is bare %'
+  );
+
+  const livePdp = {
+    id: 7744403,
+    name: 'Acai Embrace Soft Troches',
+    usable_thc: 100,
+    price: 25,
+    displaySize: '20ct',
+    weight: '100mg',
+    weightUnit: 'mg',
+    displayTHC: '100mg',
+    potencyTHC: 0.17,
+    potency: { thc: 0.17, thca: 0, thc_o: 0.17, cbg: 0.01 }
+  };
+  const livePdpBridge = syBridgeFns.summarizeSunnyside(livePdp, {
+    textContent: 'Bits Hybrid Acai Embrace Soft Troches $25.00 Size 20ct',
+    querySelector: () => null
+  });
+  assert(
+    livePdpBridge.cannabinoids?.THC === '100mg',
+    `live pdp displayTHC/usable_thc→mg, got ${livePdpBridge.cannabinoids?.THC}`
+  );
+  const livePdpExtract = CSI.extractProductData(
+    {
+      ...livePdp,
+      cannabinoids: livePdpBridge.cannabinoids,
+      potency: livePdpBridge.potency
+    },
+    'https://www.sunnyside.shop/product/7744403'
+  );
+  assert(livePdpExtract.cannabinoids?.THC === '100mg', 'live pdp extract keeps 100mg');
+  assert(livePdpExtract.cannabinoids?.totalTHC == null, 'live pdp does not treat usable_thc as % totalTHC');
+  assert(
+    Math.abs(CSI.dollarsPerMgThc(25, livePdpExtract.cannabinoids, null) - 0.25) < 1e-9,
+    'live pdp $/mg = $0.25'
+  );
+
+  // Good News Berry — same shape, different weight-% decimal (0.34 live; badge was 0.3%)
+  const liveBerry = syBridgeFns.summarizeSunnyside(
+    {
+      id: 7859155,
+      name: 'Good News Troches Berry 100mg (10ct)',
+      usable_thc: 100,
+      price: 16.1,
+      potency: { thc: 0.34, thca: 0, thc_o: 0.34, cbg: 0.01 }
+    },
+    { textContent: 'Good News Berry Sweet Troches 10ct Indica $16.10', querySelector: () => null }
+  );
+  assert(liveBerry.cannabinoids?.THC === '100mg', `live berry usable_thc→mg, got ${liveBerry.cannabinoids?.THC}`);
 }
 
 // iHeartJane / RISE flight-payload sample (verified shape from live KoP PDP HTML)

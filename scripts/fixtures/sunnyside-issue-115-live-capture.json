@@ -1,0 +1,112 @@
+{
+  "meta": {
+    "capturedAt": "2026-12-05T05:37:00Z",
+    "issue": 115,
+    "shop": "Phoenixville, PA — Medical",
+    "urls": [
+      "https://www.sunnyside.shop/products/troches",
+      "https://www.sunnyside.shop/product/7744403"
+    ],
+    "screenshots": [
+      "/tmp/sunnyside-troches-listing.png",
+      "/tmp/sunnyside-pdp-7744403-phoenixville.png"
+    ],
+    "notes": [
+      "Listing cards expose props.product on the card <button> (fiber hop ~5).",
+      "PDP primary row is props.inventoryItem (id 7744403); plain props.product scan misses PDP hero unless inventoryItem path is used.",
+      "potency.thc / thc_o are sub-1 decimals (weight-%), while host lists total package mg via THC: 100mg (cards) or heading 100mg (5mg each) (PDP).",
+      "No separate product.unit field; inventoryItem.weightUnit is \"mg\" and weight is \"100mg\"."
+    ]
+  },
+  "hostVisibleThc": {
+    "listing_bits": "THC: 100mg",
+    "listing_goodNewsBerry": "THC: 100mg",
+    "pdp_7744403_heading": "100mg (5mg each)",
+    "pdp_7744403_displayFields": {
+      "displayTHC": "100mg",
+      "displayTHCEach": "5mg",
+      "usableTHCString": "100mg",
+      "usableTHCEachString": "5mg"
+    }
+  },
+  "fiberPotencyDecimals": {
+    "bits_7744403": {
+      "usable_thc": 100,
+      "potency_thc": 0.17,
+      "potency_thca": 0,
+      "potency_thc_o": 0.17,
+      "potency_thca_o": 0,
+      "potencyTHC": 0.17,
+      "potencyTHCTotal": 0.17
+    },
+    "goodNewsBerry_7859155": {
+      "usable_thc": 100,
+      "potency_thc": 0.34,
+      "potency_thca": 0,
+      "potency_thc_o": 0.34,
+      "potency_thca_o": 0
+    }
+  },
+  "fixtures": {
+    "listing_bits_bridgeInput": {
+      "hostText": "Bits Acai Embrace Soft Troches 20ct Hybrid THC: 100mg $25.00",
+      "product": {
+        "id": 7744403,
+        "name": "Bits Acai Embrace Soft Troches 100mg (20ct)",
+        "usable_thc": 100,
+        "price": 25,
+        "potency": {
+          "thc": 0.17,
+          "thca": 0,
+          "thc_o": 0.17,
+          "thca_o": 0,
+          "total_terps": 0,
+          "cbg": 0.01
+        }
+      }
+    },
+    "listing_goodNewsBerry_bridgeInput": {
+      "hostText": "Good News Berry Sweet Troches 10ct Indica THC: 100mg $23.00",
+      "product": {
+        "id": 7859155,
+        "name": "Good News Troches Berry 100mg (10ct)",
+        "usable_thc": 100,
+        "price": 23,
+        "potency": {
+          "thc": 0.34,
+          "thca": 0,
+          "thc_o": 0.34,
+          "thca_o": 0,
+          "total_terps": 0,
+          "cbg": 0.01
+        }
+      }
+    },
+    "pdp_7744403_bridgeInput": {
+      "hostText": "Bits Hybrid Acai Embrace Soft Troches $25.00 Size 20ct THC 100mg (5mg each)",
+      "product": {
+        "id": 7744403,
+        "name": "Acai Embrace Soft Troches",
+        "usable_thc": 100,
+        "usable_cbd": null,
+        "price": 25,
+        "displaySize": "20ct",
+        "weight": "100mg",
+        "weightUnit": "mg",
+        "displayTHC": "100mg",
+        "potencyTHC": 0.17,
+        "potencyTHCTotal": 0.17,
+        "potency": {
+          "thc": 0.17,
+          "thca": 0,
+          "thc_o": 0.17,
+          "thca_o": 0,
+          "total_terps": 0,
+          "cbg": 0.01,
+          "package_number": "ZHN7BITGMYMVFDWMOL",
+          "location_id": 525
+        }
+      }
+    }
+  }
+}

@@ -57,7 +57,13 @@
           name: bridge.name,
           cannabinoids: bridge.cannabinoids,
           potency: bridge.potency,
-          terpenes: bridge.terpenes
+          terpenes: bridge.terpenes,
+          usable_thc: bridge.usable_thc,
+          usable_cbd: bridge.usable_cbd,
+          displayTHC: bridge.displayTHC,
+          displayCBD: bridge.displayCBD,
+          weight: bridge.weight,
+          weightUnit: bridge.weightUnit
         },
         url
       );
@@ -85,7 +91,9 @@
             parsed = {
               ...(parsed || {}),
               ...live,
-              cannabinoids: { ...(parsed?.cannabinoids || {}), ...(live.cannabinoids || {}) },
+              cannabinoids: CSI.mergeCannabinoidsPreferMg
+                ? CSI.mergeCannabinoidsPreferMg(parsed?.cannabinoids, live.cannabinoids)
+                : { ...(parsed?.cannabinoids || {}), ...(live.cannabinoids || {}) },
               terpenes: CSI.hasDetailedTerpeneBreakdown(live.terpenes)
                 ? live.terpenes
                 : live.terpenes || parsed?.terpenes,
@@ -125,7 +133,9 @@
           weightText: parsed.weightText || product.weightText,
           brand: parsed.brand || product.brand,
           adapterId: parsed.adapterId || product.adapterId || adapter?.id,
-          cannabinoids: { ...(product.cannabinoids || {}), ...(parsed.cannabinoids || {}) },
+          cannabinoids: CSI.mergeCannabinoidsPreferMg
+            ? CSI.mergeCannabinoidsPreferMg(parsed.cannabinoids, product.cannabinoids)
+            : { ...(parsed.cannabinoids || {}), ...(product.cannabinoids || {}) },
           terpenes: CSI.hasDetailedTerpeneBreakdown(parsedTerpenes)
             ? parsedTerpenes
             : parsedTerpenes || product.terpenes,

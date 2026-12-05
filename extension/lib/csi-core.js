@@ -229,6 +229,27 @@
     });
   }
 
+  function isMgListedValue(value) {
+    const pot = parsePotency(value);
+    return !!(pot && pot.unit === 'mg' && pot.value > 0);
+  }
+
+  /**
+   * Merge cannabinoid maps. An explicit mg listing always wins over a bare
+   * percent (Sunnyside fiber weight-% must not overwrite host/usable mg).
+   * Otherwise later overlay values replace earlier ones.
+   */
+  function mergeCannabinoidsPreferMg(base, overlay) {
+    const out = { ...(base || {}) };
+    Object.entries(overlay || {}).forEach(([key, value]) => {
+      if (value === undefined || value === null || value === '') return;
+      const k = String(key);
+      if (isMgListedValue(out[k]) && !isMgListedValue(value)) return;
+      out[k] = value;
+    });
+    return out;
+  }
+
   function hasTerpeneInfo(terpenes) {
     if (!terpenes) return false;
     if (Array.isArray(terpenes)) return terpenes.length > 0;
@@ -468,8 +489,67 @@
     }
 
     const potency = productObj.potency || {};
+    const mgFromDisplay = (raw) => {
+      if (raw == null || raw === '') return null;
+      const pot = parsePotency(raw);
+      return pot && pot.unit === 'mg' && pot.value > 0 ? `${pot.value}mg` : null;
+    };
+    const weightUnit = String(productObj.weightUnit || productObj.weight_unit || '').trim();
+    const weightLooksMg =
+      /^mg$/i.test(weightUnit) || /\d(?:[.,]\d+)?\s*mg\b/i.test(String(productObj.weight || ''));
+    // Sunnyside edibles: displayTHC / usable_thc are package mg; potency.thc is weight-%.
+    const potencyThcFrac = Number(potency.thc ?? productObj.potencyTHC ?? productObj.potency_thc);
+    const potencyCbdFrac = Number(potency.cbd ?? productObj.potencyCBD ?? productObj.potency_cbd);
+    const nameHasMg = /\d(?:[.,]\d+)?\s*mg\b/i.test(String(productObj.name || ''));
+    const usableThcLooksMg =
+      weightLooksMg ||
+      nameHasMg ||
+      (!Number.isNaN(potencyThcFrac) &&
+        potencyThcFrac > 0 &&
+        potencyThcFrac < 1 &&
+        productObj.usable_thc != null &&
+        Number(productObj.usable_thc) >= 1);
+    const usableCbdLooksMg =
+      weightLooksMg ||
+      nameHasMg ||
+      (!Number.isNaN(potencyCbdFrac) &&
+        potencyCbdFrac > 0 &&
+        potencyCbdFrac < 1 &&
+        productObj.usable_cbd != null &&
+        Number(productObj.usable_cbd) >= 1);
+    if (!isMgListedValue(cannabinoids.THC)) {
+      const fromDisplay =
+        mgFromDisplay(productObj.displayTHC) ||
+        mgFromDisplay(productObj.display_thc) ||
+        mgFromDisplay(productObj.usableTHCString);
+      if (fromDisplay) cannabinoids.THC = fromDisplay;
+      else if (
+        usableThcLooksMg &&
+        productObj.usable_thc != null &&
+        !Number.isNaN(Number(productObj.usable_thc)) &&
+        Number(productObj.usable_thc) > 0
+      ) {
+        cannabinoids.THC = `${Number(productObj.usable_thc)}mg`;
+      }
+    }
+    if (!isMgListedValue(cannabinoids.CBD)) {
+      const fromDisplay =
+        mgFromDisplay(productObj.displayCBD) ||
+        mgFromDisplay(productObj.display_cbd) ||
+        mgFromDisplay(productObj.usableCBDString);
+      if (fromDisplay) cannabinoids.CBD = fromDisplay;
+      else if (
+        usableCbdLooksMg &&
+        productObj.usable_cbd != null &&
+        !Number.isNaN(Number(productObj.usable_cbd)) &&
+        Number(productObj.usable_cbd) > 0
+      ) {
+        cannabinoids.CBD = `${Number(productObj.usable_cbd)}mg`;
+      }
+    }
+
     const cannabinoidFields = {
-      THC: productObj.thc ?? potency.thc ?? productObj.potency_thc ?? productObj.bt_potency_thc ?? productObj.thcPercent ?? productObj.thc_percentage,
+      THC: productObj.thc ?? potency.thc ?? productObj.potency_thc ?? productObj.bt_potency_thc ?? productObj.thcPercent ?? productObj.thc_percentage ?? productObj.potencyTHC,
       THCA: productObj.thca ?? potency.thca ?? productObj.potency_thca ?? productObj.bt_potency_thca,
       CBD: productObj.cbd ?? potency.cbd ?? productObj.potency_cbd ?? productObj.bt_potency_cbd ?? productObj.cbdPercent ?? productObj.cbd_percentage,
       CBDA: productObj.cbda ?? potency.cbda ?? productObj.potency_cbda ?? productObj.bt_potency_cbda,
@@ -477,11 +557,7 @@
       CBG: productObj.cbg ?? potency.cbg ?? productObj.potency_cbg ?? productObj.bt_potency_cbg,
       CBC: productObj.cbc ?? potency.cbc ?? productObj.potency_cbc ?? productObj.bt_potency_cbc
     };
-    const familyHasMg = (keys) =>
-      keys.some((k) => {
-        const pot = cannabinoids[k] != null ? parsePotency(cannabinoids[k]) : null;
-        return pot && pot.unit === 'mg';
-      });
+    const familyHasMg = (keys) => keys.some((k) => isMgListedValue(cannabinoids[k]));
     const listedThcFamilyMg = familyHasMg(['THC', 'THCA']);
     const listedCbdFamilyMg = familyHasMg(['CBD', 'CBDA']);
     // Do not strip already-copied values: a host-listed THC% must survive beside a
@@ -498,13 +574,32 @@
       cannabinoids[key] = value;
     });
 
-    const totalTHC = productObj.totalTHC ?? productObj.total_thc ?? potency.totalTHC ?? potency.total_thc ?? productObj.usable_thc;
-    const totalCBD = productObj.totalCBD ?? productObj.total_cbd ?? potency.totalCBD ?? potency.total_cbd ?? productObj.usable_cbd;
+    // usable_thc on mg-packaged Sunnyside items is total mg, not a % totalTHC.
+    const usableThcIsMg =
+      listedThcFamilyMg || usableThcLooksMg || !!mgFromDisplay(productObj.displayTHC);
+    const usableCbdIsMg =
+      listedCbdFamilyMg || usableCbdLooksMg || !!mgFromDisplay(productObj.displayCBD);
+    const totalTHC = productObj.totalTHC ?? productObj.total_thc ?? potency.totalTHC ?? potency.total_thc;
+    const totalCBD = productObj.totalCBD ?? productObj.total_cbd ?? potency.totalCBD ?? potency.total_cbd;
     if (totalTHC != null && !Number.isNaN(totalTHC) && !listedThcFamilyMg) {
       cannabinoids.totalTHC = totalTHC;
+    } else if (
+      !usableThcIsMg &&
+      productObj.usable_thc != null &&
+      !Number.isNaN(productObj.usable_thc) &&
+      !listedThcFamilyMg
+    ) {
+      cannabinoids.totalTHC = productObj.usable_thc;
     }
     if (totalCBD != null && !Number.isNaN(totalCBD) && !listedCbdFamilyMg) {
       cannabinoids.totalCBD = totalCBD;
+    } else if (
+      !usableCbdIsMg &&
+      productObj.usable_cbd != null &&
+      !Number.isNaN(productObj.usable_cbd) &&
+      !listedCbdFamilyMg
+    ) {
+      cannabinoids.totalCBD = productObj.usable_cbd;
     }
 
     let terpenes = extractTerpenesFromObject(productObj);
@@ -1525,6 +1620,8 @@
     parseListedCannabinoid,
     parsePrice,
     hasCannabinoidInfo,
+    isMgListedValue,
+    mergeCannabinoidsPreferMg,
     hasTerpeneInfo,
     hasDetailedTerpeneBreakdown,
     extractTerpenesFromObject,

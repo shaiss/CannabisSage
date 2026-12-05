@@ -1878,8 +1878,9 @@ assert(pdpSrc.includes('clearPdpBuyboxChemInject'), 'PDP still refuses buy-colum
   );
   const tabHtml = CSI.ui.buildPdpCollapsedTab({ status: 'loading' });
   assert(tabHtml.includes('csi-pdp-tab-brand') && tabHtml.includes('CannabisSage'), 'tab shows brand');
-  assert(tabHtml.includes('csi-pdp-tab-peek') && tabHtml.includes(CSI.ui.STATUS_COPY.loading), 'tab peek loading');
+  assert(tabHtml.includes('csi-pdp-tab-status') && tabHtml.includes(CSI.ui.STATUS_COPY.loading), 'tab status uses truncatable status span');
   assert(tabHtml.includes('csi-pdp-tab-show') && /Show/.test(tabHtml), 'tab has Show affordance');
+  assert(!tabHtml.includes('csi-pdp-tab-lead'), 'loading status is not forced into the non-truncating lead span');
   assert(
     !/sunnyside|zen\s*leaf|dutchie|liberty|trulieve|beyond\s*hello/i.test(tabHtml + CSI.ui.buildPdpPanelPeek({ status: 'loading' })),
     'collapsed tab copy has no retailer names'
@@ -2008,8 +2009,11 @@ assert(pdpSrc.includes('clearPdpBuyboxChemInject'), 'PDP still refuses buy-colum
   assert(cssSrc.includes("data-csi-tab-slot='top-right'"), 'CSS supports top-right slot');
   assert(cssSrc.includes("data-csi-tab-slot='top-left'"), 'CSS supports top-left slot');
   assert(cssSrc.includes('.csi-pdp-tab-lead'), 'CSS keeps lead untruncated');
+  assert(cssSrc.includes('.csi-pdp-tab-status'), 'CSS allows status ellipsis');
   assert(cssSrc.includes('.csi-pdp-tab-terp'), 'CSS allows terpene ellipsis');
   assert(cssSrc.includes('max-height: calc(100vh - 96px)'), 'CSS caps expanded height under top offset');
+  assert(pdpSrc.includes('mutationTouchesHostChrome') || pdpSrc.includes('childList: true'), 'mutation watch stays childList-scoped');
+  assert(!/characterData:\s*true/.test(pdpSrc), 'placement observer does not watch characterData');
 }
 
 // Compare tray terpene overlap (v1.3.8) — free, quiet empty/error, no brand or effects copy

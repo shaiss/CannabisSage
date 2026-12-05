@@ -311,7 +311,8 @@
     const parts = buildPdpPanelPeekParts(product);
     let peekHtml = '';
     if (parts.kind === 'status') {
-      peekHtml = `<span class="csi-pdp-tab-lead">${CSI.escapeHtml(parts.text)}</span>`;
+      // Status copy may ellipsis; chem lead below must not.
+      peekHtml = `<span class="csi-pdp-tab-status">${CSI.escapeHtml(parts.text)}</span>`;
     } else {
       if (parts.lead) {
         peekHtml += `<span class="csi-pdp-tab-lead">${CSI.escapeHtml(parts.lead)}</span>`;

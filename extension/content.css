@@ -673,6 +673,15 @@
   white-space: nowrap;
 }
 
+/* Loading / empty / error copy may ellipsis inside the compact tab. */
+.csi-pdp-tab-status {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .csi-pdp-tab-terp {
   flex: 1 1 auto;
   min-width: 0;

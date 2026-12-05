@@ -397,21 +397,26 @@
 
     document.querySelectorAll('h1').forEach(pushEl);
 
+    // textContent (not innerText) avoids forced layout while scanning.
     document.querySelectorAll('button, a, [role="button"]').forEach((el) => {
-      const text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+      const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (text.length > 64) return;
       if (/add\s+to\s+(cart|bag)/i.test(text)) pushEl(el);
     });
 
     // Compact price leaves ($12 / $12.00). Skip rich trees so we stay cheap.
+    let priceHits = 0;
     document
       .querySelectorAll('span, p, strong, b, [class*="price" i], [data-testid*="price" i]')
       .forEach((el) => {
+        if (priceHits >= 24) return;
         if (el.children && el.children.length > 2) return;
         if (el.querySelector?.('button, a, [role="button"]')) return;
         const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
         if (text.length > 48) return;
         if (!/^\$\s?\d+(?:\.\d{1,2})?\b/.test(text)) return;
         pushEl(el);
+        priceHits += 1;
       });
 
     return out;
@@ -434,30 +439,46 @@
     if (slot && slot.name) panel.setAttribute('data-csi-tab-slot', slot.name);
   }
 
-  function scheduleCollapsedTabPlacement(panel) {
+  function scheduleCollapsedTabPlacement(panel, delayMs = 120) {
     if (!panel) return;
     if (tabPlaceTimer) clearTimeout(tabPlaceTimer);
     tabPlaceTimer = setTimeout(() => {
       tabPlaceTimer = null;
       placeCollapsedTab(panel);
-    }, 80);
+    }, delayMs);
+  }
+
+  function mutationTouchesHostChrome(records) {
+    for (const rec of records || []) {
+      const nodes = [];
+      if (rec.target) nodes.push(rec.target);
+      if (rec.addedNodes && rec.addedNodes.length) nodes.push(...rec.addedNodes);
+      if (rec.removedNodes && rec.removedNodes.length) nodes.push(...rec.removedNodes);
+      for (const node of nodes) {
+        const el = node.nodeType === 1 ? node : node.parentElement;
+        if (!el || !el.closest) continue;
+        if (el.closest('#csi-pdp-panel, [data-csi-pdp]')) continue;
+        return true;
+      }
+    }
+    return false;
   }
 
   function watchCollapsedTabPlacement(panel) {
     disconnectCollapsedTabPlacement();
     placeCollapsedTab(panel);
-    tabResizeHandler = () => scheduleCollapsedTabPlacement(panel);
-    tabScrollHandler = () => scheduleCollapsedTabPlacement(panel);
+    tabResizeHandler = () => scheduleCollapsedTabPlacement(panel, 80);
+    tabScrollHandler = () => scheduleCollapsedTabPlacement(panel, 80);
     window.addEventListener('resize', tabResizeHandler, { passive: true });
     // Capture phase so nested scroll containers also re-place the fixed tab.
     window.addEventListener('scroll', tabScrollHandler, { passive: true, capture: true });
     if (typeof MutationObserver !== 'undefined' && document.body) {
-      tabMutationObserver = new MutationObserver(() => scheduleCollapsedTabPlacement(panel));
-      tabMutationObserver.observe(document.body, {
-        childList: true,
-        subtree: true,
-        characterData: true
+      // childList only — ignore characterData churn from live menus.
+      tabMutationObserver = new MutationObserver((records) => {
+        if (!mutationTouchesHostChrome(records)) return;
+        scheduleCollapsedTabPlacement(panel, 200);
       });
+      tabMutationObserver.observe(document.body, { childList: true, subtree: true });
     }
   }
 

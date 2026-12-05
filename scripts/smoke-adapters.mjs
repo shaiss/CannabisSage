@@ -3634,6 +3634,8 @@ assert(
   assert(/,22\.5,/.test(csvPct) && /,1\.2,/.test(csvPct), 'compare CSV keeps percent numbers');
   const csvRange = CSI.ui.exportCompareCsv([{ name: 'R', cannabinoids: { THC: '20.1–20.3%' } }]);
   assert(/20\.1–20\.3%/.test(csvRange), 'CSV export keeps THC rangeText');
+  assert(CSI.parsePotency('20%–25%')?.rangeText === '20–25%', 'parsePotency dual-% range');
+  assert(CSI.parsePotency('20%–25mg') == null, 'parsePotency rejects mixed-unit range');
   const fmtMg = CSI.ui.formatCannabinoids({ THC: '100.00MG', CBD: '200mg' });
   assert(/THC:\s*100\.00mg/.test(fmtMg) && !/THC:[^<]*%/.test(fmtMg), 'formatCannabinoids shows mg not %');
   assert(/CBD:\s*200\.00mg/.test(fmtMg), 'formatCannabinoids CBD mg');

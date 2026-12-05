@@ -161,14 +161,17 @@
     if (!s) return null;
     // Labeled ranges stay labeled (no midpoint). Used by Sunnyside host strings.
     // Optional % on the first endpoint covers "20%–25%" as well as "20–25%".
+    // Reject mixed units (e.g. "20%–25mg") — unsure → omit.
     const range = s.match(
-      /^([0-9]+(?:\.[0-9]+)?)\s*%?\s*(?:-|–|to)\s*([0-9]+(?:\.[0-9]+)?)\s*(%|mg)\s*$/i
+      /^([0-9]+(?:\.[0-9]+)?)\s*(%?)\s*(?:-|–|to)\s*([0-9]+(?:\.[0-9]+)?)\s*(%|mg)\s*$/i
     );
     if (range) {
-      const unitTok = String(range[3] || '').toLowerCase();
+      const firstPct = range[2] === '%';
+      const unitTok = String(range[4] || '').toLowerCase();
+      if (firstPct && unitTok !== '%') return null;
       const unit = unitTok === 'mg' ? 'mg' : 'percent';
       const dash = /–/.test(s) ? '–' : '-';
-      const rangeText = `${range[1]}${dash}${range[2]}${unit === 'mg' ? 'mg' : '%'}`;
+      const rangeText = `${range[1]}${dash}${range[3]}${unit === 'mg' ? 'mg' : '%'}`;
       return { value: null, unit, rangeText };
     }
     // Prefer the first explicit unit. `%` is not a word char so `\b` after it

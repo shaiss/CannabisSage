@@ -410,8 +410,8 @@
 
   /**
    * Generic host obstacles for collapsed-tab placement: product titles (h1),
-   * add-to-cart/bag controls, compact price-like leaves, and fixed chat launchers.
-   * Not retailer-specific. Scans open shadow roots (Jane Boost).
+   * add-to-cart/bag controls, size pickers, compact price-like leaves, and
+   * fixed chat launchers. Not retailer-specific. Scans open shadow roots.
    */
   function collectHostObstacleRects() {
     const out = [];
@@ -431,17 +431,29 @@
       return true;
     };
 
+    /** True when el sits under an already-collected purchase CTA or price leaf. */
+    const insideSeenAncestor = (el) => {
+      let node = el?.parentElement || el?.parentNode || null;
+      while (node) {
+        if (seen.has(node)) return true;
+        node = node.parentElement || node.parentNode || null;
+      }
+      return false;
+    };
+
     queryHostAll('h1').forEach(pushEl);
 
     // Purchase CTAs: buttons/links/role=button/submit — nested spans OK; match
-    // normalized textContent / aria-label / value / title (covers Add to Bag).
+    // boundary-spaced text / aria-label / value / title (covers Add to Bag).
     const matchPurchase = CSI.ui?.isPurchaseControlText
       ? (raw) => CSI.ui.isPurchaseControlText(raw)
       : (raw) => /\badd\s+to\s+(cart|bag)\b/i.test(String(raw || ''));
+    const controlText = (el) =>
+      CSI.ui?.hostControlMatchText?.(el) || el.textContent || '';
     queryHostAll('button, a, [role="button"], input[type="submit"], input[type="button"]').forEach(
       (el) => {
         const bits = [
-          el.textContent || '',
+          controlText(el),
           el.getAttribute?.('aria-label') || '',
           el.getAttribute?.('title') || '',
           el.value || ''
@@ -463,6 +475,13 @@
         if (pushEl(el)) priceHits += 1;
       }
     );
+
+    // Size pickers: visible native <select> and listbox/combobox roles.
+    // Skip when already nested under a collected purchase control or price leaf.
+    queryHostAll('select, [role="listbox"], [role="combobox"]').forEach((el) => {
+      if (insideSeenAncestor(el)) return;
+      pushEl(el);
+    });
 
     // Fixed/sticky corner chat launchers only (Zendesk #launcher, Intercom-style).
     // Require fixed/sticky + bottom-corner so in-page "help"/"chat" copy is ignored.
@@ -530,9 +549,9 @@
     }, delayMs);
   }
 
-  // Keep in sync with collectHostObstacleRects (CTA / title / price / launcher).
+  // Keep in sync with collectHostObstacleRects (CTA / title / size / price / launcher).
   const PLACEMENT_CHROME_SEL =
-    'button, a, [role="button"], h1, iframe, input[type="submit"], input[type="button"], [class*="price" i], [data-testid*="price" i]';
+    'button, a, [role="button"], h1, iframe, input[type="submit"], input[type="button"], select, [role="listbox"], [role="combobox"], [class*="price" i], [data-testid*="price" i]';
 
   function nodeLooksLikePriceLeaf(el) {
     if (!el || el.nodeType !== 1) return false;
@@ -639,9 +658,10 @@
   /**
    * Walk light children and nested open shadow roots under a newly added host
    * (no full-document scan). Nested roots with pre-hydrated ATC must be observed.
+   * Depth cap matches rootLooksLikePlacementChrome (6).
    */
-  function collectOpenShadowRootsFrom(node, out) {
-    if (!node || node.nodeType !== 1) return;
+  function collectOpenShadowRootsFrom(node, out, depth = 0) {
+    if (!node || node.nodeType !== 1 || depth > 6) return;
     if (node.shadowRoot) {
       out.push(node.shadowRoot);
       let shadowKids;
@@ -653,13 +673,13 @@
       if (shadowKids) {
         for (let i = 0; i < shadowKids.length; i += 1) {
           const nested = shadowKids[i];
-          if (nested.shadowRoot) collectOpenShadowRootsFrom(nested, out);
+          if (nested.shadowRoot) collectOpenShadowRootsFrom(nested, out, depth + 1);
         }
       }
     }
     const kids = node.children;
     if (!kids || !kids.length) return;
-    for (let i = 0; i < kids.length; i += 1) collectOpenShadowRootsFrom(kids[i], out);
+    for (let i = 0; i < kids.length; i += 1) collectOpenShadowRootsFrom(kids[i], out, depth);
   }
 
   /**
@@ -1052,16 +1072,31 @@
     }
   }
 
+  /** True when keyboard focus is on the Show/Hide toggle about to be remounted. */
+  function panelToggleHeldFocus(root) {
+    if (!root) return false;
+    const ae = document.activeElement;
+    if (!ae) return false;
+    if (root.matches?.('[data-csi-pdp-tab]') && ae === root) return true;
+    if (ae.matches?.('.csi-pdp-collapse') && root.contains?.(ae)) return true;
+    return false;
+  }
+
   /**
    * Paint the PDP chrome for the current expand preference.
    * Loading → loaded must reuse panelExpanded (never auto-expand).
    * ✕ dismissal keeps pending loads from remounting until the next startPdp.
+   * When the remount replaces a focused Show/Hide toggle, restore focus on the
+   * replacement only — never steal focus from host page controls.
    */
   function renderPanel(product) {
     if (panelDismissed) return;
+    const existing = document.getElementById('csi-pdp-panel');
+    const restoreToggleFocus = panelToggleHeldFocus(existing);
     panelProduct = product;
     if (panelExpanded) renderExpandedPanel(product);
     else renderCollapsedTab(product);
+    focusReplacementToggle(restoreToggleFocus);
   }
 
   function teardownPdp() {

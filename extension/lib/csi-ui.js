@@ -249,6 +249,25 @@
   }
 
   /**
+   * Build match text for a host control so element boundaries count as word
+   * separators (e.g. <span>Add to</span><span>Bag</span> → "Add to Bag").
+   * Falls back to textContent when there are no child nodes.
+   */
+  function hostControlMatchText(el) {
+    if (!el) return '';
+    const nodes = el.childNodes;
+    if (!nodes || !nodes.length) return String(el.textContent || '');
+    const bits = [];
+    for (let i = 0; i < nodes.length; i += 1) {
+      const n = nodes[i];
+      if (!n) continue;
+      if (n.nodeType === 3) bits.push(String(n.nodeValue || ''));
+      else if (n.nodeType === 1) bits.push(String(n.textContent || ''));
+    }
+    return bits.length ? bits.join(' ') : String(el.textContent || '');
+  }
+
+  /**
    * Purchase CTA text match for placement obstacles.
    * Accepts Add to Cart / Add to Bag (any casing) after whitespace normalization.
    */
@@ -303,6 +322,8 @@
     ];
     let best = null;
     for (const slot of slots) {
+      // Skip candidates whose vertical extent falls outside the viewport.
+      if (slot.top < 0 || slot.top + h > vh) continue;
       const cand = {
         left: slot.left,
         top: slot.top,
@@ -1413,6 +1434,7 @@
     buildPdpCollapsedTab,
     rectIntersectionArea,
     normalizeHostControlText,
+    hostControlMatchText,
     isPurchaseControlText,
     inflateRect,
     pickCollapsedTabSlot,

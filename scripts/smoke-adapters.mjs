@@ -2159,13 +2159,96 @@ assert(pdpSrc.includes('clearPdpBuyboxChemInject'), 'PDP still refuses buy-colum
       'top-left clears the top-right title'
     );
 
+    // Short viewport: top slots (headerClear + tabH) fall outside vh → skipped.
+    {
+      const shortVh = 100;
+      const shortTabH = 44;
+      const shortHeader = 72;
+      assert(shortHeader + shortTabH > shortVh, 'fixture: top slots exceed short viewport');
+      const shortPick = CSI.ui.pickCollapsedTabSlot({
+        tabW,
+        tabH: shortTabH,
+        viewport: { width: 1280, height: shortVh },
+        obstacles: [
+          // Block bottom-right so we would otherwise prefer a top slot.
+          {
+            left: 900,
+            top: shortVh - bottomInset - shortTabH,
+            right: 1260,
+            bottom: shortVh - bottomInset
+          }
+        ],
+        margin,
+        bottomInset,
+        headerClear: shortHeader
+      });
+      assert(
+        shortPick.name === 'bottom-left',
+        `short viewport skips clipped top slots, got ${shortPick.name}`
+      );
+      assert(
+        shortPick.top >= 0 && shortPick.top + shortTabH <= shortVh,
+        'short-viewport pick stays inside the viewport'
+      );
+    }
+
+    // Bottom-right <select> size picker forces a different slot (issue #99).
+    {
+      const selectObstacle = {
+        left: viewport.width - margin - tabW,
+        top: viewport.height - bottomInset - tabH,
+        right: viewport.width - margin,
+        bottom: viewport.height - bottomInset
+      };
+      assert(
+        CSI.ui.rectIntersectionArea(br, selectObstacle) > 0,
+        'fixture size select overlaps default bottom-right'
+      );
+      const selectPick = CSI.ui.pickCollapsedTabSlot({
+        tabW,
+        tabH,
+        viewport,
+        obstacles: [selectObstacle],
+        margin,
+        bottomInset,
+        headerClear: 72,
+        clearance: 8
+      });
+      assert(
+        selectPick.name !== 'bottom-right',
+        `BR size select forces a different slot, got ${selectPick.name}`
+      );
+      const selectPlaced = {
+        left: selectPick.left,
+        top: selectPick.top,
+        right: selectPick.left + tabW,
+        bottom: selectPick.top + tabH
+      };
+      assert(
+        CSI.ui.rectIntersectionArea(selectPlaced, CSI.ui.inflateRect(selectObstacle, 8)) === 0,
+        'chosen slot clears the size select with 8px clearance'
+      );
+    }
+
     assert(pdpSrc.includes('collectHostObstacleRects'), 'PDP collects generic host CTA/title/price rects');
+    assert(
+      pdpSrc.includes('select, [role="listbox"], [role="combobox"]') ||
+        (pdpSrc.includes('select') &&
+          pdpSrc.includes('[role="listbox"]') &&
+          pdpSrc.includes('[role="combobox"]')),
+      'PDP collects native select and listbox/combobox size pickers as obstacles'
+    );
+    assert(pdpSrc.includes('insideSeenAncestor'), 'size pickers skip ancestors already collected as CTA/price');
     assert(pdpSrc.includes('watchCollapsedTabPlacement'), 'PDP rechecks placement on resize/DOM');
-    assert(pdpSrc.includes("scroll', tabScrollHandler") || pdpSrc.includes('tabScrollHandler'), 'PDP rechecks on scroll');
+    assert(
+      /addEventListener\(\s*['"]scroll['"]\s*,\s*tabScrollHandler/.test(pdpSrc),
+      'PDP registers scroll listener for tab placement'
+    );
     assert(pdpSrc.includes('bottomInset: 16'), 'placement uses CSS-matching bottom inset');
     assert(pdpSrc.includes('clearance: 8'), 'placement keeps an 8px clearance around obstacles');
     assert(pdpSrc.includes('input[type="submit"]'), 'CTA scan includes submit inputs');
     assert(pdpSrc.includes('isPurchaseControlText'), 'CTA scan uses shared purchase-text helper');
+    assert(pdpSrc.includes('hostControlMatchText'), 'CTA scan joins child text with boundary spaces');
     assert(pdpSrc.includes('requestAnimationFrame'), 'placement recomputes after layout');
     assert(pdpSrc.includes('querySelectorAllDeep'), 'PDP obstacle scan pierces open shadow roots');
     assert(pdpSrc.includes('queryHostAll'), 'PDP uses deep host query helper');
@@ -2198,6 +2281,12 @@ assert(pdpSrc.includes('clearPdpBuyboxChemInject'), 'PDP still refuses buy-colum
       pdpSrc.includes('collectOpenShadowRootsFrom') &&
         /shadowRoot\.querySelectorAll\('\*'\)/.test(pdpSrc),
       'added-host walk discovers nested open shadow roots'
+    );
+    assert(
+      /function collectOpenShadowRootsFrom\([^)]*depth\s*=\s*0/.test(pdpSrc) &&
+        /depth\s*>\s*6/.test(pdpSrc) &&
+        /collectOpenShadowRootsFrom\(\s*nested\s*,\s*out\s*,\s*depth\s*\+\s*1\s*\)/.test(pdpSrc),
+      'collectOpenShadowRootsFrom depth-caps nested shadows at 6 (matches chrome predicate)'
     );
     assert(
       pdpSrc.includes('newlyObserved') && pdpSrc.includes('newlyObserved > 0'),
@@ -2240,6 +2329,7 @@ assert(pdpSrc.includes('clearPdpBuyboxChemInject'), 'PDP still refuses buy-colum
     }
 
     // Purchase CTA text: nested spans / nbsp / bag (Beyond Hello style).
+    assert(typeof CSI.ui.hostControlMatchText === 'function', 'hostControlMatchText exported');
     assert(CSI.ui.isPurchaseControlText('Add to Bag'), 'plain Add to Bag');
     assert(CSI.ui.isPurchaseControlText('ADD TO BAG'), 'cased Add to Bag');
     assert(CSI.ui.isPurchaseControlText('Add\u00a0to\u00a0Bag'), 'nbsp Add to Bag');
@@ -2249,6 +2339,23 @@ assert(pdpSrc.includes('clearPdpBuyboxChemInject'), 'PDP still refuses buy-colum
     );
     assert(CSI.ui.isPurchaseControlText('Add to Cart'), 'Add to Cart still matches');
     assert(!CSI.ui.isPurchaseControlText('Added to wishlist'), 'non-purchase copy is ignored');
+    // Split across element boundaries: textContent glues "Add to"+"Bag" → "Add toBag".
+    {
+      const splitEl = {
+        textContent: 'Add toBag',
+        childNodes: [
+          { nodeType: 1, textContent: 'Add to', childNodes: [] },
+          { nodeType: 1, textContent: 'Bag', childNodes: [] }
+        ]
+      };
+      const joined = CSI.ui.hostControlMatchText(splitEl);
+      assert(joined.includes('Add to') && joined.includes('Bag'), 'boundary join keeps both halves');
+      assert(/\badd\s+to\s+bag\b/i.test(joined) || CSI.ui.isPurchaseControlText(joined), 'Add to+Bag across elements matches');
+      assert(
+        !CSI.ui.isPurchaseControlText(splitEl.textContent),
+        'raw glued AddtoBag without boundary spaces would miss (documents the bug)'
+      );
+    }
 
     // BH-like: Add to Bag near bottom-right of the 1280×800 viewport (+ chat launcher).
     {
@@ -2368,6 +2475,11 @@ assert(pdpSrc.includes('clearPdpBuyboxChemInject'), 'PDP still refuses buy-colum
   assert(
     (pdpSrc.match(/focusReplacementToggle\(transfer\)/g) || []).length >= 2,
     'both Show and Hide paths restore focus on the replacement toggle'
+  );
+  assert(pdpSrc.includes('panelToggleHeldFocus'), 'loading→loaded remount checks whether the toggle held focus');
+  assert(
+    /function renderPanel\(product\)[\s\S]*?focusReplacementToggle\(restoreToggleFocus\)/.test(pdpSrc),
+    'renderPanel restores focus on the replacement toggle only when the removed toggle held focus'
   );
   // Loading → loaded must reuse panelExpanded; never force true on product paint.
   const startPdpSrc = pdpSrc.slice(pdpSrc.indexOf('async function startPdp'), pdpSrc.indexOf('CSI.routes = CSI.routes'));

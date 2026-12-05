@@ -550,6 +550,22 @@
     return /^\$\s?\d+(?:\.\d{1,2})?\b/.test(text);
   }
 
+  function rootLooksLikePlacementChrome(root) {
+    if (!root?.querySelector) return false;
+    try {
+      if (root.querySelector(PLACEMENT_CHROME_SEL)) return true;
+      const leaves = root.querySelectorAll(
+        'span, p, strong, b, [class*="price" i], [data-testid*="price" i]'
+      );
+      for (let i = 0; i < leaves.length && i < 24; i += 1) {
+        if (nodeLooksLikePriceLeaf(leaves[i])) return true;
+      }
+    } catch {
+      /* ignore */
+    }
+    return false;
+  }
+
   function nodeLooksLikePlacementChrome(el) {
     if (!el || el.nodeType !== 1) return false;
     try {
@@ -569,6 +585,8 @@
     } catch {
       /* ignore */
     }
+    // querySelector cannot see into open shadow — pierce one level for nested carts.
+    if (el.shadowRoot && rootLooksLikePlacementChrome(el.shadowRoot)) return true;
     return false;
   }
 
@@ -699,9 +717,14 @@
           }
         }
         // Only walk newly added hosts — not a full deep '*' scan per mutation.
-        if (addedEls.length) observePlacementRoots({ fromNodes: addedEls });
-        if (!mutationTouchesHostChrome(records)) return;
-        scheduleCollapsedTabPlacement(panel, 200);
+        // If we just observed a nested root that already holds ATC, re-place even when
+        // light-DOM querySelector cannot see into that shadow (count would otherwise be lost).
+        const newlyObserved = addedEls.length
+          ? observePlacementRoots({ fromNodes: addedEls })
+          : 0;
+        if (newlyObserved > 0 || mutationTouchesHostChrome(records)) {
+          scheduleCollapsedTabPlacement(panel, 200);
+        }
       });
       // Observe body + current open shadows before the first place pass.
       observePlacementRoots({ full: true });

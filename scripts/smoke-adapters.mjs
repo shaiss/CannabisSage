@@ -1994,6 +1994,14 @@ assert(pdpSrc.includes('clearPdpBuyboxChemInject'), 'PDP still refuses buy-colum
         /shadowRoot\.querySelectorAll\('\*'\)/.test(pdpSrc),
       'added-host walk discovers nested open shadow roots'
     );
+    assert(
+      pdpSrc.includes('newlyObserved') && pdpSrc.includes('newlyObserved > 0'),
+      'newly observed nested shadow roots trigger re-place (not discarded)'
+    );
+    assert(
+      pdpSrc.includes('rootLooksLikePlacementChrome') && pdpSrc.includes('el.shadowRoot'),
+      'placement chrome check pierces one open shadow level'
+    );
 
     // Regression: pre-existing host that attaches an open shadow root after watch starts.
     // attachShadow emits no childList — discovery must come from the late scan / re-place path.

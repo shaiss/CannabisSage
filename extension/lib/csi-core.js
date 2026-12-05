@@ -484,17 +484,9 @@
       });
     const listedThcFamilyMg = familyHasMg(['THC', 'THCA']);
     const listedCbdFamilyMg = familyHasMg(['CBD', 'CBDA']);
-    // Drop bare % siblings already copied into the family when an mg listing exists
-    // (e.g. React thc weight-% beside host-listed THCA mg) so display/$/mg see mg.
-    const dropNonMgFamily = (keys) => {
-      keys.forEach((k) => {
-        if (cannabinoids[k] == null) return;
-        const pot = parsePotency(cannabinoids[k]);
-        if (pot && pot.unit !== 'mg') delete cannabinoids[k];
-      });
-    };
-    if (listedThcFamilyMg) dropNonMgFamily(['THC', 'THCA', 'thc', 'thca']);
-    if (listedCbdFamilyMg) dropNonMgFamily(['CBD', 'CBDA', 'cbd', 'cbda']);
+    // Do not strip already-copied values: a host-listed THC% must survive beside a
+    // separately listed THCA mg. Bare React % is kept out by the family guards below
+    // (and by the Sunnyside bridge two-pass summarize).
 
     Object.entries(cannabinoidFields).forEach(([key, value]) => {
       if (value === undefined || value === null || Number.isNaN(value)) return;

@@ -1274,18 +1274,6 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
   assert(syThcaMg.cannabinoids?.THCA === '100mg', 'THCA mg preserved');
   assert(syThcaMg.cannabinoids?.totalTHC == null, 'bare totalTHC % not added over THCA mg');
   assert(syThcaMg.cannabinoids?.THC == null, 'bare potency thc not added when only THCA mg listed');
-  // Poisoned pair: bare weight-% THC already beside listed THCA mg — extract drops the %.
-  const syMixedFamily = CSI.extractProductData(
-    { cannabinoids: { THC: 0.17, THCA: '100mg' }, potency: { thc: 0.2 } },
-    'https://www.sunnyside.shop/product/thca-mg-poisoned'
-  );
-  assert(syMixedFamily.cannabinoids?.THCA === '100mg', 'mixed family keeps THCA mg');
-  assert(syMixedFamily.cannabinoids?.THC == null, 'mixed family drops bare THC % beside THCA mg');
-  assert(
-    CSI.readListedThcDisplay(syMixedFamily.cannabinoids)?.unit === 'mg' &&
-      CSI.readListedThcDisplay(syMixedFamily.cannabinoids)?.mg === 100,
-    'listed display shows THCA mg after extract drops bare sibling %'
-  );
   const syBridgeThcaMg = syBridgeFns.summarizeSunnyside(
     { id: 3, name: 'THCA Soft Chew', potency: { thc: 0.17, thca: 0.2, terps: 0.1 }, price: '$20.00' },
     { textContent: 'THCA Soft Chew THCA: 100mg $20.00', querySelector: () => null }
@@ -1293,6 +1281,29 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
   assert(syBridgeThcaMg.cannabinoids?.THCA === '100mg', 'sy bridge host THCA mg wins');
   assert(syBridgeThcaMg.cannabinoids?.THC == null, 'sy bridge skips bare thc when THCA mg listed');
   assert(syBridgeThcaMg.potency?.thc == null, 'sy bridge potency drops thc when THCA mg listed');
+  assert(
+    CSI.readListedThcDisplay(syBridgeThcaMg.cannabinoids)?.unit === 'mg' &&
+      CSI.readListedThcDisplay(syBridgeThcaMg.cannabinoids)?.mg === 100,
+    'listed display shows THCA mg when bridge omitted bare sibling %'
+  );
+  // Host listed both THC% and THCA mg — keep both; display prefers THC-first %.
+  const syBothListed = CSI.extractProductData(
+    { cannabinoids: { THC: 25.5, THCA: '100mg' }, potency: { thc: 0.2 } },
+    'https://www.sunnyside.shop/product/both-listed'
+  );
+  assert(syBothListed.cannabinoids?.THC === 25.5, 'host-listed THC % preserved beside THCA mg');
+  assert(syBothListed.cannabinoids?.THCA === '100mg', 'host-listed THCA mg preserved beside THC %');
+  assert(
+    CSI.readListedThcDisplay(syBothListed.cannabinoids)?.unit === 'percent' &&
+      CSI.readListedThcDisplay(syBothListed.cannabinoids)?.percent === 25.5,
+    'listed display prefers host THC % over sibling THCA mg'
+  );
+  const syBridgeBoth = syBridgeFns.summarizeSunnyside(
+    { id: 4, name: 'Mixed Labels', potency: { thc: 0.17, thca: 0.2 }, price: '$30.00' },
+    { textContent: 'Mixed Labels THC: 25.5% THCA: 100mg $30.00', querySelector: () => null }
+  );
+  assert(syBridgeBoth.cannabinoids?.THC === 25.5, 'sy bridge keeps host THC % with THCA mg');
+  assert(syBridgeBoth.cannabinoids?.THCA === '100mg', 'sy bridge keeps host THCA mg with THC %');
   const syHostPct = CSI.extractProductData(
     { cannabinoids: { THC: 25.5 }, potency: { thc: 20.1 } },
     'https://www.sunnyside.shop/product/flower-host-pct'

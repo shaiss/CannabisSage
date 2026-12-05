@@ -102,7 +102,7 @@
   /** Tailwind / computed flex-column under a Sweed product card. */
   function isFlexColumn(el) {
     if (!el) return false;
-    if (hasClassToken(el, 'flex-col')) return true;
+    if (hasClassToken(el, 'flex-col') || hasClassToken(el, 'flex-col-reverse')) return true;
     try {
       if (typeof getComputedStyle !== 'function') return false;
       const cs = getComputedStyle(el);
@@ -129,21 +129,22 @@
 
   function isFlexRow(el) {
     if (!el) return false;
+    // Prefer computed direction when available — do not fall through to class
+    // heuristics after observing a column, or flex-col-reverse / style-only
+    // columns get the row-wrap mount path and stretch again.
     try {
       const cs = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
-      if (
-        cs &&
-        (cs.display === 'flex' || cs.display === 'inline-flex') &&
-        (cs.flexDirection === 'row' || cs.flexDirection === 'row-reverse')
-      ) {
-        return true;
+      if (cs && (cs.display === 'flex' || cs.display === 'inline-flex')) {
+        return cs.flexDirection === 'row' || cs.flexDirection === 'row-reverse';
       }
     } catch {
-      /* fall through */
+      /* fall through to class heuristic */
     }
+    if (isFlexColumn(el)) return false;
     return (
       (el.classList?.contains?.('flex') || hasClassToken(el, 'flex')) &&
-      !hasClassToken(el, 'flex-col')
+      !hasClassToken(el, 'flex-col') &&
+      !hasClassToken(el, 'flex-col-reverse')
     );
   }
 

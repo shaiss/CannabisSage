@@ -11,8 +11,12 @@ export async function POST(req: NextRequest) {
   try {
     stripe = getStripe();
   } catch (err) {
-    // Environment/key mismatch: acknowledge and ignore.
-    if (err instanceof BillingUnavailableError) return NextResponse.json({ received: true });
+    // Environment/key mismatch is a server configuration failure, not an out-of-mode
+    // event. Answer with a retryable status so the provider redelivers once the
+    // configuration is fixed. Verified out-of-mode events are still acknowledged below.
+    if (err instanceof BillingUnavailableError) {
+      return NextResponse.json({ error: 'Not available' }, { status: 503 });
+    }
     throw err;
   }
   const secret = process.env.STRIPE_WEBHOOK_SECRET;

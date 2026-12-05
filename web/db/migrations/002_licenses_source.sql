@@ -27,7 +27,8 @@ WHERE source IS NULL;
 DO $$
 BEGIN
   IF NOT EXISTS (
-    SELECT 1 FROM pg_constraint WHERE conname = 'licenses_source_check'
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'licenses'::regclass AND conname = 'licenses_source_check'
   ) THEN
     ALTER TABLE licenses
       ADD CONSTRAINT licenses_source_check CHECK (source IN ('comp', 'live', 'test'));

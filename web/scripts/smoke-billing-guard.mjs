@@ -283,7 +283,10 @@ async function sectionWebhook() {
             const { POST } = h.load('app/api/webhook/route.ts');
             const res = await POST(makeRequest({ text: JSON.stringify(ev), headers: { 'stripe-signature': 'good' } }));
             const tag = `webhook ${envName}/${keyKind}/event.livemode=${evLive}/${ev.type}`;
-            eq(res.status, 200, `${tag} acked`);
+            const keyOk = expectAllowed(envName, KEY_IS_LIVE[keyKind], keyKind);
+            // Key/environment mismatch is a server configuration failure: retryable, no work.
+            // Verified out-of-mode events are acknowledged.
+            eq(res.status, keyOk ? 200 : 503, `${tag} ${keyOk ? 'acked' : 'retryable (configuration)'}`);
             if (expectAllowed(envName, evLive, keyKind)) {
               eq(neon.rows.length, 1, `${tag} processed`);
               eq(neon.rows[0].source ?? undefined, undefined, `${tag} (column-less store keeps no source)`);
@@ -500,6 +503,12 @@ async function sectionCheckoutPortalMock() {
 
 // ----------------------------------------- 3. SQL shape + pricing page markup
 async function sectionSqlAndPages() {
+  // Migration text: the constraint-exists lookup is scoped to the licenses table.
+  const migration = fs.readFileSync(path.join(webRoot, 'db/migrations/002_licenses_source.sql'), 'utf8');
+  ok(
+    /conrelid\s*=\s*'licenses'::regclass\s+AND\s+conname\s*=\s*'licenses_source_check'/.test(migration),
+    'migration constraint lookup is scoped to licenses'
+  );
   await withEnv(envFor('prod', 'live'), async () => {
     for (const sourceColumn of [false, true]) {
       const { h, neon } = boot({
@@ -575,7 +584,8 @@ const SC = {
       ok(threw && threw.name === 'BillingUnavailableError', 'test key refused in production');
       const ev = { type: 'checkout.session.completed', livemode: true, data: { object: { mode: 'subscription', subscription: 'sub_1' } } };
       const res = await h.load('app/api/webhook/route.ts').POST(makeRequest({ text: JSON.stringify(ev), headers: { 'stripe-signature': 'good' } }));
-      eq(res.status, 200, 'webhook acks');
+      eq(res.status, 503, 'webhook answers retryable under a refused key');
+      eq(res.body, { error: 'Not available' }, 'webhook neutral body');
       ok(!stripe.calls.includes('webhooks.constructEvent'), 'webhook ignored under a test key');
       eq(neon.rows.length, 0, 'nothing written');
     });
@@ -725,6 +735,7 @@ const SC = {
 const MUTATIONS = [
   ['billingModeGuard core', 'objectModeUnit', only('lib/billing-mode.ts', rep(/if \(isProductionEnv\(env\)\) return opts\.objectLive === true && opts\.keyLive === true;\n  return testBillingEnabled\(env\) && opts\.objectLive === false && opts\.keyLive === false;/, 'return true;'))],
   ['getStripe key-mode guard', 'testKeyInProduction', only('lib/stripe.ts', rep(/if \(!billingModeGuard\(\{ objectLive: keyLive, keyLive \}\)\) \{\n    throw new BillingUnavailableError\(\);\n  \}/, ''))],
+  ['webhook: configuration failure is retryable', 'testKeyInProduction', only('app/api/webhook/route.ts', rep(/\{ status: 503 \}/, '{ status: 200 }'))],
   ['session route: object mode', 'sessionObjectOnly', only('app/api/checkout/session/route.ts', rep(/!objectAllowed\(session, 'session-mode'\)/, 'false'))],
   ['session route: complete + paid', 'sessionSettledOnly', only('app/api/checkout/session/route.ts', rep(/!sessionIsComplete\(session, 'session-paid'\)/, 'false'))],
   ['ensureLicenseForSubscription', 'ensureSubscriptionOnly', only('lib/fulfillment.ts', rep(/!objectAllowed\(sub, 'ensure-subscription'\)/, 'false'))],

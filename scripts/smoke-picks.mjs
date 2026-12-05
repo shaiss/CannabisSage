@@ -678,7 +678,8 @@ assert(popupHtml.includes('id="picks-section"'), 'popup has picks section');
 const popupJs = fs.readFileSync(path.join(ext, 'popup/popup.js'), 'utf8');
 assert(popupJs.includes('loadPicksUi'), 'popup wires picks UI');
 assert(popupJs.includes('picksLoadVersion'), 'popup ignores stale picks loads');
-assert(popupJs.includes('picks-upgrade') && popupJs.includes('openUpgrade'), 'Free upsell uses Upgrade');
+assert(popupHtml.includes('picks-upgrade') && popupHtml.includes('Pro is coming soon'), 'Free picks surface says Pro is coming soon');
+assert(!popupJs.includes('openUpgrade'), 'picks surface does not open checkout');
 
 // Popup (chrome-extension origin): unproven Trulieve /shopd → null adapter → neutral empty state
 assert(

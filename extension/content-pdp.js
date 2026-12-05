@@ -318,7 +318,7 @@
   /**
    * Other-store soft matches from the same 6-hour TTL cache.
    * Pro (multiStore): list cached rows from other adapters.
-   * Free: quiet upsell, same Upgrade deep link as the listing note.
+   * Free: quiet note that Pro is coming soon (no checkout).
    * No other-store rows in cache → calm note. Never fetches a new host.
    */
   async function attachCrossStoreSoftMatch(product) {
@@ -990,9 +990,6 @@
     CSI.partners?.mountChip?.(panel);
 
     wirePanelChrome(panel);
-    panel.querySelector('[data-csi-cross-store-upgrade]')?.addEventListener('click', () => {
-      CSI.entitlement?.openUpgrade?.();
-    });
     panel.querySelector('[data-csi-bought]')?.addEventListener('click', async (event) => {
       const btn = event.target.closest('[data-csi-flag]');
       if (!btn) return;

@@ -822,15 +822,11 @@
       <datalist id="csi-terp-list">
         ${CSI.TERPENE_CANON.map((t) => `<option value="${t.name}"></option>`).join('')}
       </datalist>`
-          : `<span class="csi-filter-locked">Filters, sort & taste-map are Pro. <button type="button" id="csi-upgrade-btn" class="csi-upgrade-inline">Upgrade</button></span>`
+          : `<span class="csi-filter-locked">Filters, sort & taste-map are Pro. <span id="csi-upgrade-btn" class="csi-pro-coming-soon" data-csi-pro-coming-soon="1">Pro is coming soon</span></span>`
       }
     `;
     document.body.appendChild(filterBar);
     CSI.partners?.mountChip?.(filterBar);
-
-    filterBar.querySelector('#csi-upgrade-btn')?.addEventListener('click', () => {
-      CSI.entitlement?.openUpgrade?.();
-    });
 
     if (!pro) return;
 
@@ -1023,9 +1019,6 @@
     const el = holder.firstElementChild;
     if (!el) return;
     document.body.appendChild(el);
-    el.querySelector('[data-csi-soft-unlock-upgrade]')?.addEventListener('click', () => {
-      CSI.entitlement?.openUpgrade?.();
-    });
     el.querySelector('[data-csi-soft-unlock-dismiss]')?.addEventListener('click', () => {
       softUnlockDismissed = true;
       el.remove();

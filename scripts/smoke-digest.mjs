@@ -147,8 +147,10 @@ assert(
   /if\s*\(\s*!stillEnriching\s*\)\s*await noteSavedObservations/.test(listingSrc),
   'saved observations wait until listing cards finish loading'
 );
-assert(popupSrc.includes('digest-upgrade'), 'popup upsell control');
-assert(popupSrc.includes('openUpgrade'), 'popup upsell uses the site upgrade link');
+const popupHtmlSrc = fs.readFileSync(path.join(ext, 'popup/popup.html'), 'utf8');
+assert(popupHtmlSrc.includes('digest-upgrade'), 'popup locked digest surface');
+assert(popupHtmlSrc.includes('Pro is coming soon'), 'popup digest says Pro is coming soon');
+assert(!popupSrc.includes('openUpgrade'), 'popup digest does not open checkout');
 const bgSrc = fs.readFileSync(path.join(ext, 'background.js'), 'utf8');
 assert(bgSrc.includes('CSI_SET_DIGEST_BADGE'), 'badge is local action text');
 assert(bgSrc.includes('CSI_SAVED_WATCH'), 'saved-watch writes are serialized in the service worker');

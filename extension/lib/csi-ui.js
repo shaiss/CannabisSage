@@ -414,8 +414,10 @@
         `<span class="csi-badge csi-badge-error" title="${CSI.escapeHtml(product?.error || 'Fetch failed')}">Chem unavailable</span>`
       );
     } else {
+      // When retail already shows potency, suppress duplicate THC/CBD chips — do not
+      // treat that as "No chem data" (the host label is the chem).
       const hasVisibleChem = !!top || (!suppressCann && (thcLead || cbd));
-      if (status === 'empty' || !hasVisibleChem) {
+      if (status === 'empty' || (!hasVisibleChem && !suppressCann)) {
         chips.push(`<span class="csi-badge csi-badge-empty">No chem data</span>`);
       } else {
         if (!suppressCann) {

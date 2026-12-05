@@ -3653,6 +3653,24 @@ const mixedBadge = CSI.ui.buildListingBadgeChips({
   status: 'ok'
 }).join('');
 assert(mixedBadge.includes('THC 22.0%') && !mixedBadge.includes('THCA 30'), 'listing badge uses listed THC when both exist');
+{
+  const suppressAdapter = {
+    shouldSuppressListingCannabinoidBadges: () => true
+  };
+  const suppressed = CSI.ui
+    .buildListingBadgeChips({
+      product: { cannabinoids: { THC: '100mg' } },
+      status: 'ok',
+      adapter: suppressAdapter,
+      cardEl: { textContent: 'THC: 100mg' }
+    })
+    .join('');
+  assert(
+    !/No chem data/i.test(suppressed),
+    'host-suppressed potency does not show No chem data'
+  );
+  assert(!/THC 100/.test(suppressed), 'host-suppressed potency omits duplicate THC chip');
+}
 assert(
   CSI.ui.buildTooltipContent({ status: 'error', error: 'Fetch failed' }).includes(
     'Could not load listed chemistry. Fetch failed'

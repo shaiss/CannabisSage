@@ -1965,13 +1965,18 @@ assert(pdpSrc.includes('clearPdpBuyboxChemInject'), 'PDP still refuses buy-colum
     assert(pdpSrc.includes('querySelectorAllDeep'), 'PDP obstacle scan pierces open shadow roots');
     assert(pdpSrc.includes('queryHostAll'), 'PDP uses deep host query helper');
     assert(pdpSrc.includes('iframe#launcher'), 'PDP treats Zendesk launcher as obstacle');
+    assert(pdpSrc.includes('pushCornerChat'), 'chat/help obstacles require fixed corner placement');
+    assert(pdpSrc.includes('elementIsFixedOrSticky'), 'chat launchers must be fixed/sticky');
     assert(pdpSrc.includes('observePlacementRoots'), 'PDP observes open shadow roots for late ATC');
     assert(pdpSrc.includes('startLateShadowRootScan'), 'PDP scans for late attachShadow on existing hosts');
     assert(pdpSrc.includes('tabShadowScanTimer'), 'late shadow scan is cleaned up with placement watchers');
+    assert(pdpSrc.includes('full: true'), 'full shadow discovery is limited to initial/late scans');
+    assert(pdpSrc.includes('fromNodes'), 'mutation path only walks newly added hosts for shadow roots');
     assert(
-      /observePlacementRoots\(\)\s*>\s*0/.test(pdpSrc) || pdpSrc.includes('observePlacementRoots() > 0'),
+      pdpSrc.includes('observePlacementRoots({ full: true })'),
       'new shadow roots from the late scan trigger re-place'
     );
+    assert(pdpSrc.includes('nodeLooksLikePlacementChrome'), 'shadow churn ignores non-CTA mutations');
 
     // Regression: pre-existing host that attaches an open shadow root after watch starts.
     // attachShadow emits no childList — discovery must come from the late scan / re-place path.

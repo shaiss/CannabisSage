@@ -464,7 +464,17 @@
       }
     );
 
-    // Fixed/sticky help-chat launchers (Zendesk #launcher, Intercom-style widgets).
+    // Fixed/sticky corner chat launchers only (Zendesk #launcher, Intercom-style).
+    // Require fixed/sticky + bottom-corner so in-page "help"/"chat" copy is ignored.
+    const pushCornerChat = (el, maxSide = 160) => {
+      if (!el || seen.has(el)) return;
+      if (!elementIsFixedOrSticky(el)) return;
+      const r = el.getBoundingClientRect();
+      if (r.width > maxSide || r.height > maxSide) return;
+      const nearBottom = r.bottom > window.innerHeight - 140;
+      const nearSide = r.left < 140 || r.right > window.innerWidth - 140;
+      if (nearBottom && nearSide) pushEl(el);
+    };
     queryHostAll(
       [
         'iframe#launcher',
@@ -477,20 +487,8 @@
         '[role="button"][aria-label*="chat" i]',
         '[role="button"][aria-label*="help" i]'
       ].join(', ')
-    ).forEach((el) => {
-      const r = el.getBoundingClientRect();
-      if (r.width > 160 || r.height > 160) return;
-      pushEl(el);
-    });
-    queryHostAll('iframe').forEach((el) => {
-      if (seen.has(el)) return;
-      if (!elementIsFixedOrSticky(el)) return;
-      const r = el.getBoundingClientRect();
-      if (r.width > 120 || r.height > 120) return;
-      const nearBottom = r.bottom > window.innerHeight - 140;
-      const nearSide = r.left < 140 || r.right > window.innerWidth - 140;
-      if (nearBottom && nearSide) pushEl(el);
-    });
+    ).forEach((el) => pushCornerChat(el, 160));
+    queryHostAll('iframe').forEach((el) => pushCornerChat(el, 120));
 
     return out;
   }
@@ -498,7 +496,7 @@
   function placeCollapsedTab(panel) {
     if (!panel || !panel.isConnected || !CSI.ui?.pickCollapsedTabSlot) return;
     // Pick up open roots attached since the last pass (attachShadow is silent).
-    observePlacementRoots();
+    observePlacementRoots({ full: true });
     const applyOnce = () => {
       if (!panel.isConnected) return;
       const box = panel.getBoundingClientRect();
@@ -532,10 +530,34 @@
     }, delayMs);
   }
 
+  function nodeLooksLikePlacementChrome(el) {
+    if (!el || el.nodeType !== 1) return false;
+    try {
+      if (el.matches?.('button, a, [role="button"], h1, iframe, input[type="submit"], input[type="button"]')) {
+        return true;
+      }
+      if (el.querySelector?.('button, a, [role="button"], h1, iframe, input[type="submit"], input[type="button"]')) {
+        return true;
+      }
+    } catch {
+      /* invalid matches in this root */
+    }
+    return false;
+  }
+
   function mutationTouchesHostChrome(records) {
     for (const rec of records || []) {
-      // ShadowRoot targets (Jane Boost hydrate) have no closest(); treat as host chrome.
-      if (rec.target && (rec.target.nodeType === 11 || rec.target.host)) return true;
+      const isShadowTarget = rec.target && (rec.target.nodeType === 11 || rec.target.host);
+      if (isShadowTarget) {
+        // Ignore toast/spinner churn inside Jane Boost; only CTA / title / launcher structure.
+        for (const node of rec.addedNodes || []) {
+          if (nodeLooksLikePlacementChrome(node)) return true;
+        }
+        for (const node of rec.removedNodes || []) {
+          if (nodeLooksLikePlacementChrome(node)) return true;
+        }
+        continue;
+      }
       const nodes = [];
       if (rec.target) nodes.push(rec.target);
       if (rec.addedNodes && rec.addedNodes.length) nodes.push(...rec.addedNodes);
@@ -550,11 +572,21 @@
     return false;
   }
 
+  /** Light-tree walk for open shadow roots under a newly added host (no full-document scan). */
+  function collectOpenShadowRootsFrom(node, out) {
+    if (!node || node.nodeType !== 1) return;
+    if (node.shadowRoot) out.push(node.shadowRoot);
+    const kids = node.children;
+    if (!kids || !kids.length) return;
+    for (let i = 0; i < kids.length; i += 1) collectOpenShadowRootsFrom(kids[i], out);
+  }
+
   /**
    * Observe document.body plus open shadow roots so late ATC chrome triggers re-place.
-   * @returns {number} count of newly observed roots (attachShadow itself emits no childList).
+   * Prefer `{ fromNodes }` on mutations; use `{ full: true }` only for initial / late attachShadow polls.
+   * @returns {number} count of newly observed roots.
    */
-  function observePlacementRoots() {
+  function observePlacementRoots({ full = false, fromNodes = null } = {}) {
     if (!tabMutationObserver || !document.body) return 0;
     if (!tabObservedRoots) tabObservedRoots = new WeakSet();
     let added = 0;
@@ -569,9 +601,15 @@
       }
     };
     tryObserve(document.body);
-    queryHostAll('*').forEach((el) => {
-      if (el.shadowRoot) tryObserve(el.shadowRoot);
-    });
+    if (full) {
+      queryHostAll('*').forEach((el) => {
+        if (el.shadowRoot) tryObserve(el.shadowRoot);
+      });
+    } else if (fromNodes && fromNodes.length) {
+      const roots = [];
+      for (const node of fromNodes) collectOpenShadowRootsFrom(node, roots);
+      roots.forEach(tryObserve);
+    }
     return added;
   }
 
@@ -593,7 +631,7 @@
         tabShadowScanTimer = null;
         return;
       }
-      if (observePlacementRoots() > 0) scheduleCollapsedTabPlacement(panel, 50);
+      if (observePlacementRoots({ full: true }) > 0) scheduleCollapsedTabPlacement(panel, 50);
     }, 500);
   }
 
@@ -607,12 +645,19 @@
     if (typeof MutationObserver !== 'undefined' && document.body) {
       // childList only — ignore characterData churn from live menus.
       tabMutationObserver = new MutationObserver((records) => {
-        observePlacementRoots();
+        const addedEls = [];
+        for (const rec of records || []) {
+          for (const n of rec.addedNodes || []) {
+            if (n.nodeType === 1) addedEls.push(n);
+          }
+        }
+        // Only walk newly added hosts — not a full deep '*' scan per mutation.
+        if (addedEls.length) observePlacementRoots({ fromNodes: addedEls });
         if (!mutationTouchesHostChrome(records)) return;
         scheduleCollapsedTabPlacement(panel, 200);
       });
       // Observe body + current open shadows before the first place pass.
-      observePlacementRoots();
+      observePlacementRoots({ full: true });
       startLateShadowRootScan(panel);
     }
     placeCollapsedTab(panel);

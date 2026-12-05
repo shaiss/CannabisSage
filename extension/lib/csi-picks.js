@@ -132,12 +132,15 @@
   }
 
   function productRatioKey(product) {
+    const listed = CSI.readListedThcDisplay?.(product && product.cannabinoids);
     const thc = CSI.readListedThcPercent?.(product && product.cannabinoids);
     const cbd = readCbdPercent(product && product.cannabinoids);
     const cbg = readCbgPercent(product && product.cannabinoids);
     const thcN = thc != null && thc > 0 ? thc : 0;
     const cbdN = cbd != null && cbd > 0 ? cbd : 0;
     const cbgN = cbg != null && cbg > 0 ? cbg : 0;
+    // Labeled THC range: keep display elsewhere; matching treats magnitude as unknown.
+    if (listed && listed.rangeText && !(thcN > 0)) return null;
     if (!(thcN > 0 || cbdN > 0 || cbgN > 0)) return null;
     if (cbgN >= 5 && cbgN >= Math.max(thcN, cbdN) * 0.5) return 'cbg-forward';
     if (cbdN >= 1 && thcN > 0) {

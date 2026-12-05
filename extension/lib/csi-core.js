@@ -421,6 +421,24 @@
     return null;
   }
 
+  /**
+   * True when the preferred listed THC family value is milligrams (scalar or range).
+   * Used so $/mg never falls back to a percent (e.g. THCA) for an mg-labeled product.
+   */
+  function listedThcIsMgFamily(cannabinoids) {
+    if (!cannabinoids) return false;
+    for (const c of [
+      cannabinoids.THC,
+      cannabinoids.thc,
+      cannabinoids.totalTHC,
+      cannabinoids.total_thc
+    ]) {
+      const pot = parsePotency(c);
+      if (pot && pot.unit === 'mg') return true;
+    }
+    return false;
+  }
+
   function activeAdapter() {
     return global.CSI?.registry?.getActiveAdapter?.() || global.CSI?._activeAdapter || null;
   }
@@ -1068,6 +1086,8 @@
     if (thcMgListed != null && thcMgListed > 0) {
       return price / thcMgListed;
     }
+    // Mg-labeled product (including mg ranges) — never convert via percent/THCA.
+    if (listedThcIsMgFamily(cannabinoids)) return null;
     // Percent-of-weight × package grams (flower / concentrate semantics).
     const thcPct = readThcPercent(cannabinoids);
     if (thcPct == null || thcPct <= 0) return null;

@@ -1533,6 +1533,10 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
     assert(parsed.cannabinoids?.CBN == null, 'pdp-related must not borrow related CBN');
     assert(parsed.cannabinoids?.THC !== '1000mg', 'pdp-related must not borrow related 1000mg');
     assert(parsed.cannabinoids?.THC !== '500mg', 'pdp-related must not borrow related 500mg');
+    assert(
+      parsed.name === 'Acai Embrace Soft Troches',
+      `pdp-related name stays primary, got ${parsed.name}`
+    );
   }
 
   // No primary node / no title page — show nothing (no body fallback)
@@ -3636,6 +3640,14 @@ assert(
   assert(/20\.1–20\.3%/.test(csvRange), 'CSV export keeps THC rangeText');
   assert(CSI.parsePotency('20%–25%')?.rangeText === '20–25%', 'parsePotency dual-% range');
   assert(CSI.parsePotency('20%–25mg') == null, 'parsePotency rejects mixed-unit range');
+  assert(
+    CSI.dollarsPerMgThc(25, { THC: '100–200mg', THCA: 1 }, 1) == null,
+    'mg-range THC does not fall back to percent $/mg'
+  );
+  assert(
+    CSI.dollarsPerMgThc(25, { THC: '100mg' }, 1) === 0.25,
+    'scalar mg THC still drives $/mg'
+  );
   const fmtMg = CSI.ui.formatCannabinoids({ THC: '100.00MG', CBD: '200mg' });
   assert(/THC:\s*100\.00mg/.test(fmtMg) && !/THC:[^<]*%/.test(fmtMg), 'formatCannabinoids shows mg not %');
   assert(/CBD:\s*200\.00mg/.test(fmtMg), 'formatCannabinoids CBD mg');

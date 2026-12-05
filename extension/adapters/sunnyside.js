@@ -389,8 +389,9 @@
       }
     }
 
-    // Prefer a non-empty product-name; skip empty h1 (live Sunnyside often has none).
-    const titleFrom = (root) => {
+    // Prefer a non-empty product-name inside the primary node; skip empty h1.
+    // Never take related-product `.product-name` from the whole document.
+    const titleFromPrimary = (root) => {
       if (!root?.querySelectorAll) return '';
       const nodes = root.querySelectorAll('h2.product-name, .product-name, h1');
       for (const el of nodes) {
@@ -399,10 +400,14 @@
       }
       return '';
     };
+    const h1Only = (root) => {
+      if (!root?.querySelector) return '';
+      return String(root.querySelector('h1')?.textContent || '').trim();
+    };
     const title =
-      titleFrom(primary) ||
-      titleFrom(doc) ||
+      titleFromPrimary(primary) ||
       doc.title?.split('|')[0]?.trim() ||
+      h1Only(doc) ||
       undefined;
     const priceScope = primary ? spacedText(primary) : '';
     const price = CSI.parsePrice(priceScope) || CSI.parsePrice(doc.body?.innerText || '');

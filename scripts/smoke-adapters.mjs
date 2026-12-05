@@ -22,11 +22,78 @@ function loadScripts(files, sandbox) {
 
 class FakeDOMParser {
   parseFromString(html) {
+    const src = String(html || '');
+    const bodyText = src.replace(/<[^>]+>/g, ' ');
+    const titleTag = src.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
+    const docTitle = titleTag ? titleTag[1].replace(/<[^>]+>/g, '').trim() : '';
+    const h1m = src.match(/<h1\b[^>]*>([\s\S]*?)<\/h1>/i);
+    const h1Present = !!h1m;
+    const h1Text = h1m ? h1m[1].replace(/<[^>]+>/g, '').trim() : '';
+    const h2m = src.match(/<h2\b[^>]*class="[^"]*product-name[^"]*"[^>]*>([\s\S]*?)<\/h2>/i);
+    const h2Text = h2m ? h2m[1].replace(/<[^>]+>/g, '').trim() : '';
+    const productSingleM = src.match(
+      /<div\b[^>]*data-cy="ProductSingle"[^>]*>([\s\S]*?)(?=<div\b[^>]*class="[^"]*related-products|<\/main>|$)/i
+    );
+    const potencyCardM = src.match(
+      /<div\b[^>]*data-cy="PotencyDetailsCard"[^>]*>([\s\S]*?)<\/div>\s*(?:<hr|<div\b)/i
+    );
+    let chemScope = bodyText;
+    if (h1m && h1Text) {
+      const h1At = src.toLowerCase().indexOf('<h1');
+      const fromH1 = h1At >= 0 ? src.slice(h1At) : src;
+      chemScope = fromH1.replace(/<[^>]+>/g, ' ');
+    }
+    const h1El = h1Present
+      ? {
+          textContent: h1Text,
+          contains: () => false,
+          ...(h1Text ? { _chemScopeText: chemScope } : {})
+        }
+      : null;
+    const h2El = h2Text
+      ? { textContent: h2Text, contains: () => false, _chemScopeText: chemScope }
+      : null;
+    const productSingleEl = productSingleM
+      ? {
+          textContent: productSingleM[0].replace(/<[^>]+>/g, ' '),
+          contains: () => false
+        }
+      : null;
+    const potencyCardEl = potencyCardM
+      ? {
+          textContent: potencyCardM[0].replace(/<[^>]+>/g, ' '),
+          contains: () => false
+        }
+      : null;
     return {
-      body: { textContent: html.replace(/<[^>]+>/g, ' '), innerText: html.replace(/<[^>]+>/g, ' ') },
-      title: '',
-      querySelector: () => null,
-      querySelectorAll: () => []
+      body: { textContent: bodyText, innerText: bodyText },
+      title: docTitle,
+      createTreeWalker: undefined,
+      querySelector: (sel) => {
+        const s = String(sel || '');
+        if (s === 'h1' || /^h1\b/i.test(s)) return h1El;
+        if (/h2\.product-name|\.product-name|ProductName|product-title/i.test(s)) return h2El;
+        if (/ProductSingle/i.test(s)) return productSingleEl;
+        if (/PotencyDetailsCard/i.test(s)) return potencyCardEl;
+        return null;
+      },
+      querySelectorAll: (sel) => {
+        const s = String(sel || '');
+        if (/^h[3-6]/i.test(s) || /,/.test(s)) {
+          const out = [];
+          const re = /<(h[3-6])\b[^>]*>([\s\S]*?)<\/\1>/gi;
+          let m;
+          while ((m = re.exec(src))) {
+            out.push({
+              textContent: m[2].replace(/<[^>]+>/g, '').trim(),
+              closest: () => null,
+              innerText: m[2].replace(/<[^>]+>/g, '').trim()
+            });
+          }
+          return out;
+        }
+        return [];
+      }
     };
   }
 }
@@ -1167,18 +1234,278 @@ const mgTerravida = CSI.adapters.terravida.parseProductHtml(
 );
 assert(mgTerravida.cannabinoids?.THC === '100mg', 'TerraVida alias shares mg labValue');
 
-// Sunnyside HTML scrape
+// Sunnyside HTML scrape — keep host labels as labeled strings (no bare number / no mg↔%)
 const syHtml = `<html><body><h1>Widget</h1><p>THC: 25.5%</p><h3>Terpenes</h3><div>Limonene 0.55% Beta-Myrcene 0.22%</div></body></html>`;
 const syParsed = CSI.adapters.sunnyside.parseProductHtml(
   syHtml,
   'https://www.sunnyside.shop/product/1'
 );
-assert(String(syParsed.cannabinoids.THC) === '25.5', 'sy thc');
+assert(String(syParsed.cannabinoids.THC) === '25.5%', 'sy thc labeled %');
 assert(
   Array.isArray(syParsed.terpenes) && syParsed.terpenes.some((t) => t.name === 'Limonene'),
   'sy limonene'
 );
 assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
+
+// ---------------------------------------------------------------------------
+// #115 part 1 — Sunnyside fixture-backed potency (host labels win; blank > wrong)
+// ---------------------------------------------------------------------------
+{
+  const fixturesDir = path.join(root, 'scripts/fixtures/sunnyside');
+  const loadFixture = (name) => {
+    const html = fs.readFileSync(path.join(fixturesDir, `${name}.html`), 'utf8');
+    const meta = JSON.parse(fs.readFileSync(path.join(fixturesDir, `${name}.meta.json`), 'utf8'));
+    return { html, meta };
+  };
+  const firstCardText = (html) => {
+    const m = String(html).match(
+      /data-cy="ProductListItem"[\s\S]*?<\/button>/i
+    );
+    return m ? m[0].replace(/<[^>]+>/g, ' ') : '';
+  };
+
+  // Listing: troche / flower / vape / edible — exact host-labeled value
+  for (const name of ['listing-troche', 'listing-flower', 'listing-vape', 'listing-edible']) {
+    const { html, meta } = loadFixture(name);
+    const cardText = firstCardText(html);
+    assert(cardText, `${name}: first ProductListItem text`);
+    const hints = CSI.adapters.sunnyside.parseListingHints({
+      textContent: cardText,
+      querySelector: () => null,
+      closest: () => null,
+      parentElement: null
+    });
+    assert(
+      hints.cannabinoids?.THC === meta.expectedThc,
+      `${name}: expected THC ${meta.expectedThc}, got ${hints.cannabinoids?.THC}`
+    );
+    assert(
+      CSI.adapters.sunnyside.shouldSuppressListingCannabinoidBadges({
+        textContent: cardText,
+        querySelector: (sel) =>
+          String(sel).includes('product-potency') || String(sel).includes('ProductCardPotency')
+            ? { textContent: cardText }
+            : null,
+        closest: () => null
+      }) === true,
+      `${name}: suppress duplicate host potency badge`
+    );
+  }
+
+  // PDP troche — host package mg, never weight-%
+  {
+    const { html, meta } = loadFixture('pdp-troche');
+    const parsed = CSI.adapters.sunnyside.parseProductHtml(html, meta.url);
+    assert(
+      parsed.cannabinoids?.THC === meta.expectedThc,
+      `pdp-troche: expected ${meta.expectedThc}, got ${parsed.cannabinoids?.THC}`
+    );
+    assert(CSI.parsePercent(parsed.cannabinoids.THC) == null, 'pdp-troche: parsePercent rejects mg');
+    assert(CSI.readThcMg(parsed.cannabinoids) === 100, 'pdp-troche: readThcMg 100');
+  }
+
+  // PDP flower — Total THC % (not chip delta-9 THC: 0.58%)
+  {
+    const { html, meta } = loadFixture('pdp-flower');
+    const parsed = CSI.adapters.sunnyside.parseProductHtml(html, meta.url);
+    assert(
+      parsed.cannabinoids?.THC === meta.expectedThc,
+      `pdp-flower: expected ${meta.expectedThc}, got ${parsed.cannabinoids?.THC}`
+    );
+    assert(parsed.cannabinoids?.THC !== '0.58%', 'pdp-flower: must not use chip delta-9 over Total THC');
+  }
+
+  // Related products — primary 100mg; never borrow related 1000mg / 500mg
+  {
+    const { html, meta } = loadFixture('pdp-related');
+    const parsed = CSI.adapters.sunnyside.parseProductHtml(html, meta.url);
+    assert(
+      parsed.cannabinoids?.THC === meta.expectedThc,
+      `pdp-related: expected ${meta.expectedThc}, got ${parsed.cannabinoids?.THC}`
+    );
+    assert(parsed.cannabinoids?.THC !== '1000mg', 'pdp-related: must not borrow related 1000mg');
+    assert(parsed.cannabinoids?.THC !== '500mg', 'pdp-related: must not borrow related 500mg');
+  }
+
+  // Empty h1 — fall back to product-name / ProductSingle (still primary 100mg)
+  {
+    const { html, meta } = loadFixture('pdp-empty-h1');
+    const parsed = CSI.adapters.sunnyside.parseProductHtml(html, meta.url);
+    assert(
+      parsed.cannabinoids?.THC === meta.expectedThc,
+      `pdp-empty-h1: expected ${meta.expectedThc}, got ${parsed.cannabinoids?.THC}`
+    );
+  }
+
+  // When unsure (no title / no ProductSingle) — show nothing
+  {
+    const unsure = CSI.adapters.sunnyside.parseProductHtml(
+      `<html><body><p>Mystery item THC: 100mg $25.00</p></body></html>`,
+      'https://www.sunnyside.shop/product/mystery'
+    );
+    assert(
+      unsure.cannabinoids?.THC == null,
+      `title-less page keeps no HTML THC, got ${unsure.cannabinoids?.THC}`
+    );
+  }
+
+  // Gram-labeled flower must not invent mg from a stray mg figure
+  {
+    const gramNoMg = CSI.adapters.sunnyside.parseListingHints({
+      textContent: 'Blue Dream 3.5g THC: 25.5% $45.00',
+      querySelector: () => null,
+      closest: () => null,
+      parentElement: null
+    });
+    assert(gramNoMg.cannabinoids?.THC === '25.5%', `gram flower keeps %, got ${gramNoMg.cannabinoids?.THC}`);
+  }
+
+  // Live Phoenixville capture JSON (#116 fixture port) — bridge host/package mg wins
+  const liveCapture = JSON.parse(
+    fs.readFileSync(path.join(root, 'scripts/fixtures/sunnyside-issue-115-live-capture.json'), 'utf8')
+  );
+  assert(liveCapture.hostVisibleThc?.listing_bits === 'THC: 100mg', 'live capture listing host label');
+  const syBridgeCode = fs.readFileSync(path.join(ext, 'bridge.js'), 'utf8');
+  const sySumStart = syBridgeCode.indexOf('function parseListedCannabinoid');
+  const sySumEnd = syBridgeCode.indexOf('function summarizeZenleaf');
+  assert(sySumStart >= 0 && sySumEnd > sySumStart, 'locate sunnyside mg helpers in bridge.js');
+  const syBridgeDeps = `
+    function parsePrice(text) {
+      if (text == null || text === '') return null;
+      if (typeof text === 'number' && !Number.isNaN(text) && text > 0) return text;
+      const raw = String(text).replace(/,/g, '').trim();
+      const withDollar = raw.match(/\\$\\s*([0-9]+(?:\\.[0-9]+)?)/);
+      if (withDollar) return parseFloat(withDollar[1]);
+      if (/^[0-9]+(?:\\.[0-9]+)?$/.test(raw)) {
+        const n = parseFloat(raw);
+        return Number.isNaN(n) || !(n > 0) ? null : n;
+      }
+      return null;
+    }
+    function provenanceRaw() { return undefined; }
+  `;
+  const syBridgeFns = vm.runInNewContext(
+    `${syBridgeDeps}\n${syBridgeCode.slice(sySumStart, sySumEnd)}\n({ parseListedCannabinoid, summarizeSunnyside, sunnysidePotencyForExtract })`,
+    { console }
+  );
+  const bitsIn = liveCapture.fixtures.listing_bits_bridgeInput;
+  const bitsBridge = syBridgeFns.summarizeSunnyside(bitsIn.product, {
+    textContent: bitsIn.hostText,
+    querySelector: () => null
+  });
+  assert(
+    bitsBridge.cannabinoids?.THC === '100mg',
+    `live bits host mg wins, got ${bitsBridge.cannabinoids?.THC}`
+  );
+  assert(bitsBridge.potency?.thc == null, 'live bits drops bare weight-% thc');
+  const bitsNoHost = syBridgeFns.summarizeSunnyside(bitsIn.product, {
+    textContent: 'Bits Acai Embrace Soft Troches 20ct Hybrid $25.00',
+    querySelector: () => null
+  });
+  assert(
+    bitsNoHost.cannabinoids?.THC === '100mg',
+    `live bits usable_thc→mg without host label, got ${bitsNoHost.cannabinoids?.THC}`
+  );
+  // Gram flower: host % wins over usable_thc package-mg heuristic
+  const flowerKeepsPct = syBridgeFns.summarizeSunnyside(
+    {
+      id: 5,
+      name: 'Blue Dream 3.5g',
+      usable_thc: 80,
+      weight: '3.5g',
+      potency: { thc: 0.5 },
+      price: 45
+    },
+    { textContent: 'Blue Dream THC: 25.5% 3.5g $45.00', querySelector: () => null, tagName: 'DIV' }
+  );
+  assert(
+    flowerKeepsPct.cannabinoids?.THC === '25.5%',
+    `card-scoped host % kept over usable_thc, got ${flowerKeepsPct.cannabinoids?.THC}`
+  );
+  // extractProductData must not overwrite bridge mg with bare potency %
+  const extracted = CSI.extractProductData(
+    {
+      id: bitsBridge.id,
+      name: bitsBridge.name,
+      cannabinoids: bitsBridge.cannabinoids,
+      potency: bitsBridge.potency
+    },
+    'https://www.sunnyside.shop/product/7785851'
+  );
+  assert(extracted.cannabinoids?.THC === '100mg', 'extractProductData keeps mg over potency %');
+}
+
+// ---------------------------------------------------------------------------
+// Zen Leaf output unchanged vs main baselines (existing fixtures; #115 part 1)
+// ---------------------------------------------------------------------------
+{
+  const zlFlowerHtml = `
+<script>self.__next_f.push([1,"labTests\\":{\\"thc\\":{\\"value\\":[20.1,22.4],\\"unitAbbr\\":\\"%\\"},\\"cbd\\":null,\\"displayThc\\":{\\"value\\":[20.1,22.4],\\"unitAbbr\\":\\"%\\",\\"label\\":\\"THC\\"},\\"terpenes\\":{\\"value\\":[1.2,1.8],\\"unitAbbr\\":\\"%\\"},\\"tac\\":null},\\"saleType\\":\\"Both\\",\\"price\\":45,\\"promoPrice\\":32.5"])</script>
+<h1>Test Flower</h1>
+<p>THC : 20.1 - 22.4% TERP: 1.2 - 1.8%</p>
+<p>Limonene 0.4% Myrcene 0.3%</p>
+`;
+  const zlMgHtml = `
+<script>self.__next_f.push([1,"labTests\\":{\\"thc\\":{\\"value\\":[100],\\"unitAbbr\\":\\"MG\\",\\"text\\":null},\\"cbd\\":{\\"value\\":[200],\\"unitAbbr\\":\\"MG\\",\\"text\\":null},\\"displayThc\\":null,\\"terpenes\\":{\\"value\\":[0.009],\\"unitAbbr\\":\\"%\\"},\\"tac\\":null},\\"saleType\\":\\"Both\\",\\"price\\":26,\\"unitSize\\":{\\"value\\":10,\\"unitAbbr\\":\\"MG\\"}"])</script>
+<h1>Concord Grape RSO Troches</h1>
+<p>THC: 100.00MG</p>
+`;
+  const zlFlower = CSI.adapters.zenleaf.parseProductHtml(
+    zlFlowerHtml,
+    'https://zenleafdispensaries.com/locations/malvern/recreational-menu/menu/flower-709/x-1'
+  );
+  const zlMg = CSI.adapters.zenleaf.parseProductHtml(
+    zlMgHtml,
+    'https://zenleafdispensaries.com/locations/abington/medical-menu/menu/troches-3291/x-1'
+  );
+  // Baselines frozen from main c5493ef (Zen Leaf adapter untouched in this PR).
+  assert(zlFlower.cannabinoids?.THC > 20 && zlFlower.cannabinoids.THC < 23, 'zl baseline flower thc');
+  assert(zlFlower.price === 32.5 || zlFlower.price === 45, 'zl baseline flower price');
+  assert(zlFlower.onSale === true, 'zl baseline flower sale');
+  assert(zlMg.cannabinoids?.THC === '100mg', 'zl baseline mg thc');
+  assert(zlMg.cannabinoids?.CBD === '200mg', 'zl baseline mg cbd');
+  assert(CSI.parsePercent(zlMg.cannabinoids.THC) == null, 'zl baseline parsePercent rejects mg');
+  assert(CSI.readThcMg(zlMg.cannabinoids) === 100, 'zl baseline readThcMg');
+  // Diff against main's zenleaf.js parse of the same fixtures (must be identical).
+  const mainZlCode = execFileSync('git', ['show', 'c5493ef:extension/adapters/zenleaf.js'], {
+    cwd: root,
+    encoding: 'utf8'
+  });
+  const mainCtx = vm.createContext({
+    console,
+    location: { ...sandbox.location },
+    document: { querySelectorAll: () => [], querySelector: () => null, body: null },
+    DOMParser: FakeDOMParser,
+    URL,
+    CSS: { escape: (s) => s },
+    globalThis: null,
+    window: null,
+    chrome: undefined,
+    localStorage: { getItem: () => null }
+  });
+  mainCtx.globalThis = mainCtx;
+  mainCtx.window = mainCtx;
+  for (const f of ['lib/csi-packaged-paths.js', 'lib/csi-core.js', 'adapters/interface.js']) {
+    vm.runInContext(fs.readFileSync(path.join(ext, f), 'utf8'), mainCtx, { filename: f });
+  }
+  vm.runInContext(mainZlCode, mainCtx, { filename: 'zenleaf-main.js' });
+  const mainFlower = mainCtx.CSI.adapters.zenleaf.parseProductHtml(
+    zlFlowerHtml,
+    'https://zenleafdispensaries.com/locations/malvern/recreational-menu/menu/flower-709/x-1'
+  );
+  const mainMg = mainCtx.CSI.adapters.zenleaf.parseProductHtml(
+    zlMgHtml,
+    'https://zenleafdispensaries.com/locations/abington/medical-menu/menu/troches-3291/x-1'
+  );
+  assert(
+    JSON.stringify(zlFlower.cannabinoids) === JSON.stringify(mainFlower.cannabinoids),
+    `zenleaf flower cannabinoids unchanged vs main: got ${JSON.stringify(zlFlower.cannabinoids)} vs ${JSON.stringify(mainFlower.cannabinoids)}`
+  );
+  assert(
+    JSON.stringify(zlMg.cannabinoids) === JSON.stringify(mainMg.cannabinoids),
+    `zenleaf mg cannabinoids unchanged vs main: got ${JSON.stringify(zlMg.cannabinoids)} vs ${JSON.stringify(mainMg.cannabinoids)}`
+  );
+}
 
 // iHeartJane / RISE flight-payload sample (verified shape from live KoP PDP HTML)
 const janeHtml = `

@@ -43,9 +43,17 @@
   }
 
   function parsePrice(text) {
-    if (!text) return null;
-    const m = String(text).replace(/,/g, '').match(/\$\s*([0-9]+(?:\.[0-9]+)?)/);
-    return m ? parseFloat(m[1]) : null;
+    if (text == null || text === '') return null;
+    if (typeof text === 'number' && !Number.isNaN(text) && text > 0) return text;
+    const raw = String(text).replace(/,/g, '').trim();
+    const withDollar = raw.match(/\$\s*([0-9]+(?:\.[0-9]+)?)/);
+    if (withDollar) return parseFloat(withDollar[1]);
+    // Fiber often stores bare numerics (25 / 16.1) without a $ prefix.
+    if (/^[0-9]+(?:\.[0-9]+)?$/.test(raw)) {
+      const n = parseFloat(raw);
+      return Number.isNaN(n) || !(n > 0) ? null : n;
+    }
+    return null;
   }
 
   function midRange(a, b) {
@@ -141,6 +149,121 @@
     return Object.keys(raw).length ? raw : undefined;
   }
 
+  /**
+   * Host-visible potency for a label: % or package total-mg. Document order wins.
+   * MAIN-world copy of the Sunnyside adapter helper — never converts mg↔%.
+   */
+  function parseListedCannabinoid(text, label) {
+    const src = String(text || '');
+    const esc = String(label || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (!esc) return null;
+    const num = '(\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?)';
+    const toNum = (raw) => {
+      const n = parseFloat(String(raw).replace(/,/g, ''));
+      return Number.isNaN(n) ? null : n;
+    };
+    const totalEsc = `(?:Total\\s+)?${esc}`;
+    const range = src.match(
+      new RegExp(`${totalEsc}\\s*:?\\s*${num}\\s*(?:-|–|to)\\s*${num}\\s*%`, 'i')
+    );
+    const single = src.match(new RegExp(`${totalEsc}\\s*:?\\s*${num}\\s*%`, 'i'));
+    const mg = src.match(
+      new RegExp(
+        `${totalEsc}\\s*:?\\s*${num}\\s*mg\\b(?!\\s*(?:each|per\\s+(?:piece|serving|unit|dose|gummy|troche|softgel|capsule|pill|tablet))\\b)`,
+        'i'
+      )
+    );
+    const candidates = [];
+    if (range) {
+      const a = toNum(range[1]);
+      const b = toNum(range[2]);
+      if (a != null && b != null) candidates.push({ index: range.index, value: `${(a + b) / 2}%` });
+    }
+    if (single && (!range || single.index !== range.index)) {
+      const n = toNum(single[1]);
+      if (n != null) candidates.push({ index: single.index, value: `${n}%` });
+    }
+    if (mg) {
+      const n = toNum(mg[1]);
+      if (n != null) candidates.push({ index: mg.index, value: `${n}mg` });
+    }
+    if (!candidates.length) return null;
+    candidates.sort((a, b) => a.index - b.index);
+    return candidates[0].value;
+  }
+
+  /** Keep terps; drop bare keys that would overwrite host-listed cannabinoids in extract. */
+  function sunnysidePotencyForExtract(potency, cannabinoids) {
+    if (!potency || typeof potency !== 'object' || Array.isArray(potency)) return undefined;
+    const out = { ...potency };
+    const isMg = (v) => typeof v === 'string' && /\d(?:[.,]\d+)?\s*mg\b/i.test(v);
+    [
+      ['thc', 'THC'],
+      ['thca', 'THCA'],
+      ['cbd', 'CBD'],
+      ['cbda', 'CBDA'],
+      ['cbn', 'CBN'],
+      ['cbg', 'CBG']
+    ].forEach(([low, up]) => {
+      if (cannabinoids[up] != null) delete out[low];
+    });
+    if (isMg(cannabinoids.THC) || isMg(cannabinoids.THCA)) {
+      delete out.totalTHC;
+      delete out.total_thc;
+      delete out.thc;
+      delete out.thca;
+    }
+    if (isMg(cannabinoids.CBD) || isMg(cannabinoids.CBDA) || isMg(cannabinoids.CBDa)) {
+      delete out.totalCBD;
+      delete out.total_cbd;
+      delete out.cbd;
+      delete out.cbda;
+    }
+    return Object.keys(out).length ? out : undefined;
+  }
+
+  function sunnysideMgString(raw) {
+    if (raw == null || raw === '') return null;
+    if (typeof raw === 'number' && !Number.isNaN(raw) && raw > 0) return null;
+    const m = String(raw)
+      .trim()
+      .match(/(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*mg\b/i);
+    if (!m) return null;
+    const n = parseFloat(m[1].replace(/,/g, ''));
+    return Number.isNaN(n) ? null : `${n}mg`;
+  }
+
+  /**
+   * Live edibles store package totals as usable_thc / displayTHC (mg) while
+   * potency.thc is a sub-1 weight-%. Prefer the mg total; never invent %.
+   * Rule 2: no mg total for gram-labeled products.
+   */
+  function sunnysidePackageMgTotal(product, usableKey, displayKeys, potencyFrac) {
+    let display = null;
+    for (const k of displayKeys) {
+      display = sunnysideMgString(product[k]);
+      if (display) break;
+    }
+    if (display) return display;
+    const usable = product[usableKey];
+    if (usable == null || usable === '' || Number.isNaN(Number(usable))) return null;
+    const n = Number(usable);
+    if (!(n > 0)) return null;
+    const wu = String(product.weightUnit || product.weight_unit || '').trim();
+    const weightIsMg =
+      /^mg$/i.test(wu) || /\d(?:[.,]\d+)?\s*mg\b/i.test(String(product.weight || ''));
+    const weightIsGram =
+      /^(?:g|oz)$/i.test(wu) || /\b\d+(?:\.\d+)?\s*(?:g|oz)\b/i.test(String(product.weight || ''));
+    if (weightIsGram && !weightIsMg) return null;
+    const nameHasMg = /\d(?:[.,]\d+)?\s*mg\b/i.test(
+      String(product.name || product.ecomm_display_name || '')
+    );
+    const pot = potencyFrac != null ? Number(potencyFrac) : NaN;
+    const fracLooksLikeWeightPct = !Number.isNaN(pot) && pot > 0 && pot < 1 && n >= 1;
+    if (weightIsMg || nameHasMg || fracLooksLikeWeightPct) return `${n}mg`;
+    return null;
+  }
+
   function summarizeSunnyside(product, hostEl) {
     if (!product || typeof product !== 'object') return null;
     const id = product.id || product.productId || product.sku?.product?.id || product.sku?.id;
@@ -153,31 +276,111 @@
       product.displayName ||
       product.sku?.product?.name;
     const potency = product.potency || product.sku?.product?.potency || {};
+    const host = hostEl || null;
+    // Listing cards stay card-scoped; PDP callers may pass main when fiber omits labels.
+    const hostText = host ? host.textContent || '' : '';
     const cannabinoids = {};
+    // Bare React weight-% — only used when no host/package mg label exists. Never usable_thc as %.
     const fields = {
-      THC: product.thc ?? potency.thc ?? product.potency_thc ?? product.usable_thc,
+      THC: product.thc ?? potency.thc ?? product.potency_thc ?? product.potencyTHC,
       THCA: product.thca ?? potency.thca ?? product.potency_thca,
-      CBD: product.cbd ?? potency.cbd ?? product.potency_cbd ?? product.usable_cbd,
+      CBD: product.cbd ?? potency.cbd ?? product.potency_cbd,
       CBDA: product.cbda ?? potency.cbda,
       CBN: product.cbn ?? potency.cbn ?? product.usable_cbn,
       CBG: product.cbg ?? potency.cbg ?? product.usable_cbg
     };
-    Object.entries(fields).forEach(([k, v]) => {
-      if (v !== undefined && v !== null && v !== '' && !Number.isNaN(v)) cannabinoids[k] = v;
+
+    const hostTag = String(host?.tagName || '').toLowerCase();
+    const hostLooksPageWide =
+      hostTag === 'main' ||
+      hostTag === 'body' ||
+      ((hostText.match(/\bTHC\s*:?\s*\d/gi) || []).length > 1);
+    const productName = String(name || '').trim();
+    const nameNeedle = productName.length >= 4 ? productName.slice(0, 32).toLowerCase() : '';
+    const nameIdx = nameNeedle ? hostText.toLowerCase().indexOf(nameNeedle) : -1;
+    const primaryHostText =
+      hostLooksPageWide && nameIdx >= 0 ? hostText.slice(nameIdx) : hostText;
+
+    // Pass 1: host-visible labels (mg or %).
+    Object.entries(fields).forEach(([k]) => {
+      const listed = parseListedCannabinoid(primaryHostText, k);
+      if (listed != null) cannabinoids[k] = listed;
     });
 
-    const host = hostEl || null;
-    const hostText = host ? host.textContent || '' : '';
+    const labeledPctLooksPrimary = (existingPct, label) => {
+      const pct = String(existingPct || '').trim();
+      if (!/%\s*$/.test(pct)) return false;
+      if (nameIdx < 0) return !hostLooksPageWide;
+      const target = parseFloat(pct.replace(/%$/, '').replace(/,/g, ''));
+      if (!Number.isFinite(target)) return false;
+      const labelEsc = String(label || 'THC').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const labelRe = new RegExp(`(?:Total\\s+)?${labelEsc}\\s*:?\\s*(\\d+(?:\\.\\d+)?)\\s*%`, 'ig');
+      let m;
+      const src = String(hostText);
+      while ((m = labelRe.exec(src))) {
+        const before = src.slice(Math.max(0, m.index - 16), m.index);
+        if (/\d(?:\.\d+)?\s*(?:-|–|to)\s*$/.test(before)) continue;
+        if (!(nameIdx < m.index && m.index - nameIdx <= 160)) continue;
+        const a = parseFloat(m[1]);
+        if (Number.isFinite(a) && Math.abs(target - a) < 1e-6) return true;
+      }
+      return false;
+    };
+    const canTakePackageMg = (existing, label) => {
+      if (existing == null) return true;
+      if (typeof existing === 'number' && existing > 0 && existing < 1) return true;
+      if (typeof existing === 'string' && /%\s*$/.test(existing)) {
+        if (!hostLooksPageWide) return false;
+        return !labeledPctLooksPrimary(existing, label);
+      }
+      return false;
+    };
+
+    const thcMg = sunnysidePackageMgTotal(
+      product,
+      'usable_thc',
+      ['displayTHC', 'display_thc', 'usableTHCString', 'usable_thc_string'],
+      potency.thc ?? product.potencyTHC ?? product.potency_thc
+    );
+    if (thcMg && canTakePackageMg(cannabinoids.THC, 'THC')) cannabinoids.THC = thcMg;
+    const cbdMg = sunnysidePackageMgTotal(
+      product,
+      'usable_cbd',
+      ['displayCBD', 'display_cbd', 'usableCBDString', 'usable_cbd_string'],
+      potency.cbd ?? product.potencyCBD ?? product.potency_cbd
+    );
+    if (cbdMg && canTakePackageMg(cannabinoids.CBD, 'CBD')) cannabinoids.CBD = cbdMg;
+
+    const isMg = (v) => typeof v === 'string' && /\d(?:[.,]\d+)?\s*mg\b/i.test(v);
+    const thcFamilyMg = isMg(cannabinoids.THC) || isMg(cannabinoids.THCA);
+    const cbdFamilyMg = isMg(cannabinoids.CBD) || isMg(cannabinoids.CBDA);
+    // Pass 2: bare React numbers only when that key/family is not already labeled.
+    Object.entries(fields).forEach(([k, v]) => {
+      if (cannabinoids[k] != null) return;
+      if (thcFamilyMg && (k === 'THC' || k === 'THCA')) return;
+      if (cbdFamilyMg && (k === 'CBD' || k === 'CBDA')) return;
+      if (v !== undefined && v !== null && v !== '' && !Number.isNaN(v) && Number(v) !== 0) {
+        cannabinoids[k] = v;
+      }
+    });
+
     const price =
-      parsePrice(hostText) ||
       parsePrice(product.price) ||
       parsePrice(product.display_price) ||
-      parsePrice(product.sku?.price);
+      parsePrice(product.sku?.price) ||
+      parsePrice(hostText);
 
     const weightText =
-      (hostText.match(/(\d+(?:\.\d+)?\s*(?:g|mg|oz)\b)/i) || [])[1] ||
       product.weight ||
       product.displaySize ||
+      (hostText.match(/(\d+(?:\.\d+)?\s*(?:g|oz)\b)/i) || [])[1] ||
+      (() => {
+        const m = hostText.match(/(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*mg\b/i);
+        if (!m) return null;
+        if (parseListedCannabinoid(hostText, 'THC') != null) return null;
+        if (parseListedCannabinoid(hostText, 'CBD') != null) return null;
+        return m[0];
+      })() ||
       null;
 
     const onSale =
@@ -190,7 +393,7 @@
       slug: slug != null ? String(slug) : undefined,
       name: name != null ? String(name) : undefined,
       cannabinoids: Object.keys(cannabinoids).length ? cannabinoids : undefined,
-      potency,
+      potency: sunnysidePotencyForExtract(potency, cannabinoids),
       terpenes: product.terpenes,
       price: price || undefined,
       weightText: weightText ? String(weightText) : undefined,
@@ -543,7 +746,13 @@
         el?.closest('[role="listitem"]') ||
         el;
     } else {
-      host = el?.closest('[data-cy="ProductListItem"]')?.parentElement || el?.parentElement || el;
+      // Prefer the card node that contains potency labels (h6 "THC: 100mg").
+      host =
+        el?.closest('[data-cy="ProductListItem"]') ||
+        el?.closest('[data-cy="ProductListItem"]')?.parentElement ||
+        el?.closest('li') ||
+        el?.parentElement ||
+        el;
     }
     return summarize(readReactProduct(el || host), host, strategy);
   }
@@ -585,16 +794,22 @@
             document.body
           ].filter(Boolean);
 
+    // Sunnyside: keep a wide text host so "THC 100mg (5mg each)" is visible even when
+    // the fiber product lives on a small inventoryItem child. Zen Leaf stays child-scoped.
+    const textHost =
+      strategy === 'sunnyside' ? document.querySelector('main') || document.body : null;
     for (const root of roots) {
       const product = readReactProduct(root);
       if (product && (product.id || product.name || product.labTests)) {
-        return summarize(product, root, strategy);
+        return summarize(product, textHost || root, strategy);
       }
       const kids = root.querySelectorAll('div, section, article');
       for (let i = 0; i < Math.min(kids.length, 100); i++) {
         const p = readReactProduct(kids[i]);
-        if (p && (p.id || p.sku || p.labTests)) {
-          return summarize(p, kids[i], strategy);
+        const sunnysideMgHint =
+          strategy === 'sunnyside' && (p?.usable_thc != null || p?.displayTHC);
+        if (p && (p.id || p.sku || p.labTests || sunnysideMgHint)) {
+          return summarize(p, textHost || kids[i], strategy);
         }
       }
     }

@@ -92,12 +92,37 @@
     );
   }
 
+  function hasClassToken(el, token) {
+    if (!el || !token) return false;
+    if (el.classList?.contains?.(token)) return true;
+    const raw = typeof el.className === 'string' ? el.className : '';
+    return new RegExp(`(?:^|\\s)${token}(?:\\s|$)`).test(raw);
+  }
+
+  /** Tailwind / computed flex-column under a Sweed product card. */
+  function isFlexColumn(el) {
+    if (!el) return false;
+    if (hasClassToken(el, 'flex-col')) return true;
+    try {
+      if (typeof getComputedStyle !== 'function') return false;
+      const cs = getComputedStyle(el);
+      return (
+        (cs.display === 'flex' || cs.display === 'inline-flex') &&
+        (cs.flexDirection === 'column' || cs.flexDirection === 'column-reverse')
+      );
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * Mount point for badge row + Compare Select.
    * Sweed product-card roots are often `display:flex; flex-direction:row`
-   * (`relative flex h-full w-full`). Appending chrome as a direct child turns
-   * it into a tall narrow column. Prefer the inner content column (title/price
-   * / ATC); otherwise use a full-width flex-basis:100% mount with wrap.
+   * (`relative flex h-full w-full`), sometimes with an extra flex-row wrapper
+   * around a flex-col card. Appending chrome as a flex-row sibling turns it
+   * into a tall narrow column. Prefer a flex-col content stack under the card
+   * (grow column when present, else outermost flex-col); otherwise use a
+   * full-width flex-basis:100% mount with wrap.
    */
   function listingMount(cardEl) {
     const root = cardHost(cardEl);
@@ -107,11 +132,27 @@
       root.querySelector?.('a[data-testid="product-card-title-link"]') ||
       root.querySelector?.('a[href*="/menu/"]');
     if (title) {
+      let growCol = null;
+      let outerCol = null;
+      let node = title.parentElement;
+      while (node && node !== root) {
+        if (isFlexColumn(node)) {
+          if (!growCol && hasClassToken(node, 'grow')) growCol = node;
+          outerCol = node;
+        }
+        node = node.parentElement;
+      }
+      const preferred = growCol || outerCol;
+      if (preferred && preferred !== root && root.contains?.(preferred)) {
+        return preferred;
+      }
+
+      // Legacy: direct child of card root (pre-wrapper markup).
       let col = title.parentElement;
       while (col && col.parentElement && col.parentElement !== root) {
         col = col.parentElement;
       }
-      if (col && col !== root && root.contains?.(col)) {
+      if (col && col !== root && root.contains?.(col) && isFlexColumn(col)) {
         return col;
       }
     }
@@ -121,7 +162,7 @@
       mount = document.createElement('div');
       mount.className = 'csi-listing-mount';
       mount.style.cssText =
-        'flex:1 1 100%;flex-basis:100%;width:100%;max-width:100%;box-sizing:border-box;display:block;';
+        'flex:1 1 100%;flex-basis:100%;width:100%;max-width:100%;box-sizing:border-box;display:block;align-self:flex-start;';
       try {
         const cs = typeof getComputedStyle === 'function' ? getComputedStyle(root) : null;
         const rowFlex =

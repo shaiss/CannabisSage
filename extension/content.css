@@ -198,6 +198,10 @@
   font-weight: 600;
   display: block;
   width: auto;
+  height: auto;
+  min-height: 0;
+  flex: 0 0 auto;
+  align-self: flex-start;
   position: relative;
   z-index: 20;
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
@@ -225,6 +229,10 @@
   font-weight: 600;
   display: block;
   width: auto;
+  height: auto;
+  min-height: 0;
+  flex: 0 0 auto;
+  align-self: flex-start;
   position: relative;
   z-index: 20;
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
@@ -279,6 +287,9 @@
   max-width: 100%;
   box-sizing: border-box;
   display: block;
+  align-self: flex-start;
+  height: auto;
+  min-height: 0;
 }
 
 .csi-badge-row {
@@ -286,9 +297,17 @@
   flex-wrap: wrap;
   gap: 4px;
   justify-content: center;
+  align-items: center;
   margin: 6px 4px 0;
   position: relative;
   z-index: 15;
+  flex: 0 0 auto;
+  align-self: flex-start;
+  height: auto;
+  min-height: 0;
+  width: auto;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 
 .csi-badge {
@@ -301,6 +320,12 @@
   border: 1px solid #ddd;
   color: #2c3e50;
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  flex: 0 0 auto;
+  align-self: flex-start;
+  height: auto;
+  min-height: 0;
+  width: auto;
+  box-sizing: border-box;
 }
 
 .csi-badge-thc {

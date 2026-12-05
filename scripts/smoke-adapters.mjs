@@ -1415,6 +1415,92 @@ assert(
     'flex-wrap patch is marked for teardown revert'
   );
   sandbox.document.createElement = prevCreate;
+
+  // v1.3.32+ markup: product-card flex-row → inner flex-row wrapper → flex-col card
+  // → grow flex-col content. Prefer the grow content column, not the row wrapper.
+  const nestedTitle = {
+    getAttribute: () =>
+      '/locations/abington/medical-menu/menu/flower-709/blue-dream-1',
+    parentElement: null,
+    matches: () => false
+  };
+  const titleStack = {
+    className: 'flex flex-col gap-1',
+    parentElement: null,
+    querySelector: () => null,
+    contains(n) {
+      return n === this || n === nestedTitle;
+    }
+  };
+  const growContent = {
+    className: 'flex grow flex-col p-2',
+    parentElement: null,
+    querySelector: () => null,
+    contains(n) {
+      return n === this || n === titleStack || n === nestedTitle;
+    }
+  };
+  const roundedCard = {
+    className:
+      'rounded-card flex h-full w-full flex-1 min-w-0 cursor-pointer flex-col overflow-hidden',
+    parentElement: null,
+    querySelector: () => null,
+    contains(n) {
+      return n === this || n === growContent || n === titleStack || n === nestedTitle;
+    }
+  };
+  const rowWrap = {
+    className: 'w-full flex block h-full',
+    parentElement: null,
+    querySelector: () => null,
+    contains(n) {
+      return (
+        n === this ||
+        n === roundedCard ||
+        n === growContent ||
+        n === titleStack ||
+        n === nestedTitle
+      );
+    }
+  };
+  const nestedCard = {
+    classList: {
+      contains(c) {
+        return c === 'flex' || c === 'relative';
+      }
+    },
+    className: 'relative flex h-full w-full',
+    style: {},
+    closest(sel) {
+      return String(sel).includes('product-card') ? this : null;
+    },
+    querySelector(sel) {
+      const s = String(sel);
+      if (s.includes('product-card-title-link') || s.includes('/menu/')) return nestedTitle;
+      return null;
+    },
+    contains(n) {
+      return (
+        n === rowWrap ||
+        n === roundedCard ||
+        n === growContent ||
+        n === titleStack ||
+        n === nestedTitle
+      );
+    },
+    appendChild() {}
+  };
+  nestedTitle.parentElement = titleStack;
+  titleStack.parentElement = growContent;
+  growContent.parentElement = roundedCard;
+  roundedCard.parentElement = rowWrap;
+  rowWrap.parentElement = nestedCard;
+  const mountNested = CSI.adapters.zenleaf.listingMount(nestedCard);
+  assert(
+    mountNested === growContent,
+    'nested Sweed card listingMount prefers grow flex-col content, not row wrapper'
+  );
+  assert(mountNested !== rowWrap, 'nested listingMount must not use flex-row wrapper');
 }
 
 // Curaleaf / Sweed PDP fixture (shape verified from live KOP HTML — age-gated live fetch)

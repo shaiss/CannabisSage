@@ -74,18 +74,19 @@
   let listingCssText = null;
   let listingCssPromise = null;
   const FALLBACK_LISTING_CSS = `
-.csi-badge-row{display:flex;flex-wrap:wrap;gap:4px;justify-content:center;margin:6px 4px 0;position:relative;z-index:15}
-.csi-badge{display:inline-block;font-size:10px;font-weight:700;padding:2px 6px;border-radius:3px;background:#fff;border:1px solid #ddd;color:#2c3e50;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif}
+.csi-badge-row{display:flex;flex-wrap:wrap;gap:4px;justify-content:center;align-items:center;margin:6px 4px 0;position:relative;z-index:15;flex:0 0 auto;align-self:flex-start;height:auto;min-height:0;width:auto;max-width:100%;box-sizing:border-box}
+.csi-badge{display:inline-block;font-size:10px;font-weight:700;padding:2px 6px;border-radius:3px;background:#fff;border:1px solid #ddd;color:#2c3e50;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;flex:0 0 auto;align-self:flex-start;height:auto;min-height:0;width:auto;box-sizing:border-box}
 .csi-badge-thc{border-color:#ff6b35;color:#ff6b35}
 .csi-badge-terp{border-color:#6e7781;cursor:pointer}
 .csi-badge-match{background:#e8f5e9;border-color:#1f883d;color:#1f883d}
 .csi-badge-deal{background:#fff3e0;border-color:#ef6c00;color:#ef6c00}
 .csi-badge-loading{color:#666}
 .csi-badge-empty,.csi-badge-error{color:#b45309;border-color:#f0c36d}
-.cannabis-sage-select-btn{margin:8px auto;padding:6px 12px;background:#ff6b35;color:#fff;border:2px solid #2c3e50;border-radius:4px;cursor:pointer;font-size:11px;font-weight:600;display:block;width:auto;position:relative;z-index:20;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;box-shadow:0 2px 6px rgba(0,0,0,.2)}
+.cannabis-sage-select-btn{margin:8px auto;padding:6px 12px;background:#ff6b35;color:#fff;border:2px solid #2c3e50;border-radius:4px;cursor:pointer;font-size:11px;font-weight:600;display:block;width:auto;height:auto;min-height:0;flex:0 0 auto;align-self:flex-start;position:relative;z-index:20;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;box-shadow:0 2px 6px rgba(0,0,0,.2)}
 .cannabis-sage-select-btn:hover:not(:disabled){background:#e55a2b}
 .cannabis-sage-select-btn.is-selected{background:#28a745;border-color:#1f883d}
-.csi-listing-mount{flex:1 1 100%;width:100%;max-width:100%;box-sizing:border-box}
+.cannabis-sage-save-btn{margin:0 auto 8px;padding:6px 12px;background:#fff;color:#2c3e50;border:2px solid #2c3e50;border-radius:4px;cursor:pointer;font-size:11px;font-weight:600;display:block;width:auto;height:auto;min-height:0;flex:0 0 auto;align-self:flex-start;position:relative;z-index:20;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif}
+.csi-listing-mount{flex:1 1 100%;width:100%;max-width:100%;box-sizing:border-box;align-self:flex-start;height:auto;min-height:0}
 `.trim();
 
   function loadListingCss() {

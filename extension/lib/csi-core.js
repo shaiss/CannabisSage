@@ -229,24 +229,62 @@
     });
   }
 
+  /** True when value is explicitly mg-denominated (including 0mg). */
+  function isMgUnitValue(value) {
+    const pot = parsePotency(value);
+    return !!(pot && pot.unit === 'mg');
+  }
+
+  /** True when value is a positive mg listing (for $/mg / display totals). */
   function isMgListedValue(value) {
     const pot = parsePotency(value);
     return !!(pot && pot.unit === 'mg' && pot.value > 0);
   }
 
+  function looksLikeWeightPercent(value) {
+    if (typeof value !== 'number' || Number.isNaN(value)) return false;
+    return value > 0 && value < 1;
+  }
+
+  function familyHasMgUnit(map, keys) {
+    return keys.some((k) => isMgUnitValue(map?.[k]));
+  }
+
   /**
    * Merge cannabinoid maps. An explicit mg listing always wins over a bare
    * percent (Sunnyside fiber weight-% must not overwrite host/usable mg).
-   * Otherwise later overlay values replace earlier ones.
+   * Across the THC/THCA (or CBD/CBDA) family, a sub-1 bare weight-% cannot
+   * sit beside a sibling mg listing; an explicit host % (>= 1) still may.
    */
   function mergeCannabinoidsPreferMg(base, overlay) {
     const out = { ...(base || {}) };
     Object.entries(overlay || {}).forEach(([key, value]) => {
       if (value === undefined || value === null || value === '') return;
       const k = String(key);
+      const up = k.toUpperCase();
       if (isMgListedValue(out[k]) && !isMgListedValue(value)) return;
+      const thcFamily = up === 'THC' || up === 'THCA';
+      const cbdFamily = up === 'CBD' || up === 'CBDA';
+      if (
+        looksLikeWeightPercent(value) &&
+        ((thcFamily && familyHasMgUnit(out, ['THC', 'THCA'])) ||
+          (cbdFamily && familyHasMgUnit(out, ['CBD', 'CBDA'])))
+      ) {
+        return;
+      }
       out[k] = value;
     });
+    // Drop bare weight-% already in base when overlay introduces sibling mg.
+    if (familyHasMgUnit(out, ['THC', 'THCA'])) {
+      ['THC', 'THCA', 'thc', 'thca'].forEach((k) => {
+        if (looksLikeWeightPercent(out[k])) delete out[k];
+      });
+    }
+    if (familyHasMgUnit(out, ['CBD', 'CBDA'])) {
+      ['CBD', 'CBDA', 'cbd', 'cbda'].forEach((k) => {
+        if (looksLikeWeightPercent(out[k])) delete out[k];
+      });
+    }
     return out;
   }
 
@@ -557,7 +595,8 @@
       CBG: productObj.cbg ?? potency.cbg ?? productObj.potency_cbg ?? productObj.bt_potency_cbg,
       CBC: productObj.cbc ?? potency.cbc ?? productObj.potency_cbc ?? productObj.bt_potency_cbc
     };
-    const familyHasMg = (keys) => keys.some((k) => isMgListedValue(cannabinoids[k]));
+    // Unit-only (includes 0mg) so a zero-mg listing still blocks sibling bare %.
+    const familyHasMg = (keys) => keys.some((k) => isMgUnitValue(cannabinoids[k]));
     const listedThcFamilyMg = familyHasMg(['THC', 'THCA']);
     const listedCbdFamilyMg = familyHasMg(['CBD', 'CBDA']);
     // Do not strip already-copied values: a host-listed THC% must survive beside a
@@ -1620,6 +1659,7 @@
     parseListedCannabinoid,
     parsePrice,
     hasCannabinoidInfo,
+    isMgUnitValue,
     isMgListedValue,
     mergeCannabinoidsPreferMg,
     hasTerpeneInfo,

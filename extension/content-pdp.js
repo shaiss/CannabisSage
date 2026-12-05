@@ -159,9 +159,13 @@
     product.onSale = product.onSale || CSI.detectSale(document.body);
     product.price = product.price ?? CSI.parsePrice(document.body.innerText);
     const weightGrams = CSI.parseWeightGrams(product.weightText || document.body.innerText);
-    product.dollarsPerMg = weightGrams
-      ? CSI.dollarsPerMgThc(product.price, product.cannabinoids, weightGrams)
-      : null;
+    const hasListedThcMg = !!(
+      CSI.readThcMg?.(product.cannabinoids) || CSI.isMgListedValue?.(product.cannabinoids?.THC)
+    );
+    product.dollarsPerMg =
+      weightGrams || hasListedThcMg
+        ? CSI.dollarsPerMgThc(product.price, product.cannabinoids, weightGrams)
+        : null;
 
     await attachDealVsMedian(product);
     await attachPreferenceMatch(product);

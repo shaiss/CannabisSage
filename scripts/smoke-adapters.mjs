@@ -1384,6 +1384,29 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
     CSI.mergeCannabinoidsPreferMg({ THC: '100mg' }, { THC: 0.17 }).THC === '100mg',
     'merge keeps existing mg when overlay is bare %'
   );
+  const mergedThcaMg = CSI.mergeCannabinoidsPreferMg({ THC: 0.17 }, { THCA: '100mg' });
+  assert(mergedThcaMg.THCA === '100mg', 'merge keeps THCA mg beside bare THC %');
+  assert(mergedThcaMg.THC == null, 'merge drops fiber weight-% THC beside THCA mg');
+  assert(
+    CSI.readListedThcDisplay(mergedThcaMg)?.unit === 'mg' &&
+      CSI.readListedThcDisplay(mergedThcaMg)?.mg === 100,
+    'display shows THCA mg after merge drops bare sibling %'
+  );
+  const mergedHostPct = CSI.mergeCannabinoidsPreferMg({ THCA: '100mg' }, { THC: 25.5 });
+  assert(mergedHostPct.THC === 25.5, 'merge keeps explicit host THC % (>=1) with THCA mg');
+  assert(mergedHostPct.THCA === '100mg', 'merge keeps THCA mg with host THC %');
+  // Explicit 0mg still blocks sibling bare % in extract
+  const zeroMgFamily = CSI.extractProductData(
+    { cannabinoids: { THCA: '0mg' }, potency: { thc: 0.17 } },
+    'https://www.sunnyside.shop/product/zero-mg'
+  );
+  assert(zeroMgFamily.cannabinoids?.THCA === '0mg', '0mg listing preserved');
+  assert(zeroMgFamily.cannabinoids?.THC == null, '0mg family blocks bare potency thc');
+  // $/mg without package weight when THC is listed mg
+  assert(
+    Math.abs(CSI.dollarsPerMgThc(25, { THC: '100mg' }, null) - 0.25) < 1e-9,
+    'dollarsPerMgThc works with listed mg and null weight'
+  );
 
   const livePdp = {
     id: 7744403,

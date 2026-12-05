@@ -377,9 +377,13 @@
     }
     if (url) product.url = product.url || url;
     if (CSI.features?.can?.('dealBadges')) {
-      product.dollarsPerMg = weightGrams
-        ? CSI.dollarsPerMgThc(product.price, product.cannabinoids, weightGrams)
-        : null;
+      const hasListedThcMg = !!(
+        CSI.readThcMg?.(product.cannabinoids) || CSI.isMgListedValue?.(product.cannabinoids?.THC)
+      );
+      product.dollarsPerMg =
+        weightGrams || hasListedThcMg
+          ? CSI.dollarsPerMgThc(product.price, product.cannabinoids, weightGrams)
+          : null;
     } else {
       product.dollarsPerMg = null;
     }

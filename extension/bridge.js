@@ -252,13 +252,9 @@
       product.sku?.product?.name;
     const potency = product.potency || product.sku?.product?.potency || {};
     const host = hostEl || null;
-    // Prefer a wide text root: fiber nodes often omit the potency heading siblings.
-    const hostText = [
-      host ? host.textContent || '' : '',
-      typeof document !== 'undefined' ? document.querySelector?.('main')?.textContent || '' : ''
-    ]
-      .filter(Boolean)
-      .join('\n');
+    // Listing cards must stay card-scoped (page-wide main would steal another card's %).
+    // PDP callers pass main/body when the fiber node omits the potency heading.
+    const hostText = host ? host.textContent || '' : '';
     const cannabinoids = {};
     // Bare React weight-% / usable totals — only used when no mg label exists.
     const fields = {

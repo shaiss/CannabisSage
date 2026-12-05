@@ -1,9 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getStripe } from '@/lib/stripe';
-import { ensureLicenseForSubscription } from '@/lib/fulfillment';
+import { getStripe, objectAllowed } from '@/lib/stripe';
+import { ensureLicenseForSubscription, sessionIsComplete } from '@/lib/fulfillment';
 import { toEntitlementResponse } from '@/lib/licenses';
 
-/** Success page helper: resolve license for a Checkout session id. */
+const NOT_AVAILABLE = { error: 'Not available' };
+
+/** Success page helper: resolve the license for a settled Checkout session id. */
 export async function GET(req: NextRequest) {
   const sessionId = req.nextUrl.searchParams.get('session_id');
   if (!sessionId) {
@@ -12,8 +14,17 @@ export async function GET(req: NextRequest) {
   try {
     const stripe = getStripe();
     const session = await stripe.checkout.sessions.retrieve(sessionId);
+    // Require in-mode billing objects (live in production). A session that is out of
+    // mode never reaches fulfillment, and the answer carries no detail about why.
+    if (!objectAllowed(session, 'session-mode')) {
+      return NextResponse.json(NOT_AVAILABLE, { status: 404 });
+    }
+    // Only a complete, settled session can yield a license.
+    if (!sessionIsComplete(session, 'session-paid')) {
+      return NextResponse.json(NOT_AVAILABLE, { status: 404 });
+    }
     if (!session.subscription) {
-      return NextResponse.json({ error: 'No subscription on session' }, { status: 400 });
+      return NextResponse.json(NOT_AVAILABLE, { status: 404 });
     }
     const record = await ensureLicenseForSubscription(String(session.subscription), {
       email: session.customer_details?.email || session.customer_email || null,
@@ -23,8 +34,8 @@ export async function GET(req: NextRequest) {
       ...toEntitlementResponse(record),
       email: record.email || session.customer_details?.email || null
     });
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'Lookup failed';
-    return NextResponse.json({ error: message }, { status: 500 });
+  } catch {
+    // Generic on purpose: provider error text is not echoed to the caller.
+    return NextResponse.json(NOT_AVAILABLE, { status: 404 });
   }
 }

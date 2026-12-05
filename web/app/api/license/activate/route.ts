@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getLicense, toEntitlementResponse, upsertLicense, generateLicenseKey } from '@/lib/licenses';
-import { lookupLicenseViaStripe } from '@/lib/fulfillment';
+import { lookupLicenseViaStripe, requireEntitledRecord } from '@/lib/fulfillment';
+import { testBillingEnabled } from '@/lib/billing-mode';
+import { allowDevMockMint } from '@/lib/db';
 
 export async function POST(req: NextRequest) {
   try {
@@ -9,8 +11,17 @@ export async function POST(req: NextRequest) {
       .trim()
       .toUpperCase();
 
-    // Dev mock: create a 1-year active license without Stripe
-    if (!licenseKey && process.env.ALLOW_DEV_MOCK === '1' && body.mock === true) {
+    // Dev mock: create a 1-year active license without a billing provider.
+    // Closed in production regardless of flags; elsewhere needs both explicit
+    // flags, and allowDevMockMint (refuses when a database is configured or
+    // the licenses.source column is not present).
+    if (
+      !licenseKey &&
+      process.env.ALLOW_DEV_MOCK === '1' &&
+      testBillingEnabled() &&
+      (await allowDevMockMint()) &&
+      body.mock === true
+    ) {
       licenseKey = generateLicenseKey();
       const end = new Date();
       end.setFullYear(end.getFullYear() + 1);
@@ -20,7 +31,8 @@ export async function POST(req: NextRequest) {
         email: body.email || 'dev@example.com',
         stripeCustomerId: null,
         stripeSubscriptionId: null,
-        currentPeriodEnd: end.toISOString()
+        currentPeriodEnd: end.toISOString(),
+        source: 'test'
       });
       return NextResponse.json({
         ...toEntitlementResponse(record),
@@ -41,6 +53,8 @@ export async function POST(req: NextRequest) {
       const fromStripe = await lookupLicenseViaStripe(licenseKey);
       if (fromStripe) record = fromStripe;
     }
+    // Only records entitled in this environment can activate (otherwise: same as not found).
+    record = await requireEntitledRecord(record, 'activate');
 
     const response = toEntitlementResponse(record);
     if (!response.ok) {

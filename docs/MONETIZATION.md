@@ -126,9 +126,9 @@ curl -X POST http://localhost:3000/api/license/activate \
 
 ## Production / Vercel
 
-1. Deploy `web/` to Vercel project **cannabissage** (custom domain `https://cannabissage.app`, alias `https://cannabissage.vercel.app`); Marketplace already attaches Neon (`cannabissage-db`) + Stripe sandbox (`cannabissage-stripe`).
+1. Deploy `web/` to Vercel project **cannabissage** (custom domain `https://cannabissage.app`, alias `https://cannabissage.vercel.app`); Marketplace already attaches Neon (`cannabissage-db`) and a billing-provider integration (`cannabissage-stripe`).
 2. Confirm env: `DATABASE_URL` / `POSTGRES_URL`, `STRIPE_SECRET_KEY`, `NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_ID_PROMO`, `STRIPE_PRICE_ID_PROMO_MONTHLY`, `STRIPE_PRICE_ID_REGULAR_ANNUAL`, `STRIPE_PRICE_ID_REGULAR_MONTHLY`, `NEXT_PUBLIC_SITE_URL=https://cannabissage.app`, `LAUNCH_DATE`. Do **not** set `ALLOW_DEV_MOCK` in prod.
-3. Point Stripe webhook (test mode until Cipher CLEAR) to `https://cannabissage.app/api/webhook` (Vercel alias URL also works).
+3. Production billing accepts live-mode credentials and live-mode webhook events only. Test-mode credentials are refused in production (the webhook answers 503 so the provider retries once configuration is corrected), and test-mode objects work only outside production with `ALLOW_TEST_MODE_FULFILLMENT=1`. Point the webhook to `https://cannabissage.app/api/webhook` (Vercel alias URL also works) only after the live-mode setup is signed off.
 4. Extension defaults to `cannabissage.app` in `data/config.json` (v1.3.3+); the published manifest keeps the Vercel fallback in `host_permissions`. Localhost hosts live only in the dev overlay (`scripts/prepare-unpacked-dev.sh`).
 5. Rebuild extension zip (`./scripts/pack-extension.sh`) → `dist/cannabis-sage-1.3.3.zip`.
 

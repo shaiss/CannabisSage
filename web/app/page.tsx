@@ -1,13 +1,11 @@
 import Image from 'next/image';
-import { CheckoutButton } from '@/components/CheckoutButton';
-import { getPricingCatalog, FEATURE_GATES } from '@/lib/pricing-public';
+import { FEATURE_GATES } from '@/lib/pricing-public';
 import { getVisibleSupportedPartners } from '@/lib/partners';
 
 const CHROME_STORE_SEARCH =
   'https://chrome.google.com/webstore/search/CannabisSage';
 
 export default function HomePage() {
-  const pricing = getPricingCatalog();
   const supported = getVisibleSupportedPartners();
 
   return (
@@ -44,11 +42,9 @@ export default function HomePage() {
             >
               Get the extension
             </a>
-            <CheckoutButton
-              label="Try Pro — launch promo"
-              className="btn btn-ghost"
-              defaultInterval="year"
-            />
+            <a className="btn btn-ghost" href="#pricing">
+              Pro: coming soon
+            </a>
           </div>
           <p className="hero-footnote muted-on-dark">
             Chrome Web Store listing coming soon — search link above until publish. Already subscribed?{' '}
@@ -59,9 +55,8 @@ export default function HomePage() {
 
       <div className="trust-strip" role="note">
         <p>
-          <strong>Not medical advice.</strong> Retailer-published data only. Payments use{' '}
-          <strong>Stripe-hosted checkout</strong> on cannabissage.app — cards are never collected in
-          the extension. · <a href="/privacy">Privacy</a>
+          <strong>Not medical advice.</strong> Retailer-published data only. Cards are never
+          collected in the extension. · <a href="/privacy">Privacy</a>
         </p>
       </div>
 
@@ -106,7 +101,7 @@ export default function HomePage() {
             />
             <figcaption>
               <strong>Taste map &amp; upgrade</strong> — Set terpene preferences locally; Pro unlocks map
-              match on listings and checkout from the popup.
+              match on listings.
             </figcaption>
           </figure>
         </div>
@@ -212,58 +207,13 @@ export default function HomePage() {
       </section>
 
       <section className="section" id="pricing">
-        <h2>Launch pricing</h2>
+        <h2>Pro: coming soon</h2>
         <div className="price-card price-card-wide">
-          {pricing.promo ? (
-            <>
-              <div className="price-duo">
-                <div>
-                  <span className="price-duo-label">Annual promo</span>
-                  <div className="amount">{pricing.promoPlans.year.label}</div>
-                </div>
-                <div>
-                  <span className="price-duo-label">Monthly promo</span>
-                  <div className="amount amount-sm">{pricing.promoPlans.month.label}</div>
-                </div>
-              </div>
-              <span className="promo">
-                Launch promo through {pricing.promoEndsAt} ({pricing.promoHeadline}).{' '}
-                <strong>{pricing.fomoLine}</strong> after the window.
-              </span>
-            </>
-          ) : (
-            <>
-              <div className="price-duo">
-                <div>
-                  <span className="price-duo-label">Annual</span>
-                  <div className="amount">{pricing.regularPlans.year.label}</div>
-                </div>
-                <div>
-                  <span className="price-duo-label">Monthly</span>
-                  <div className="amount amount-sm">{pricing.regularPlans.month.label}</div>
-                </div>
-              </div>
-              <span className="muted">Launch promo ended {pricing.promoEndsAt}. Standard pricing applies.</span>
-            </>
-          )}
-          <p className="muted" style={{ marginTop: '0.75rem' }}>
-            Subscriptions on cannabissage.app (Stripe-hosted checkout). Cancel anytime in the Stripe
-            Customer Portal.
+          <p>
+            Pro is not available yet. Everything in the Free list below works today. Already have a
+            license key? Activate it and your Pro tools stay on.
           </p>
-          <div className="pricing-unlock">
-            <p>
-              <strong>After checkout:</strong> copy your license key from the success page, open the
-              CannabisSage popup on any supported menu, paste under <em>Activate</em>, and Pro features
-              unlock immediately.
-            </p>
-          </div>
           <div className="cta-row cta-row-light" style={{ marginTop: '1.25rem' }}>
-            <CheckoutButton
-              label="Subscribe with Stripe Checkout"
-              showPlanPicker
-              promoYearLabel={pricing.promo ? pricing.promoPlans.year.label : pricing.regularPlans.year.label}
-              promoMonthLabel={pricing.promo ? pricing.promoPlans.month.label : pricing.regularPlans.month.label}
-            />
             <a className="btn btn-outline" href="/account">
               I have a key — activate
             </a>

@@ -260,6 +260,45 @@ function promoEndsAt(launchDate = '2026-09-20', promoDays = 30) {
 }
 assert(promoEndsAt().toISOString().slice(0, 10) === '2026-10-20', 'promo end date');
 
+// --- Pro: coming soon + billing-mode guard (static checks; behavior is in smoke-billing-guard.mjs)
+{
+  const read = (rel) => fs.readFileSync(path.join(webRoot, rel), 'utf8');
+  const page = read('app/page.tsx');
+  assert(!fs.existsSync(path.join(webRoot, 'components/CheckoutButton.tsx')), 'CheckoutButton retired');
+  assert(!/CheckoutButton|getPricingCatalog|pricing\.(promo|regular)/.test(page), 'landing page has no checkout/pricing wiring');
+  const pricingSection = page.slice(page.indexOf('id="pricing"'), page.indexOf('<footer'));
+  assert(pricingSection.includes('Pro: coming soon'), 'pricing anchor says Pro: coming soon');
+  assert(!/\$\s?\d|\/api\/checkout|checkout\.stripe|href="[^"]*checkout/i.test(pricingSection), 'pricing section has no amounts or checkout link');
+  assert(pricingSection.includes('href="/account"'), '/account license entry kept');
+  const cancel = read('app/cancel/page.tsx');
+  assert(!/\$\s?\d|CheckoutButton/.test(cancel), 'cancel page advertises no prices');
+
+  const guard = read('lib/billing-mode.ts');
+  assert(guard.includes('billingModeGuard'), 'provider-agnostic billing mode guard');
+  assert(/VERCEL_ENV === 'production'/.test(guard), 'production detection');
+  assert(!/sk_|pk_|whsec_/.test(guard), 'guard module has no provider/key knowledge');
+  const stripeLib = read('lib/stripe.ts');
+  assert(/billingModeGuard\(\{ objectLive: keyLive, keyLive \}\)/.test(stripeLib), 'getStripe enforces the environment guard centrally');
+  assert(read('app/api/checkout/session/route.ts').includes('sessionIsComplete'), 'session route requires a settled session');
+  assert(read('app/api/webhook/route.ts').includes("objectAllowed(event, 'webhook-event')"), 'webhook ignores out-of-mode events');
+  assert(read('app/api/portal/route.ts').includes('requireEntitledRecord'), 'portal gated');
+  assert(!/body\.customerId/.test(read('app/api/portal/route.ts')), 'portal takes no customer id from the request');
+  assert(/requireEntitledRecord/.test(read('app/api/license/activate/route.ts')), 'activate gated');
+  assert(/requireEntitledRecord/.test(read('app/api/license/validate/route.ts')), 'validate gated');
+
+  // The source column is additive, optional, and never applied by the app.
+  const m2 = read('db/migrations/002_licenses_source.sql');
+  assert(/ADD COLUMN IF NOT EXISTS source/.test(m2), 'migration adds source column');
+  assert(!/DROP\s|DELETE\s|TRUNCATE/i.test(m2), 'migration has no destructive statements');
+  assert(/WHERE source IS NULL/.test(m2), 'backfill touches only unset rows');
+  const dry = read('db/migrations/002_licenses_source.dry-run.sql');
+  assert(!/\b(INSERT|UPDATE|DELETE|ALTER|DROP|CREATE|TRUNCATE)\b/i.test(dry.replace(/--.*$/gm, '')), 'dry-run preview is SELECT-only');
+  for (const rel of ['lib/db.ts', 'lib/licenses.ts', 'lib/fulfillment.ts']) {
+    assert(!/ALTER TABLE|UPDATE licenses/i.test(read(rel)), `${rel} never runs the migration`);
+  }
+  assert(/^# ALLOW_TEST_MODE_FULFILLMENT=1/m.test(read('.env.example')), 'test flag documented, commented out (default off)');
+}
+
 if (process.env.SMOKE_LIVE === '1') {
   const hasDb = !!(process.env.DATABASE_URL || process.env.POSTGRES_URL);
   const stripeKey = process.env.STRIPE_SECRET_KEY || '';

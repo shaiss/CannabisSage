@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getLicense, toEntitlementResponse } from '@/lib/licenses';
-import { lookupLicenseViaStripe } from '@/lib/fulfillment';
+import { lookupLicenseViaStripe, requireEntitledRecord } from '@/lib/fulfillment';
 
 /** POST-only — never accept license keys in a GET query string. */
 export async function GET() {
@@ -23,6 +23,8 @@ export async function POST(req: NextRequest) {
     if (!record) {
       record = await lookupLicenseViaStripe(licenseKey);
     }
+    // Only records entitled in this environment validate (otherwise: same as not found).
+    record = await requireEntitledRecord(record, 'validate');
     const response = toEntitlementResponse(record);
     return NextResponse.json(response, { status: response.ok ? 200 : 404 });
   } catch (err) {

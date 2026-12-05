@@ -51,8 +51,8 @@ export default function AccountPage() {
     <main className="panel">
       <h1>Activate & manage</h1>
       <p className="muted">
-        After Stripe Checkout, paste your <code>CSG-…</code> key into the extension popup. You can
-        also verify it here or open the Customer Portal to update payment method / cancel.
+        Paste your <code>CSG-…</code> key into the extension popup. You can also verify it here or
+        open the Customer Portal to update payment method / cancel.
       </p>
       <label>
         License key

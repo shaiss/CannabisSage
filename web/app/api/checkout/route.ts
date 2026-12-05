@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getStripe, siteUrl, randomSuffix } from '@/lib/stripe';
+import { testBillingEnabled } from '@/lib/billing-mode';
 import {
   resolveStripePriceId,
   quoteForCheckout,
@@ -16,6 +17,11 @@ function parseInterval(body: unknown): BillingInterval {
 }
 
 export async function POST(req: NextRequest) {
+  // Pro is not on sale: nothing creates a session in production, and elsewhere
+  // only with the explicit non-production test flag (plus a test key via getStripe).
+  if (!testBillingEnabled()) {
+    return NextResponse.json({ error: 'Not available' }, { status: 503 });
+  }
   try {
     let body: unknown = null;
     try {

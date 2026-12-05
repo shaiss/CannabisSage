@@ -4415,6 +4415,20 @@ assert(
   CSI.listedCannabinoidsAgree({ THC: 22, CBN: 0 }, { THC: 22, CBN: 5 }) === false,
   'shared CBN 0 vs 5 fails listedCannabinoidsAgree'
 );
+assert(
+  CSI.listedCannabinoidsAgree(
+    { THC: '0.58%', THCA: '20–22%' },
+    { THC: 0.58, THCA: 29.45 }
+  ) === false,
+  'range THCA vs scalar THCA is not identical chemistry'
+);
+assert(
+  CSI.listedCannabinoidsAgree(
+    { THC: '0.58%', THCA: '20–22%' },
+    { THC: 0.58, THCA: '20–22%' }
+  ) === true,
+  'matching THCA rangeText still agrees'
+);
 
 const absentCbnNotDisqualifying = CSI.rankCrossStoreSoftMatch(
   {

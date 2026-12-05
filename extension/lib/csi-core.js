@@ -877,25 +877,47 @@
    * Every cannabinoid both rows list must agree within tolPts.
    * Valid numeric 0 is listed (null/undefined/NaN/empty/non-numeric are not).
    * Keys present on only one side are ignored — absent is not treated as 0.
+   * Labeled percent ranges: both sides must share the same rangeText, or a
+   * range vs scalar on the same key fails (cannot silently omit the range).
    * Empty overlap → true.
    */
   function listedCannabinoidsAgree(left, right, tolPts) {
     const tol = Number.isFinite(tolPts) ? tolPts : CROSS_STORE_IDENTICAL_CANNABINOID_PTS;
-    const a = {};
-    const b = {};
-    Object.entries(left && typeof left === 'object' ? left : {}).forEach(([raw, val]) => {
-      const key = normalizeCannabinoidKey(raw);
-      const n = parsePercent(val);
-      if (key && n != null && a[key] == null) a[key] = n;
-    });
-    Object.entries(right && typeof right === 'object' ? right : {}).forEach(([raw, val]) => {
-      const key = normalizeCannabinoidKey(raw);
-      const n = parsePercent(val);
-      if (key && n != null && b[key] == null) b[key] = n;
-    });
-    const shared = Object.keys(a).filter((k) => b[k] != null);
-    if (!shared.length) return true;
-    return shared.every((k) => Math.abs(a[k] - b[k]) <= tol);
+    const collect = (src) => {
+      const scalars = {};
+      const ranges = {};
+      Object.entries(src && typeof src === 'object' ? src : {}).forEach(([raw, val]) => {
+        const key = normalizeCannabinoidKey(raw);
+        if (!key) return;
+        const pot = parsePotency(val);
+        if (!pot || pot.unit !== 'percent') return;
+        if (pot.rangeText) {
+          if (ranges[key] == null) ranges[key] = pot.rangeText;
+          return;
+        }
+        if (pot.value != null && scalars[key] == null) scalars[key] = pot.value;
+      });
+      return { scalars, ranges };
+    };
+    const a = collect(left);
+    const b = collect(right);
+    const rangeKeys = new Set([...Object.keys(a.ranges), ...Object.keys(b.ranges)]);
+    for (const key of rangeKeys) {
+      const ar = a.ranges[key];
+      const br = b.ranges[key];
+      if (ar && br) {
+        if (ar !== br) return false;
+        continue;
+      }
+      // Range on one side, scalar on the other for the same key → not comparable.
+      if ((ar && b.scalars[key] != null) || (br && a.scalars[key] != null)) return false;
+    }
+    const shared = Object.keys(a.scalars).filter((k) => b.scalars[k] != null);
+    if (!shared.length) {
+      // Only range-only shared keys (already checked equal) or empty overlap.
+      return true;
+    }
+    return shared.every((k) => Math.abs(a.scalars[k] - b.scalars[k]) <= tol);
   }
 
   function listedDollarsPerMg(product) {

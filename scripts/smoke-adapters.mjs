@@ -2420,11 +2420,20 @@ assert(
   assert(CSI.parsePercent('250mg') == null, 'parsePercent drops mg (250mg)');
   assert(CSI.parsePercent('22.5%') === 22.5, 'parsePercent keeps percent');
   assert(CSI.parsePercent(22.5) === 22.5, 'parsePercent keeps bare number as percent');
+  const mixedStr = CSI.parsePotency('22.5% · pack 100mg');
+  assert(
+    mixedStr && mixedStr.unit === 'percent' && mixedStr.value === 22.5,
+    'first unit wins when % and mg both appear'
+  );
   const mixed = { THC: '100.00MG', CBD: '1.5%', CBN: '250mg', CBG: 0.4 };
   assert(CSI.parsePercent(mixed.THC) == null && CSI.parsePotency(mixed.THC).unit === 'mg', 'mixed THC is mg');
   assert(CSI.parsePercent(mixed.CBD) === 1.5, 'mixed CBD stays percent');
   assert(CSI.parsePotency(mixed.CBN).unit === 'mg' && CSI.parsePotency(mixed.CBN).value === 250, 'mixed CBN is mg');
   assert(CSI.parsePercent(mixed.CBG) === 0.4, 'mixed bare CBG is percent');
+  const csvMg = CSI.ui.exportCompareCsv([{ name: 'T', cannabinoids: { THC: '100mg', CBD: '200mg' } }]);
+  assert(/100mg/.test(csvMg) && /200mg/.test(csvMg), 'compare CSV keeps mg potency');
+  const csvPct = CSI.ui.exportCompareCsv([{ name: 'F', cannabinoids: { THC: 22.5, CBD: 1.2 } }]);
+  assert(/,22\.5,/.test(csvPct) && /,1\.2,/.test(csvPct), 'compare CSV keeps percent numbers');
   const fmtMg = CSI.ui.formatCannabinoids({ THC: '100.00MG', CBD: '200mg' });
   assert(/THC:\s*100\.00mg/.test(fmtMg) && !/THC:[^<]*%/.test(fmtMg), 'formatCannabinoids shows mg not %');
   assert(/CBD:\s*200\.00mg/.test(fmtMg), 'formatCannabinoids CBD mg');

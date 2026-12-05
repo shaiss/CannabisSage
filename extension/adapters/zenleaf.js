@@ -335,7 +335,9 @@
       }
     }
 
-    // Visible / text fallbacks (percent ranges, then total-mg — never invent %)
+    // Visible / text fallbacks for percent only. Total-mg comes from labTests
+    // unitAbbr (or card-scoped listing hints) — never scrape the first THC/CBD
+    // …mg hit from full-page HTML (related products / per-serving lines).
     const textMatchThc = html.match(/THC\s*:?\s*(\d+(?:\.\d+)?)\s*(?:-|–)\s*(\d+(?:\.\d+)?)\s*%/i);
     if (!cannabinoids.THC && textMatchThc) {
       cannabinoids.THC = midRange(parseFloat(textMatchThc[1]), parseFloat(textMatchThc[2]));
@@ -343,20 +345,6 @@
     if (!cannabinoids.THC) {
       const single = html.match(/THC\s*:?\s*(\d+(?:\.\d+)?)\s*%/i);
       if (single) cannabinoids.THC = parseFloat(single[1]);
-    }
-    if (!cannabinoids.THC) {
-      const mg = html.match(/THC\s*:?\s*(\d+(?:\.\d+)?)\s*mg\b/i);
-      if (mg) {
-        const n = parseFloat(mg[1]);
-        if (!Number.isNaN(n)) cannabinoids.THC = `${n}mg`;
-      }
-    }
-    if (!cannabinoids.CBD) {
-      const cbdMg = html.match(/CBD\s*:?\s*(\d+(?:\.\d+)?)\s*mg\b/i);
-      if (cbdMg) {
-        const n = parseFloat(cbdMg[1]);
-        if (!Number.isNaN(n)) cannabinoids.CBD = `${n}mg`;
-      }
     }
 
     const textTerp = html.match(/TERP(?:ENES)?\s*:?\s*(\d+(?:\.\d+)?)\s*(?:-|–)\s*(\d+(?:\.\d+)?)\s*%/i);

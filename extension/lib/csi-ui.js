@@ -764,16 +764,32 @@
     return JSON.stringify(products, null, 2);
   }
 
+  function formatExportPotency(pot) {
+    if (!pot || !(pot.value > 0)) return '';
+    return pot.unit === 'mg' ? `${pot.value}mg` : String(pot.value);
+  }
+
+  function exportCannabinoidCell(raw) {
+    if (raw == null || raw === '') return '';
+    const pot = CSI.parsePotency ? CSI.parsePotency(raw) : null;
+    if (pot) return formatExportPotency(pot);
+    const n = CSI.parsePercent(raw);
+    return n != null && n > 0 ? String(n) : '';
+  }
+
   function exportCompareCsv(products) {
     const rows = [['name', 'url', 'THC', 'THCA', 'CBD', 'top_terpene', 'total_terpenes', 'match_score', 'price', 'on_sale']];
     products.forEach((p) => {
       const top = CSI.topTerpene(p.terpenes);
+      const thcPot = readDelta9ThcDisplay(p.cannabinoids);
+      const thcaRaw = p.cannabinoids?.THCA ?? p.cannabinoids?.thca ?? p.cannabinoids?.totalTHCA;
+      const cbdRaw = p.cannabinoids?.CBD ?? p.cannabinoids?.cbd;
       rows.push([
         p.name || '',
         p.url || '',
-        readDelta9ThcPercent(p.cannabinoids) ?? '',
-        CSI.readThcaPercent(p.cannabinoids) ?? '',
-        CSI.parsePercent(p.cannabinoids?.CBD ?? p.cannabinoids?.cbd) ?? '',
+        thcPot ? formatExportPotency(thcPot) : '',
+        exportCannabinoidCell(thcaRaw),
+        exportCannabinoidCell(cbdRaw),
         top ? top.name : '',
         CSI.totalTerpenes(p.terpenes) ?? '',
         p.matchScore != null ? p.matchScore : '',

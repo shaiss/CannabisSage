@@ -159,7 +159,9 @@
     }
     const s = String(value).trim();
     if (!s) return null;
-    const withUnit = s.match(/([0-9]+(?:\.[0-9]+)?)\s*(%|mg)\b/i);
+    // Prefer the first explicit unit. `%` is not a word char so `\b` after it
+    // fails (e.g. "22.5% 100mg" would otherwise skip % and pick mg).
+    const withUnit = s.match(/([0-9]+(?:\.[0-9]+)?)\s*(%|mg\b)/i);
     const bare = withUnit || s.match(/([0-9]+(?:\.[0-9]+)?)/);
     if (!bare) return null;
     const num = parseFloat(bare[1]);

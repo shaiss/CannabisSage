@@ -43,9 +43,17 @@
   }
 
   function parsePrice(text) {
-    if (!text) return null;
-    const m = String(text).replace(/,/g, '').match(/\$\s*([0-9]+(?:\.[0-9]+)?)/);
-    return m ? parseFloat(m[1]) : null;
+    if (text == null || text === '') return null;
+    if (typeof text === 'number' && !Number.isNaN(text) && text > 0) return text;
+    const raw = String(text).replace(/,/g, '').trim();
+    const withDollar = raw.match(/\$\s*([0-9]+(?:\.[0-9]+)?)/);
+    if (withDollar) return parseFloat(withDollar[1]);
+    // Fiber often stores bare numerics (25 / 16.1) without a $ prefix.
+    if (/^[0-9]+(?:\.[0-9]+)?$/.test(raw)) {
+      const n = parseFloat(raw);
+      return Number.isNaN(n) || !(n > 0) ? null : n;
+    }
+    return null;
   }
 
   function midRange(a, b) {
@@ -280,35 +288,34 @@
       if (listed != null) cannabinoids[k] = listed;
     });
     // Pass 1b: fiber display/usable mg totals (live edibles: displayTHC + usable_thc).
-    // Package mg wins over page-wide % that may come from related products in main.
+    // Fill when empty or bare sub-1 fiber %. Only overwrite a labeled host % when the
+    // host looks page-wide (PDP main/body or multiple THC labels) so related-product
+    // % in main cannot beat the primary package mg — card-scoped listing % stays.
+    const hostTag = String(host?.tagName || '').toLowerCase();
+    const hostLooksPageWide =
+      hostTag === 'main' ||
+      hostTag === 'body' ||
+      ((hostText.match(/\bTHC\s*:?\s*\d/gi) || []).length > 1);
+    const canTakePackageMg = (existing) => {
+      if (existing == null) return true;
+      if (typeof existing === 'number' && existing > 0 && existing < 1) return true;
+      if (typeof existing === 'string' && /%\s*$/.test(existing)) return hostLooksPageWide;
+      return false;
+    };
     const thcMg = sunnysidePackageMgTotal(
       product,
       'usable_thc',
       ['displayTHC', 'display_thc', 'usableTHCString', 'usable_thc_string'],
       potency.thc ?? product.potencyTHC ?? product.potency_thc
     );
-    if (
-      thcMg &&
-      (cannabinoids.THC == null ||
-        (typeof cannabinoids.THC === 'string' && /%\s*$/.test(cannabinoids.THC)) ||
-        (typeof cannabinoids.THC === 'number' && cannabinoids.THC > 0 && cannabinoids.THC < 1))
-    ) {
-      cannabinoids.THC = thcMg;
-    }
+    if (thcMg && canTakePackageMg(cannabinoids.THC)) cannabinoids.THC = thcMg;
     const cbdMg = sunnysidePackageMgTotal(
       product,
       'usable_cbd',
       ['displayCBD', 'display_cbd', 'usableCBDString', 'usable_cbd_string'],
       potency.cbd ?? product.potencyCBD ?? product.potency_cbd
     );
-    if (
-      cbdMg &&
-      (cannabinoids.CBD == null ||
-        (typeof cannabinoids.CBD === 'string' && /%\s*$/.test(cannabinoids.CBD)) ||
-        (typeof cannabinoids.CBD === 'number' && cannabinoids.CBD > 0 && cannabinoids.CBD < 1))
-    ) {
-      cannabinoids.CBD = cbdMg;
-    }
+    if (cbdMg && canTakePackageMg(cannabinoids.CBD)) cannabinoids.CBD = cbdMg;
     const isMg = (v) => typeof v === 'string' && /\d(?:[.,]\d+)?\s*mg\b/i.test(v);
     const thcFamilyMg = isMg(cannabinoids.THC) || isMg(cannabinoids.THCA);
     const cbdFamilyMg = isMg(cannabinoids.CBD) || isMg(cannabinoids.CBDA);

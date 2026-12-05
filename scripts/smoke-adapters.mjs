@@ -1365,6 +1365,44 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
   );
   assert(syBridgePct.cannabinoids?.THC === '25.5%', 'sy bridge percent flower unchanged');
   assert(syBridgePct.weightText === '3.5g', `sy bridge flower weight, got ${syBridgePct.weightText}`);
+  // Card-scoped host % must not be overwritten by usable_thc package-mg heuristic
+  const syCardPctKeeps = syBridgeFns.summarizeSunnyside(
+    {
+      id: 5,
+      name: 'Blue Dream 3.5g',
+      usable_thc: 80,
+      weight: '3.5g',
+      potency: { thc: 0.5 },
+      price: 45
+    },
+    { textContent: 'Blue Dream THC: 25.5% 3.5g $45.00', querySelector: () => null, tagName: 'DIV' }
+  );
+  assert(
+    syCardPctKeeps.cannabinoids?.THC === '25.5%',
+    `card-scoped host % kept over usable_thc, got ${syCardPctKeeps.cannabinoids?.THC}`
+  );
+  assert(syCardPctKeeps.price === 45, `numeric fiber price preferred, got ${syCardPctKeeps.price}`);
+  // Wide PDP main with a related-product % still yields package mg for the primary edible
+  const syPdpMainPkg = syBridgeFns.summarizeSunnyside(
+    {
+      id: 7744403,
+      name: 'Bits Acai Embrace Soft Troches',
+      usable_thc: 100,
+      displayTHC: '100mg',
+      potency: { thc: 0.17 },
+      price: 25
+    },
+    {
+      textContent: 'Related Flower THC: 31.89% Bits Acai Embrace Soft Troches THC: 100mg $25.00',
+      querySelector: () => null,
+      tagName: 'MAIN'
+    }
+  );
+  assert(
+    syPdpMainPkg.cannabinoids?.THC === '100mg',
+    `wide PDP main keeps package mg, got ${syPdpMainPkg.cannabinoids?.THC}`
+  );
+  assert(syPdpMainPkg.price === 25, `wide PDP uses numeric product price, got ${syPdpMainPkg.price}`);
 
   // Live Phoenixville capture (Dec 5 2026): fiber potency.thc is weight-% while
   // usable_thc / displayTHC are package mg. Host text may be absent on the fiber node.

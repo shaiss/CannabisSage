@@ -2000,7 +2000,12 @@ assert(pdpSrc.includes('clearPdpBuyboxChemInject'), 'PDP still refuses buy-colum
     );
     assert(
       pdpSrc.includes('rootLooksLikePlacementChrome') && pdpSrc.includes('el.shadowRoot'),
-      'placement chrome check pierces one open shadow level'
+      'placement chrome check pierces open shadow roots'
+    );
+    assert(
+      /rootLooksLikePlacementChrome\([^)]*depth/.test(pdpSrc) ||
+        pdpSrc.includes('rootLooksLikePlacementChrome(hosts[i].shadowRoot, depth + 1)'),
+      'placement chrome check recurses nested open shadow roots'
     );
 
     // Regression: pre-existing host that attaches an open shadow root after watch starts.

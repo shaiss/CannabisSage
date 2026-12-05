@@ -550,8 +550,8 @@
     return /^\$\s?\d+(?:\.\d{1,2})?\b/.test(text);
   }
 
-  function rootLooksLikePlacementChrome(root) {
-    if (!root?.querySelector) return false;
+  function rootLooksLikePlacementChrome(root, depth = 0) {
+    if (!root?.querySelector || depth > 6) return false;
     try {
       if (root.querySelector(PLACEMENT_CHROME_SEL)) return true;
       const leaves = root.querySelectorAll(
@@ -559,6 +559,13 @@
       );
       for (let i = 0; i < leaves.length && i < 24; i += 1) {
         if (nodeLooksLikePriceLeaf(leaves[i])) return true;
+      }
+      // Recurse into nested open shadows (querySelector cannot cross boundaries).
+      const hosts = root.querySelectorAll('*');
+      for (let i = 0; i < hosts.length; i += 1) {
+        if (hosts[i].shadowRoot && rootLooksLikePlacementChrome(hosts[i].shadowRoot, depth + 1)) {
+          return true;
+        }
       }
     } catch {
       /* ignore */
@@ -585,8 +592,20 @@
     } catch {
       /* ignore */
     }
-    // querySelector cannot see into open shadow — pierce one level for nested carts.
+    // querySelector cannot see into open shadow — recurse nested carts (reinsert path).
     if (el.shadowRoot && rootLooksLikePlacementChrome(el.shadowRoot)) return true;
+    try {
+      const hosts = el.querySelectorAll?.('*');
+      if (hosts) {
+        for (let i = 0; i < hosts.length; i += 1) {
+          if (hosts[i].shadowRoot && rootLooksLikePlacementChrome(hosts[i].shadowRoot)) {
+            return true;
+          }
+        }
+      }
+    } catch {
+      /* ignore */
+    }
     return false;
   }
 

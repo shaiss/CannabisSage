@@ -86,7 +86,7 @@
 .cannabis-sage-select-btn:hover:not(:disabled){background:#e55a2b}
 .cannabis-sage-select-btn.is-selected{background:#28a745;border-color:#1f883d}
 .cannabis-sage-save-btn{margin:0;padding:2px 8px;background:#fff;color:#2c3e50;border:2px solid #2c3e50;border-radius:4px;cursor:pointer;font-size:10px;font-weight:600;display:inline-block;width:auto;height:auto;min-height:0;flex:0 0 auto;align-self:center;position:relative;z-index:20;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;box-sizing:border-box;white-space:nowrap;line-height:1.2}
-.csi-listing-mount{flex:1 1 100%;width:100%;max-width:100%;box-sizing:border-box;align-self:flex-start;height:auto;min-height:0}
+.csi-listing-mount{flex:1 0 100%;flex-basis:100%;flex-shrink:0;min-width:100%;width:100%;max-width:100%;box-sizing:border-box;align-self:stretch;height:auto;min-height:0}
 `.trim();
 
   function loadListingCss() {

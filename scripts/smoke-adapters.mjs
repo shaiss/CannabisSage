@@ -1434,6 +1434,10 @@ assert(
   const mountWrap = CSI.adapters.zenleaf.listingMount(flexCardNoTitle);
   assert(mountWrap && mountWrap.className === 'csi-listing-mount', 'fallback csi-listing-mount');
   assert(/flex-basis:\s*100%/.test(mountWrap.style.cssText), 'fallback mount is flex-basis 100%');
+  assert(
+    /min-width:\s*100%/.test(mountWrap.style.cssText) && /flex:\s*1 0 100%/.test(mountWrap.style.cssText),
+    'fallback mount forces a new flex line (no shrink beside min-w-0 card)'
+  );
   assert(flexCardNoTitle.style.flexWrap === 'wrap', 'flex-row card gets flex-wrap');
   assert(
     flexCardNoTitle.getAttribute('data-csi-flex-wrap') === '1',
@@ -1581,6 +1585,10 @@ assert(
   assert(mountNested !== growContent, 'must not mount inside clipped grow content');
   assert(mountNested !== rowWrap, 'nested listingMount must not use flex-row wrapper itself');
   assert(rowWrap.style.flexWrap === 'wrap', 'row wrapper gets flex-wrap for full-width mount');
+  assert(
+    /min-width:\s*100%/.test(mountNested.style.cssText),
+    'nested mount min-width 100% so flex-1 card sibling cannot share the row'
+  );
 }
 
 // Curaleaf / Sweed PDP fixture (shape verified from live KOP HTML — age-gated live fetch)

@@ -148,6 +148,9 @@
     }
   }
 
+  const LISTING_MOUNT_CSS =
+    'flex:1 0 100%;flex-basis:100%;min-width:100%;width:100%;max-width:100%;box-sizing:border-box;display:block;align-self:stretch;height:auto;min-height:0;';
+
   /** Full-width mount under a flex-row parent (sibling of an overflow-hidden card). */
   function ensureListingMount(parent, afterSibling) {
     if (!parent) return null;
@@ -158,14 +161,17 @@
     if (!mount) {
       mount = document.createElement('div');
       mount.className = 'csi-listing-mount';
-      mount.style.cssText =
-        'flex:1 1 100%;flex-basis:100%;width:100%;max-width:100%;box-sizing:border-box;display:block;align-self:flex-start;height:auto;min-height:0;';
+      // flex-shrink:0 + min-width:100% forces a new flex line beside flex-1/min-w-0 cards
+      mount.style.cssText = LISTING_MOUNT_CSS;
       ensureRowFlexWrap(parent);
       if (afterSibling && afterSibling.parentElement === parent) {
         afterSibling.insertAdjacentElement('afterend', mount);
       } else {
         parent.appendChild(mount);
       }
+    } else {
+      mount.style.cssText = LISTING_MOUNT_CSS;
+      ensureRowFlexWrap(parent);
     }
     return mount;
   }

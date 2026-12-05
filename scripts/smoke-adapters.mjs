@@ -1892,10 +1892,18 @@ assert(pdpSrc.includes('clearPdpBuyboxChemInject'), 'PDP still refuses buy-colum
   assert(startPdpSrc.includes("renderPanel({ status: 'loading' })"), 'start paints loading via renderPanel');
   assert(startPdpSrc.includes('loadPdpPanelExpanded'), 'pref loaded before first paint');
   assert(startPdpSrc.includes('panelDismissed = false'), 'startPdp clears close dismissal');
-  assert(
-    /if\s*\(\s*!active\s*\)\s*return;[\s\S]*notePdpSavedObservation/.test(startPdpSrc),
-    'saved observations are not gated on panelDismissed'
-  );
+  {
+    const loadThenIdx = startPdpSrc.indexOf('loadProfile()');
+    const catchIdx = startPdpSrc.indexOf('.catch', loadThenIdx);
+    const loadThenSrc =
+      loadThenIdx >= 0 && catchIdx > loadThenIdx ? startPdpSrc.slice(loadThenIdx, catchIdx) : '';
+    assert(loadThenSrc.includes('notePdpSavedObservation'), 'load fulfillment records saved observations');
+    assert(/if\s*\(\s*!active\s*\)\s*return;/.test(loadThenSrc), 'load fulfillment checks active only');
+    assert(
+      !/if\s*\([^)]*panelDismissed[^)]*\)\s*return/.test(loadThenSrc),
+      'saved observations are not gated on panelDismissed'
+    );
+  }
   assert(!/panelExpanded\s*=\s*true/.test(startPdpSrc), 'startPdp never force-expands');
   const renderPanelSrc = pdpSrc.slice(pdpSrc.indexOf('function renderPanel(product)'), pdpSrc.indexOf('function teardownPdp'));
   assert(!/panelExpanded\s*=\s*true/.test(renderPanelSrc), 'renderPanel never auto-expands on load');

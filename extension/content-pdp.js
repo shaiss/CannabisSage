@@ -670,7 +670,6 @@
       loadProfile()
         .then((product) => {
           if (!active) return;
-          // renderPanel itself honors panelDismissed; observations still update.
           renderPanel(product);
           notePdpSavedObservation(product);
         })

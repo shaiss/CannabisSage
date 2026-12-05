@@ -162,19 +162,12 @@
       const n = parseFloat(String(raw).replace(/,/g, ''));
       return Number.isNaN(n) ? null : n;
     };
+    // Document order wins among range %, single %, and package mg — an earlier
+    // "THC: 100mg" must not lose to a later "THC: 20-30%" midpoint.
     const range = src.match(
       new RegExp(`${esc}\\s*:?\\s*${num}\\s*(?:-|–|to)\\s*${num}\\s*%`, 'i')
     );
-    if (range) {
-      const a = toNum(range[1]);
-      const b = toNum(range[2]);
-      if (a != null && b != null) return `${(a + b) / 2}%`;
-    }
     const single = src.match(new RegExp(`${esc}\\s*:?\\s*${num}\\s*%`, 'i'));
-    if (single) {
-      const n = toNum(single[1]);
-      return n == null ? null : `${n}%`;
-    }
     // Package total only — reject per-piece/serving/dose ("5mg each", "5mg per dose").
     // Keep "100mg per package" / bare "100mg".
     const mg = src.match(
@@ -183,9 +176,23 @@
         'i'
       )
     );
-    if (!mg) return null;
-    const n = toNum(mg[1]);
-    return n == null ? null : `${n}mg`;
+    const candidates = [];
+    if (range) {
+      const a = toNum(range[1]);
+      const b = toNum(range[2]);
+      if (a != null && b != null) candidates.push({ index: range.index, value: `${(a + b) / 2}%` });
+    }
+    if (single && (!range || single.index !== range.index)) {
+      const n = toNum(single[1]);
+      if (n != null) candidates.push({ index: single.index, value: `${n}%` });
+    }
+    if (mg) {
+      const n = toNum(mg[1]);
+      if (n != null) candidates.push({ index: mg.index, value: `${n}mg` });
+    }
+    if (!candidates.length) return null;
+    candidates.sort((a, b) => a.index - b.index);
+    return candidates[0].value;
   }
 
   /** Keep totals/terps; drop bare keys that would overwrite host-listed cannabinoids. */
@@ -306,9 +313,8 @@
     // Fill when empty or bare sub-1 fiber %. Keep a primary-product labeled %;
     // overwrite only leftover related-product % that slipped through.
     // labeledPctLooksPrimary: match THC or CBD (caller passes label); parse host
-    // numbers with digit boundaries; compare numerically (25.50 === 25.5); for a
-    // host range "A-B%", treat as primary when existing equals the midpoint
-    // (what parseListedCannabinoid stores) or falls inside [min, max] inclusive.
+    // single-% numbers with digit boundaries; compare numerically (25.50 === 25.5).
+    // Ranges are never primary here — they must not block package-mg overwrite.
     const labeledPctLooksPrimary = (existingPct, label) => {
       const pct = String(existingPct || '').trim();
       if (!/%\s*$/.test(pct)) return false;
@@ -316,28 +322,18 @@
       const target = parseFloat(pct.replace(/%$/, '').replace(/,/g, ''));
       if (!Number.isFinite(target)) return false;
       const labelEsc = String(label || 'THC').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      // Full token numbers only — "2" never matches inside "22".
-      const labelRe = new RegExp(
-        `${labelEsc}\\s*:?\\s*(\\d+(?:\\.\\d+)?)(?:\\s*(?:-|–|to)\\s*(\\d+(?:\\.\\d+)?))?\\s*%`,
-        'ig'
-      );
+      // Single % only — ranges are never primary. Full token so "2" ≠ "22".
+      const labelRe = new RegExp(`${labelEsc}\\s*:?\\s*(\\d+(?:\\.\\d+)?)\\s*%`, 'ig');
       let m;
       const src = String(hostText);
       while ((m = labelRe.exec(src))) {
+        // Skip the right-hand number of a range like "20-30%".
+        const before = src.slice(Math.max(0, m.index - 16), m.index);
+        if (/\d(?:\.\d+)?\s*(?:-|–|to)\s*$/.test(before)) continue;
         // Primary when product name precedes this label within 160 chars.
         if (!(nameIdx < m.index && m.index - nameIdx <= 160)) continue;
         const a = parseFloat(m[1]);
-        if (!Number.isFinite(a)) continue;
-        if (m[2] != null) {
-          const b = parseFloat(m[2]);
-          if (!Number.isFinite(b)) continue;
-          const lo = Math.min(a, b);
-          const hi = Math.max(a, b);
-          const mid = (a + b) / 2;
-          if (Math.abs(target - mid) < 1e-6 || (target >= lo && target <= hi)) return true;
-        } else if (Math.abs(target - a) < 1e-6) {
-          return true;
-        }
+        if (Number.isFinite(a) && Math.abs(target - a) < 1e-6) return true;
       }
       return false;
     };

@@ -196,19 +196,12 @@
       const n = parseFloat(String(raw).replace(/,/g, ''));
       return Number.isNaN(n) ? null : n;
     };
+    // Document order wins among range %, single %, and package mg — an earlier
+    // "THC: 100mg" must not lose to a later "THC: 20-30%" midpoint.
     const range = src.match(
       new RegExp(`${esc}\\s*:?\\s*${num}\\s*(?:-|–|to)\\s*${num}\\s*%`, 'i')
     );
-    if (range) {
-      const a = toNum(range[1]);
-      const b = toNum(range[2]);
-      if (a != null && b != null) return `${(a + b) / 2}%`;
-    }
     const single = src.match(new RegExp(`${esc}\\s*:?\\s*${num}\\s*%`, 'i'));
-    if (single) {
-      const n = toNum(single[1]);
-      return n == null ? null : `${n}%`;
-    }
     // Package total only — reject per-piece/serving/dose ("5mg each", "5mg per dose").
     // Keep "100mg per package" / bare "100mg".
     const mg = src.match(
@@ -217,9 +210,23 @@
         'i'
       )
     );
-    if (!mg) return null;
-    const n = toNum(mg[1]);
-    return n == null ? null : `${n}mg`;
+    const candidates = [];
+    if (range) {
+      const a = toNum(range[1]);
+      const b = toNum(range[2]);
+      if (a != null && b != null) candidates.push({ index: range.index, value: `${(a + b) / 2}%` });
+    }
+    if (single && (!range || single.index !== range.index)) {
+      const n = toNum(single[1]);
+      if (n != null) candidates.push({ index: single.index, value: `${n}%` });
+    }
+    if (mg) {
+      const n = toNum(mg[1]);
+      if (n != null) candidates.push({ index: mg.index, value: `${n}mg` });
+    }
+    if (!candidates.length) return null;
+    candidates.sort((a, b) => a.index - b.index);
+    return candidates[0].value;
   }
 
   function parsePrice(text) {

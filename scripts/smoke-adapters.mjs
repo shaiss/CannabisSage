@@ -1288,6 +1288,14 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
     'listed cannabinoid keeps per-package total'
   );
   assert(
+    CSI.parseListedCannabinoid('THC: 20-30%', 'THC') === '25%',
+    'listed cannabinoid range alone still yields midpoint'
+  );
+  assert(
+    CSI.parseListedCannabinoid('THC: 100mg Related THC: 20-30%', 'THC') === '100mg',
+    'listed cannabinoid earlier mg wins over later range midpoint'
+  );
+  assert(
     CSI.parseListedCannabinoid('THC 100mg (5mg each)', 'THC') === '100mg',
     'listed cannabinoid keeps package total ahead of each'
   );
@@ -1454,25 +1462,26 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
     syPdpMainTrailingZero.cannabinoids?.THC === '25.5%',
     `wide PDP numeric-eq trailing-zero %, got ${syPdpMainTrailingZero.cannabinoids?.THC}`
   );
-  // Range midpoint stays primary (parseListed stores midpoint; host keeps "20-30%")
-  const syPdpMainRange = syBridgeFns.summarizeSunnyside(
+  // Range is never primary: earlier host mg + later range → package mg path wins
+  const syPdpMainRangeMgFirst = syBridgeFns.summarizeSunnyside(
     {
       id: 8,
-      name: 'Blue Dream',
-      usable_thc: 80,
-      weight: '3.5g',
-      potency: { thc: 0.5 },
-      price: 45
+      name: 'Bits Acai Embrace Soft Troches',
+      usable_thc: 100,
+      displayTHC: '100mg',
+      potency: { thc: 0.17 },
+      price: 25
     },
     {
-      textContent: 'Blue Dream THC: 20-30% 3.5g $45.00',
+      textContent:
+        'Bits Acai Embrace Soft Troches THC: 100mg Related Flower THC: 20-30% $25.00',
       querySelector: () => null,
       tagName: 'MAIN'
     }
   );
   assert(
-    syPdpMainRange.cannabinoids?.THC === '25%',
-    `wide PDP range midpoint kept as primary %, got ${syPdpMainRange.cannabinoids?.THC}`
+    syPdpMainRangeMgFirst.cannabinoids?.THC === '100mg',
+    `wide PDP earlier mg beats later range, got ${syPdpMainRangeMgFirst.cannabinoids?.THC}`
   );
   // Digit boundary: primary THC 2% is not confused with a related 22%
   const syPdpMainDigitBoundary = syBridgeFns.summarizeSunnyside(

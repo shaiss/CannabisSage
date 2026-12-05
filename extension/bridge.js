@@ -175,11 +175,11 @@
       const n = toNum(single[1]);
       return n == null ? null : `${n}%`;
     }
-    // Package total only — reject per-piece/serving ("5mg each", "5mg per piece").
+    // Package total only — reject per-piece/serving/dose ("5mg each", "5mg per dose").
     // Keep "100mg per package" / bare "100mg".
     const mg = src.match(
       new RegExp(
-        `${esc}\\s*:?\\s*${num}\\s*mg\\b(?!\\s*(?:each|per\\s+(?:piece|serving|unit|gummy|troche|softgel|capsule))\\b)`,
+        `${esc}\\s*:?\\s*${num}\\s*mg\\b(?!\\s*(?:each|per\\s+(?:piece|serving|unit|dose|gummy|troche|softgel|capsule|pill|tablet))\\b)`,
         'i'
       )
     );

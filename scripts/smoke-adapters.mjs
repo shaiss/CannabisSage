@@ -1280,6 +1280,10 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
     'listed cannabinoid rejects per-piece qualifier'
   );
   assert(
+    CSI.parseListedCannabinoid('THC: 5mg per dose', 'THC') == null,
+    'listed cannabinoid rejects per-dose qualifier'
+  );
+  assert(
     CSI.parseListedCannabinoid('THC: 100mg per package', 'THC') === '100mg',
     'listed cannabinoid keeps per-package total'
   );

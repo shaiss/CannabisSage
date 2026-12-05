@@ -383,16 +383,17 @@
     const out = [];
     const seen = new Set();
     const pushEl = (el) => {
-      if (!el || !el.getBoundingClientRect) return;
-      if (el.closest?.('#csi-pdp-panel, [data-csi-pdp]')) return;
-      if (seen.has(el)) return;
+      if (!el || !el.getBoundingClientRect) return false;
+      if (el.closest?.('#csi-pdp-panel, [data-csi-pdp]')) return false;
+      if (seen.has(el)) return false;
       const r = el.getBoundingClientRect();
-      if (!(r.width > 1) || !(r.height > 1)) return;
+      if (!(r.width > 1) || !(r.height > 1)) return false;
       if (r.bottom < 0 || r.top > window.innerHeight || r.right < 0 || r.left > window.innerWidth) {
-        return;
+        return false;
       }
       seen.add(el);
       out.push({ left: r.left, top: r.top, right: r.right, bottom: r.bottom });
+      return true;
     };
 
     document.querySelectorAll('h1').forEach(pushEl);
@@ -404,7 +405,7 @@
       if (/add\s+to\s+(cart|bag)/i.test(text)) pushEl(el);
     });
 
-    // Compact price leaves ($12 / $12.00). Skip rich trees so we stay cheap.
+    // Compact price leaves ($12 / $12.00). Cap accepted visible rects only.
     let priceHits = 0;
     document
       .querySelectorAll('span, p, strong, b, [class*="price" i], [data-testid*="price" i]')
@@ -415,8 +416,7 @@
         const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
         if (text.length > 48) return;
         if (!/^\$\s?\d+(?:\.\d{1,2})?\b/.test(text)) return;
-        pushEl(el);
-        priceHits += 1;
+        if (pushEl(el)) priceHits += 1;
       });
 
     return out;

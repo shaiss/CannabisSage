@@ -299,8 +299,15 @@
       return true;
     }
     const text = spacedText(root);
-    if (/\b(?:Total\s+)?THC\b[^0-9%]{0,24}\d+(?:\.\d+)?\s*(?:%|mg\b)/i.test(text)) return true;
-    if (/\b(?:Total\s+)?CBD\b[^0-9%]{0,24}\d+(?:\.\d+)?\s*(?:%|mg\b)/i.test(text)) return true;
+    // Single values and ranges (20-25% / 20–25%) both count as host-visible potency.
+    const hostPctOrMg =
+      '\\d+(?:\\.\\d+)?\\s*(?:(?:-|–|to)\\s*\\d+(?:\\.\\d+)?)?\\s*(?:%|mg\\b)';
+    if (new RegExp(`\\b(?:Total\\s+)?THC\\b[^0-9%]{0,24}${hostPctOrMg}`, 'i').test(text)) {
+      return true;
+    }
+    if (new RegExp(`\\b(?:Total\\s+)?CBD\\b[^0-9%]{0,24}${hostPctOrMg}`, 'i').test(text)) {
+      return true;
+    }
     return false;
   }
 

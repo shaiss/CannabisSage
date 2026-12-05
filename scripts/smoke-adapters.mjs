@@ -1449,6 +1449,22 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
     );
   }
 
+  // Host range potency also suppresses duplicate badges
+  {
+    const rangeCard = {
+      matches: (sel) => sel.includes('ProductListItem'),
+      closest: () => null,
+      getAttribute: (n) => (n === 'data-cy' ? 'ProductListItem' : null),
+      querySelector: () => null,
+      textContent: 'Range Flower 3.5g THC: 20-25% $40.00',
+      innerHTML: 'Range Flower 3.5g THC: 20-25% $40.00'
+    };
+    assert(
+      CSI.adapters.sunnyside.shouldSuppressListingCannabinoidBadges(rangeCard) === true,
+      'range-form THC suppresses duplicate listing badge'
+    );
+  }
+
   // Troche card 2 also lists CBD: 100mg
   {
     const { doc } = loadFixture('listing-troche');

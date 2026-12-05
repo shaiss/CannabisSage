@@ -587,7 +587,7 @@
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif !important;
   color: #2c3e50 !important;
   font-size: 13px !important;
-  max-height: calc(100vh - 24px) !important;
+  max-height: calc(100vh - 96px) !important;
   overflow-y: auto !important;
   display: block !important;
   visibility: visible !important;

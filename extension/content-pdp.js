@@ -13,6 +13,8 @@
   let panelExpanded = false;
   /** Last product (or loading stub) painted into the panel / tab. */
   let panelProduct = null;
+  /** True after the user hits ✕ this visit — pending load must not remount. */
+  let panelDismissed = false;
 
   function requestPdpBridge(timeoutMs = 1000) {
     return new Promise((resolve) => {
@@ -391,7 +393,7 @@
       'left:auto',
       'bottom:auto',
       'width:min(340px, calc(100vw - 24px))',
-      'max-height:calc(100vh - 24px)',
+      'max-height:calc(100vh - 96px)',
       'overflow-y:auto',
       'z-index:2147483646',
       'background:#fff',
@@ -421,13 +423,18 @@
     document.querySelectorAll('#csi-pdp-panel,[data-csi-pdp]').forEach((n) => n.remove());
   }
 
-  function wirePanelChrome(panel, product) {
-    panel.querySelector('.csi-pdp-close')?.addEventListener('click', () => panel.remove());
+  function wirePanelChrome(panel) {
+    panel.querySelector('.csi-pdp-close')?.addEventListener('click', () => {
+      panelDismissed = true;
+      panel.remove();
+    });
     panel.querySelector('.csi-pdp-collapse')?.addEventListener('click', async (event) => {
       event.preventDefault();
       event.stopPropagation();
       await setPanelExpanded(false);
-      renderPanel(product);
+      if (!active || panelDismissed) return;
+      // Use latest panelProduct — the click may have started on a loading stub.
+      renderPanel(panelProduct);
     });
   }
 
@@ -448,7 +455,9 @@
     (document.documentElement || document.body).appendChild(panel);
     panel.addEventListener('click', async () => {
       await setPanelExpanded(true);
-      renderPanel(product);
+      if (!active || panelDismissed) return;
+      // Prefer the latest product; expand must not repaint a stale loading stub.
+      renderPanel(panelProduct);
     });
   }
 
@@ -469,7 +478,7 @@
       })}<div class="csi-status csi-status-loading">${CSI.escapeHtml(CSI.ui.STATUS_COPY.loading)}</div>`;
       (document.documentElement || document.body).appendChild(panel);
       CSI.partners?.mountChip?.(panel);
-      wirePanelChrome(panel, product);
+      wirePanelChrome(panel);
       return;
     }
 
@@ -516,7 +525,7 @@
     CSI.glossary?.wireTerpeneClicks(panel);
     CSI.partners?.mountChip?.(panel);
 
-    wirePanelChrome(panel, product);
+    wirePanelChrome(panel);
     panel.querySelector('[data-csi-cross-store-upgrade]')?.addEventListener('click', () => {
       CSI.entitlement?.openUpgrade?.();
     });
@@ -602,8 +611,10 @@
   /**
    * Paint the PDP chrome for the current expand preference.
    * Loading → loaded must reuse panelExpanded (never auto-expand).
+   * ✕ dismissal keeps pending loads from remounting until the next startPdp.
    */
   function renderPanel(product) {
+    if (panelDismissed) return;
     panelProduct = product;
     if (panelExpanded) renderExpandedPanel(product);
     else renderCollapsedTab(product);
@@ -612,6 +623,7 @@
   function teardownPdp() {
     active = false;
     panelProduct = null;
+    panelDismissed = false;
     clearPdpBuyboxChemInject();
     removePdpPanelNodes();
   }
@@ -622,6 +634,7 @@
       removePdpPanelNodes();
     }
     active = true;
+    panelDismissed = false;
     CSI.log(`pdp start v${CSI.VERSION}`, location.href);
     await CSI.entitlement?.refreshIsPro?.();
     await CSI.glossary.ensureGlossary();
@@ -640,13 +653,15 @@
       renderPanel({ status: 'loading' });
       loadProfile()
         .then((product) => {
-          if (!active) return;
+          if (!active || panelDismissed) return;
           renderPanel(product);
           notePdpSavedObservation(product);
         })
         .catch((e) => {
           CSI.error(e);
-          if (active) renderPanel({ status: 'error', error: e.message || 'Unexpected error' });
+          if (active && !panelDismissed) {
+            renderPanel({ status: 'error', error: e.message || 'Unexpected error' });
+          }
         });
     };
     mount();

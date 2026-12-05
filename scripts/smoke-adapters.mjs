@@ -1882,19 +1882,23 @@ assert(pdpSrc.includes('clearPdpBuyboxChemInject'), 'PDP still refuses buy-colum
   assert(pdpSrc.includes('data-csi-pdp-tab'), 'collapsed tab marker');
   assert(pdpSrc.includes('csi-pdp-collapse'), 'collapse control wired');
   assert(pdpSrc.includes('bottom:16px') || pdpSrc.includes("bottom:16px"), 'collapsed tab pinned bottom-right');
-  assert(pdpSrc.includes('max-height:calc(100vh - 24px)'), 'expanded panel capped to viewport');
+  assert(pdpSrc.includes('max-height:calc(100vh - 96px)'), 'expanded panel capped to viewport under top offset');
+  assert(pdpSrc.includes('panelDismissed'), 'close dismissal blocks remount after load');
+  assert(pdpSrc.includes('renderPanel(panelProduct)'), 'expand/collapse re-renders latest panelProduct');
   // Loading → loaded must reuse panelExpanded; never force true on product paint.
   const startPdpSrc = pdpSrc.slice(pdpSrc.indexOf('async function startPdp'), pdpSrc.indexOf('CSI.routes = CSI.routes'));
   assert(startPdpSrc.includes("renderPanel({ status: 'loading' })"), 'start paints loading via renderPanel');
   assert(startPdpSrc.includes('loadPdpPanelExpanded'), 'pref loaded before first paint');
+  assert(startPdpSrc.includes('panelDismissed'), 'load callbacks respect close dismissal');
   assert(!/panelExpanded\s*=\s*true/.test(startPdpSrc), 'startPdp never force-expands');
   const renderPanelSrc = pdpSrc.slice(pdpSrc.indexOf('function renderPanel(product)'), pdpSrc.indexOf('function teardownPdp'));
   assert(!/panelExpanded\s*=\s*true/.test(renderPanelSrc), 'renderPanel never auto-expands on load');
   assert(renderPanelSrc.includes('panelExpanded'), 'renderPanel branches on remembered expand state');
+  assert(renderPanelSrc.includes('panelDismissed'), 'renderPanel skips after close');
   const cssSrc = fs.readFileSync(path.join(ext, 'content.css'), 'utf8');
   assert(cssSrc.includes('#csi-pdp-panel.csi-pdp-tab') || cssSrc.includes("[data-csi-pdp-tab='1']"), 'CSS styles collapsed tab');
   assert(cssSrc.includes('bottom: 16px'), 'CSS pins tab bottom-right');
-  assert(cssSrc.includes('max-height: calc(100vh - 24px)'), 'CSS caps expanded height to viewport');
+  assert(cssSrc.includes('max-height: calc(100vh - 96px)'), 'CSS caps expanded height under top offset');
 }
 
 // Compare tray terpene overlap (v1.3.8) — free, quiet empty/error, no brand or effects copy

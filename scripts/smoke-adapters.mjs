@@ -1416,8 +1416,8 @@ assert(
   );
   sandbox.document.createElement = prevCreate;
 
-  // v1.3.32+ markup: product-card flex-row → inner flex-row wrapper → flex-col card
-  // → grow flex-col content. Prefer the grow content column, not the row wrapper.
+  // Current markup: product-card flex-row → inner flex-row wrapper → overflow-hidden
+  // flex-col card → grow flex-col content. Mount below the clipped card (not inside it).
   const nestedTitle = {
     getAttribute: () =>
       '/locations/abington/medical-menu/menu/flower-709/blue-dream-1',
@@ -1444,6 +1444,7 @@ assert(
     className:
       'rounded-card flex h-full w-full flex-1 min-w-0 cursor-pointer flex-col overflow-hidden',
     parentElement: null,
+    nextElementSibling: null,
     querySelector: () => null,
     contains(n) {
       return n === this || n === growContent || n === titleStack || n === nestedTitle;
@@ -1451,17 +1452,48 @@ assert(
   };
   const rowWrap = {
     className: 'w-full flex block h-full',
+    classList: {
+      contains(c) {
+        return c === 'flex' || c === 'w-full';
+      }
+    },
+    style: {},
     parentElement: null,
-    querySelector: () => null,
+    _mount: null,
+    querySelector(sel) {
+      if (String(sel).includes('csi-listing-mount')) return this._mount || null;
+      return null;
+    },
     contains(n) {
       return (
         n === this ||
         n === roundedCard ||
         n === growContent ||
         n === titleStack ||
-        n === nestedTitle
+        n === nestedTitle ||
+        n === this._mount
       );
+    },
+    appendChild(el) {
+      this._mount = el;
+      roundedCard.nextElementSibling = el;
+    },
+    setAttribute(k, v) {
+      this.attrs = this.attrs || {};
+      this.attrs[k] = v;
+    },
+    getAttribute(k) {
+      return (this.attrs && this.attrs[k]) || null;
     }
+  };
+  roundedCard.insertAdjacentElement = function (pos, el) {
+    if (pos === 'afterend') {
+      rowWrap._mount = el;
+      this.nextElementSibling = el;
+      el.parentElement = rowWrap;
+      return el;
+    }
+    return null;
   };
   const nestedCard = {
     classList: {
@@ -1485,7 +1517,8 @@ assert(
         n === roundedCard ||
         n === growContent ||
         n === titleStack ||
-        n === nestedTitle
+        n === nestedTitle ||
+        n === rowWrap._mount
       );
     },
     appendChild() {}
@@ -1495,12 +1528,34 @@ assert(
   growContent.parentElement = roundedCard;
   roundedCard.parentElement = rowWrap;
   rowWrap.parentElement = nestedCard;
+  const prevCreateNested = sandbox.document.createElement;
+  sandbox.document.createElement = (tag) => {
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      className: '',
+      classList: {
+        contains(c) {
+          return String(this.className || '')
+            .split(/\s+/)
+            .includes(c);
+        }
+      },
+      style: { cssText: '' },
+      parentElement: null,
+      setAttribute() {},
+      appendChild() {}
+    };
+    return el;
+  };
   const mountNested = CSI.adapters.zenleaf.listingMount(nestedCard);
+  sandbox.document.createElement = prevCreateNested;
   assert(
-    mountNested === growContent,
-    'nested Sweed card listingMount prefers grow flex-col content, not row wrapper'
+    mountNested && mountNested.className === 'csi-listing-mount',
+    'nested overflow-hidden card gets csi-listing-mount below the clip'
   );
-  assert(mountNested !== rowWrap, 'nested listingMount must not use flex-row wrapper');
+  assert(mountNested !== growContent, 'must not mount inside clipped grow content');
+  assert(mountNested !== rowWrap, 'nested listingMount must not use flex-row wrapper itself');
+  assert(rowWrap.style.flexWrap === 'wrap', 'row wrapper gets flex-wrap for full-width mount');
 }
 
 // Curaleaf / Sweed PDP fixture (shape verified from live KOP HTML — age-gated live fetch)

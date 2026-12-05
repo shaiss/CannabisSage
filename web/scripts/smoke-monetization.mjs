@@ -210,7 +210,7 @@ function parseCspDirectives(csp) {
 }
 
 const manifest = JSON.parse(fs.readFileSync(path.join(extRoot, 'manifest.json'), 'utf8'));
-assert(manifest.version === '1.3.32', 'extension 1.3.32');
+assert(manifest.version === '1.3.33', 'extension 1.3.33');
 assert(manifest.host_permissions.includes('https://cannabissage.app/*'), 'prod API host (custom domain)');
 assert(manifest.host_permissions.includes('https://cannabissage.vercel.app/*'), 'prod API host (vercel fallback)');
 assert(

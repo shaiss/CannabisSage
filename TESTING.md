@@ -90,7 +90,7 @@ Checks per listing:
 | Filter bar shows **TerraVida (Zen Leaf Malvern)** (Malvern uses TerraVida alias) | | |
 | Cards enhance with THC badge from on-card ranges | | |
 | Compare Select + hover tooltip | | |
-| **v1.3.28+:** badge row + Compare Select do not squeeze the card into tall narrow columns (content column / flex-basis mount) | | |
+| **v1.3.28+ / #89:** badge row + Compare/Save stay compact, fully visible, and **inside** the card border box (mount in grow content column + `height:auto` on the `h-full` chain so the grid cell grows; 0px overlap with the next row; Compare/Save inline in the badge row — hosts use `h-full` + `overflow-hidden`, not fixed px height) | | |
 | Open a product PDP from a card (`.../menu/<category>/<slug>`) | | |
 | PDP panel loads chem / empty / error (never silent) | | |
 | Non-Malvern Zen Leaf (e.g. Abington) shows **Zen Leaf** in filter title | https://zenleafdispensaries.com/locations/abington/medical-menu/menu | |
@@ -291,7 +291,7 @@ Copy says taste-map match and $/mg stay optional, and that chemistry and compare
 | Step | Pass? |
 | --- | --- |
 | No console spam without debug flag | |
-| `./scripts/pack-extension.sh` builds `dist/cannabis-sage-1.3.32.zip` | |
+| `./scripts/pack-extension.sh` builds `dist/cannabis-sage-1.3.33.zip` | |
 | Zip contains `adapters/*`, `lib/csi-entitlement.js`, manifest, popup/*, data/*, icons | |
 | No secrets in package | |
 | `node scripts/smoke-adapters.mjs` exits 0 | |
@@ -387,7 +387,7 @@ Opt-in, Free, `chrome.storage.local` only (`csi_taste_profile`). Nothing is writ
 | Pro: Map match still uses taste-map weights; liked/avoid from the profile also apply | |
 | Copy has no medical / effects / dosing language | |
 | `node scripts/smoke-profile.mjs` exits 0 | |
-| `./scripts/pack-extension.sh` builds `dist/cannabis-sage-1.3.32.zip` | |
+| `./scripts/pack-extension.sh` builds `dist/cannabis-sage-1.3.33.zip` | |
 
 
 ## Picks for you (v1.3.20+)
@@ -405,7 +405,7 @@ Pro-gated popup view. Reads the local taste profile (`csi_taste_profile`) and al
 | Links only open adapter-supported hosts | |
 | Host-page product data attributes never include the taste profile | |
 | `node scripts/smoke-picks.mjs` exits 0 | |
-| `./scripts/pack-extension.sh` builds `dist/cannabis-sage-1.3.32.zip` | |
+| `./scripts/pack-extension.sh` builds `dist/cannabis-sage-1.3.33.zip` | |
 
 ## Restock and deal digest (v1.3.31+)
 
@@ -425,7 +425,7 @@ Pro, popup only. Save is on every supported listing and product page (same contr
 | The next day (24 hours): a new digest can include changes since the previous one | |
 | Toolbar badge is a count, not a notification. No new permission prompt | |
 | `node scripts/smoke-digest.mjs` exits 0 | |
-| `./scripts/pack-extension.sh` builds `dist/cannabis-sage-1.3.32.zip` | |
+| `./scripts/pack-extension.sh` builds `dist/cannabis-sage-1.3.33.zip` | |
 
 ## What CannabisSage adds (v1.3.7+)
 

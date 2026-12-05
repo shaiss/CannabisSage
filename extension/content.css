@@ -187,21 +187,28 @@
 }
 
 .cannabis-sage-select-btn {
-  margin: 8px auto;
-  padding: 6px 12px;
+  margin: 0;
+  padding: 2px 8px;
   background: #ff6b35;
   color: #fff;
   border: 2px solid #2c3e50;
   border-radius: 4px;
   cursor: pointer;
-  font-size: 11px;
+  font-size: 10px;
   font-weight: 600;
-  display: block;
+  display: inline-block;
   width: auto;
+  height: auto;
+  min-height: 0;
+  flex: 0 0 auto;
+  align-self: center;
   position: relative;
   z-index: 20;
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.2);
+  box-sizing: border-box;
+  white-space: nowrap;
+  line-height: 1.2;
 }
 
 .cannabis-sage-select-btn:hover:not(:disabled) {
@@ -214,20 +221,27 @@
 }
 
 .cannabis-sage-save-btn {
-  margin: 0 auto 8px;
-  padding: 6px 12px;
+  margin: 0;
+  padding: 2px 8px;
   background: #fff;
   color: #2c3e50;
   border: 2px solid #2c3e50;
   border-radius: 4px;
   cursor: pointer;
-  font-size: 11px;
+  font-size: 10px;
   font-weight: 600;
-  display: block;
+  display: inline-block;
   width: auto;
+  height: auto;
+  min-height: 0;
+  flex: 0 0 auto;
+  align-self: center;
   position: relative;
   z-index: 20;
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  box-sizing: border-box;
+  white-space: nowrap;
+  line-height: 1.2;
 }
 
 .cannabis-sage-save-btn:hover:not(:disabled):not(.is-saved) {
@@ -273,12 +287,15 @@
 }
 
 .csi-listing-mount {
-  flex: 1 1 100%;
-  flex-basis: 100%;
+  /* Default: inside a flex-col content stack (Zen Leaf / Sweed). */
+  flex: 0 0 auto;
   width: 100%;
   max-width: 100%;
   box-sizing: border-box;
   display: block;
+  align-self: stretch;
+  height: auto;
+  min-height: 0;
 }
 
 .csi-badge-row {
@@ -286,9 +303,17 @@
   flex-wrap: wrap;
   gap: 4px;
   justify-content: center;
+  align-items: center;
   margin: 6px 4px 0;
   position: relative;
   z-index: 15;
+  flex: 0 0 auto;
+  align-self: stretch;
+  height: auto;
+  min-height: 0;
+  width: auto;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 
 .csi-badge {
@@ -301,6 +326,12 @@
   border: 1px solid #ddd;
   color: #2c3e50;
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  flex: 0 0 auto;
+  align-self: flex-start;
+  height: auto;
+  min-height: 0;
+  width: auto;
+  box-sizing: border-box;
 }
 
 .csi-badge-thc {

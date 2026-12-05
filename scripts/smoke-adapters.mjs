@@ -2003,9 +2003,14 @@ assert(pdpSrc.includes('clearPdpBuyboxChemInject'), 'PDP still refuses buy-colum
       'placement chrome check pierces open shadow roots'
     );
     assert(
-      /rootLooksLikePlacementChrome\([^)]*depth/.test(pdpSrc) ||
-        pdpSrc.includes('rootLooksLikePlacementChrome(hosts[i].shadowRoot, depth + 1)'),
+      pdpSrc.includes('rootLooksLikePlacementChrome(hosts[i].shadowRoot, depth + 1)'),
       'placement chrome check recurses nested open shadow roots'
+    );
+    assert(
+      !/function rootLooksLikePlacementChrome\([^)]*\)\s*\{[^}]*return false;\s*\}/.test(
+        pdpSrc.replace(/\s+/g, ' ')
+      ),
+      'rootLooksLikePlacementChrome is not a non-recursive stub'
     );
 
     // Regression: pre-existing host that attaches an open shadow root after watch starts.

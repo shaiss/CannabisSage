@@ -659,7 +659,8 @@
 
   /**
    * Pre-existing hosts may call attachShadow after watch starts — that is silent to
-   * childList observers. Poll briefly so the new root is observed before CTA hydrate.
+   * childList observers. Poll while the tab is watched (throttled; not on every place)
+   * so a late root is observed before CTA hydrate and can trigger re-placement.
    */
   function startLateShadowRootScan(panel) {
     if (tabShadowScanTimer) {
@@ -670,11 +671,13 @@
     let ticks = 0;
     tabShadowScanTimer = setInterval(() => {
       ticks += 1;
-      if (!panel?.isConnected || ticks > 40) {
+      if (!panel?.isConnected) {
         clearInterval(tabShadowScanTimer);
         tabShadowScanTimer = null;
         return;
       }
+      // Fast for ~10s (Jane Boost hydrate), then every 2s for the rest of the visit.
+      if (ticks > 20 && ticks % 4 !== 0) return;
       if (observePlacementRoots({ full: true }) > 0) scheduleCollapsedTabPlacement(panel, 50);
     }, 500);
   }

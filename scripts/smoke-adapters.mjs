@@ -1980,6 +1980,10 @@ assert(pdpSrc.includes('clearPdpBuyboxChemInject'), 'PDP still refuses buy-colum
       !/placeCollapsedTab[\s\S]{0,200}observePlacementRoots\(\{\s*full:\s*true/.test(pdpSrc),
       'placeCollapsedTab does not full-scan shadows on every scroll/resize'
     );
+    assert(
+      /ticks\s*>\s*20\s*&&\s*ticks\s*%\s*4/.test(pdpSrc) && !/ticks\s*>\s*40/.test(pdpSrc),
+      'late attachShadow poll continues (throttled) for the whole watch, not a 20s cutoff'
+    );
     assert(pdpSrc.includes('nodeLooksLikePlacementChrome'), 'shadow churn ignores non-CTA mutations');
     assert(
       pdpSrc.includes('nodeLooksLikePriceLeaf') && pdpSrc.includes('[class*="price" i]'),

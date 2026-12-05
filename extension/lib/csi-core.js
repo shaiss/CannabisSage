@@ -406,17 +406,22 @@
   /** Total-mg THC when the listing published milligrams (not percent-of-weight). */
   function readThcMg(cannabinoids) {
     if (!cannabinoids) return null;
-    const candidates = [
+    const preferred = [
       cannabinoids.THC,
       cannabinoids.thc,
       cannabinoids.totalTHC,
-      cannabinoids.total_thc,
-      cannabinoids.THCA,
-      cannabinoids.thca
+      cannabinoids.total_thc
     ];
-    for (const c of candidates) {
+    for (const c of preferred) {
       const pot = parsePotency(c);
-      if (pot && pot.unit === 'mg' && pot.value > 0) return pot.value;
+      if (!pot || pot.unit !== 'mg') continue;
+      // Preferred THC is an mg range — do not fall through to THCA scalar mg.
+      if (pot.rangeText) return null;
+      if (pot.value > 0) return pot.value;
+    }
+    for (const c of [cannabinoids.THCA, cannabinoids.thca]) {
+      const pot = parsePotency(c);
+      if (pot && pot.unit === 'mg' && !pot.rangeText && pot.value > 0) return pot.value;
     }
     return null;
   }

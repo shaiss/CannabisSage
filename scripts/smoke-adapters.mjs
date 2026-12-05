@@ -1613,6 +1613,14 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
       CSI.adapters.sunnyside.parseListedCannabinoid('THC: 20%–25%', 'THC') === '20–25%',
       'THC range with % on both ends'
     );
+    assert(
+      CSI.adapters.sunnyside.parseListedCannabinoid('THC: 20%–25mg', 'THC') == null,
+      'mixed-unit 20%–25mg omitted'
+    );
+    assert(
+      CSI.adapters.sunnyside.parseListedCannabinoid('THC: 20mg–25%', 'THC') == null,
+      'mixed-unit 20mg–25% omitted'
+    );
     const listedRange = CSI.readListedThcDisplay({ THC: '20.1–20.3%' });
     assert(
       listedRange?.rangeText === '20.1–20.3%',
@@ -1668,6 +1676,17 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
     assert(summary.potency == null, 'summarizeSunnyside omits raw potency');
     assert(summary.price === 25, 'summarizeSunnyside still returns price');
     assert(summary.terpenes?.Limonene === 0.1, 'summarizeSunnyside keeps terpenes');
+    const fromPot = fns.summarizeSunnyside(
+      {
+        id: 2,
+        name: 'Flower',
+        potency: { thc: 22, terpenes: { Myrcene: 0.4 }, terps: 1.2 }
+      },
+      { textContent: 'Flower $40', querySelector: () => null }
+    );
+    assert(fromPot.cannabinoids == null, 'potency.thc not forwarded as cannabinoids');
+    assert(fromPot.potency == null, 'raw potency object still omitted');
+    assert(fromPot.terpenes?.Myrcene === 0.4, 'terpenes lifted from potency.terpenes only');
   }
 }
 
@@ -3655,6 +3674,14 @@ assert(
   assert(
     CSI.dollarsPerMgThc(25, { THC: '100–200mg', THCA: 1 }, 1) == null,
     'mg-range THC does not fall back to percent $/mg'
+  );
+  assert(
+    CSI.readThcMg({ THC: '100–200mg', THCA: '5mg' }) == null,
+    'mg-range THC does not fall through to THCA mg'
+  );
+  assert(
+    CSI.dollarsPerMgThc(20, { THC: '100–200mg', THCA: '5mg' }, 1) == null,
+    'mg-range THC does not use THCA for $/mg'
   );
   assert(
     CSI.dollarsPerMgThc(25, { THC: '100mg' }, 1) === 0.25,

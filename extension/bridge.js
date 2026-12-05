@@ -178,11 +178,27 @@
       !!(host && host.querySelector && host.querySelector('s, del, [class*="special" i]')) ||
       !!(product.special || product.on_sale || product.is_special);
 
+    // Terpenes only — never forward potency (would reintroduce cannabinoids).
+    const potency = product.potency || product.sku?.product?.potency;
+    let terpenes = product.terpenes;
+    if (terpenes == null && potency && typeof potency === 'object') {
+      if (potency.terpenes != null) terpenes = potency.terpenes;
+      else if (potency.terpeneProfile != null) terpenes = potency.terpeneProfile;
+      else if (potency.terpene_profile != null) terpenes = potency.terpene_profile;
+      else {
+        const total =
+          potency.terps ?? potency.total_terpenes ?? potency.totalTerpenes ?? potency.potency_terps;
+        if (total != null && !Number.isNaN(Number(total))) {
+          terpenes = { 'Total Terpenes': Number(total) };
+        }
+      }
+    }
+
     const summary = {
       id: id != null ? String(id) : undefined,
       slug: slug != null ? String(slug) : undefined,
       name: name != null ? String(name) : undefined,
-      terpenes: product.terpenes,
+      terpenes,
       price: price || undefined,
       weightText: weightText ? String(weightText) : undefined,
       onSale: !!onSale,

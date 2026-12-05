@@ -642,6 +642,10 @@ assert(
   CSI.picks.productRatioKey({ cannabinoids: { THC: '20.1–20.3%', CBD: '1%' } }) == null,
   'ratio treats labeled THC range magnitude as unknown'
 );
+assert(
+  CSI.picks.productRatioKey({ cannabinoids: { THC: 22, CBD: '20–25%' } }) == null,
+  'ratio treats labeled CBD range as unknown'
+);
 assert(CSI.picks.productPotencyBand({ cannabinoids: { THC: 22 } }) === '15-25', 'THC band');
 assert(
   CSI.picks.productPotencyBand({ cannabinoids: { THC: '20.1–20.3%' } }) == null,

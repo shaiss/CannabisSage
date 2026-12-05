@@ -190,6 +190,17 @@
     };
 
     const dash = '(?:-|–|to)';
+    // Mixed-unit ranges (20%–25mg / 20mg–25%) are unsure — omit the whole label.
+    {
+      const mixedRe = new RegExp(
+        `(?:Total\\s+)?${esc}\\s*:?\\s*${num}\\s*(%|mg)\\s*${dash}\\s*${num}\\s*(%|mg\\b)`,
+        'gi'
+      );
+      let mm;
+      while ((mm = mixedRe.exec(src)) !== null) {
+        if (String(mm[2]).toLowerCase() !== String(mm[4]).toLowerCase()) return null;
+      }
+    }
     // Optional % on the first endpoint covers "20%–25%" as well as "20–25%".
     pushMatches(
       new RegExp(`Total\\s+${esc}\\s*:?\\s*${num}\\s*%?\\s*${dash}\\s*${num}\\s*%`, 'gi'),

@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>pending</title>
+  <style>
+    .flex { display: flex; }
+    .flex-col { flex-direction: column; }
+    .h-full { height: 100%; }
+    .w-full { width: 100%; }
+    .grow { flex-grow: 1; }
+    .min-w-0 { min-width: 0; }
+    .overflow-hidden { overflow: hidden; }
+    .aspect-square { aspect-ratio: 1 / 1; }
+    body { margin: 0; padding: 16px; font-family: Georgia, serif; background: #e8e4dc; }
+    .menu-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(13rem, 16rem));
+      gap: 24px;
+      align-items: stretch;
+    }
+    .img-slot {
+      background: #c5d4b8;
+      min-height: 140px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 12px;
+    }
+    .content { padding: 10px; background: #fff; box-sizing: border-box; }
+    .csi-listing-mount {
+      flex: 0 0 auto;
+      width: 100%;
+      max-width: 100%;
+      box-sizing: border-box;
+      display: block;
+      align-self: stretch;
+      height: auto;
+      min-height: 0;
+      padding: 0 4px 8px;
+    }
+    .csi-badge-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      justify-content: center;
+      align-items: center;
+      margin: 6px 4px 0;
+      flex: 0 0 auto;
+      align-self: stretch;
+      width: auto;
+      max-width: 100%;
+      box-sizing: border-box;
+    }
+    .csi-badge {
+      display: inline-block;
+      font-size: 10px;
+      font-weight: 700;
+      padding: 2px 6px;
+      border: 1px solid #ff6b35;
+      color: #ff6b35;
+      background: #fff;
+    }
+    .cannabis-sage-select-btn,
+    .cannabis-sage-save-btn {
+      margin: 0;
+      padding: 2px 8px;
+      border: 2px solid #2c3e50;
+      border-radius: 4px;
+      font-size: 10px;
+      font-weight: 600;
+      display: inline-block;
+      width: auto;
+      height: auto;
+      flex: 0 0 auto;
+      line-height: 1.2;
+      white-space: nowrap;
+    }
+    .cannabis-sage-select-btn { background: #ff6b35; color: #fff; }
+    .cannabis-sage-save-btn { background: #fff; color: #2c3e50; }
+  </style>
+</head>
+<body>
+  <div class="menu-grid" id="grid"></div>
+  <script>
+    /**
+     * Layout contract for #89: chrome mounts inside the overflow-hidden card's
+     * content column with height:auto on the h-full chain so the grid cell grows.
+     * Assert mount.bottom <= card.bottom and no overlap with the next-row card.
+     */
+    function cardHtml(name) {
+      return `
+        <div role="listitem" class="h-full" data-card="${name}">
+          <div class="relative flex h-full w-full" data-testid="product-card"
+               style="background:#fff;border:2px solid #333;flex-wrap:nowrap;">
+            <div class="w-full flex h-full" data-row-wrap="1">
+              <div class="flex h-full w-full flex-col min-w-0 overflow-hidden" data-rounded="1"
+                   style="flex:1 1 auto;background:#fff;">
+                <div class="img-slot aspect-square">product image</div>
+                <div class="flex grow flex-col content" data-grow="1">
+                  <div style="font-size:12px;color:#555;">Flower by Demo</div>
+                  <a data-testid="product-card-title-link" href="/locations/abington/medical-menu/menu/flower-709/${name}"
+                     style="font-weight:700;font-size:16px;">${name}</a>
+                  <div style="font-size:12px;color:#555;">THC: 24.5%</div>
+                  <div style="font-weight:700;">$35.00</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>`;
+    }
+
+    function allowHeightAuto(el) {
+      el.style.height = 'auto';
+      el.setAttribute('data-csi-height-auto', '1');
+    }
+
+    function mountInside(cardRoot) {
+      const grow = cardRoot.querySelector('[data-grow]');
+      const rounded = cardRoot.querySelector('[data-rounded]');
+      const row = cardRoot.querySelector('[data-row-wrap]');
+      const item = cardRoot.closest('[role="listitem"]');
+      [rounded, row, cardRoot, item].forEach((el) => el && allowHeightAuto(el));
+      const mount = document.createElement('div');
+      mount.className = 'csi-listing-mount';
+      const badgeRow = document.createElement('div');
+      badgeRow.className = 'csi-badge-row';
+      badgeRow.innerHTML =
+        '<span class="csi-badge">THC 24.5%</span><span class="csi-badge">CBD 0.1%</span>';
+      const select = document.createElement('button');
+      select.type = 'button';
+      select.className = 'cannabis-sage-select-btn';
+      select.textContent = 'Compare Select';
+      const save = document.createElement('button');
+      save.type = 'button';
+      save.className = 'cannabis-sage-save-btn';
+      save.textContent = 'Save';
+      badgeRow.appendChild(select);
+      badgeRow.appendChild(save);
+      mount.appendChild(badgeRow);
+      grow.appendChild(mount);
+      return mount;
+    }
+
+    const grid = document.getElementById('grid');
+    grid.innerHTML = cardHtml('Concord Grape') + cardHtml('Sunrise Citrus');
+    // Force two rows so we can check overlap with the card below.
+    grid.style.gridTemplateColumns = 'minmax(13rem, 16rem)';
+    const items = [...grid.querySelectorAll('[role="listitem"]')];
+    const mounts = items.map((item) =>
+      mountInside(item.querySelector('[data-testid="product-card"]'))
+    );
+
+    // Force layout synchronously so headless --dump-dom sees the result.
+    void mounts[0].offsetHeight;
+    const topCard = items[0].querySelector('[data-testid="product-card"]');
+    const belowCard = items[1].querySelector('[data-testid="product-card"]');
+    const mount = mounts[0];
+    const cardBox = topCard.getBoundingClientRect();
+    const mountBox = mount.getBoundingClientRect();
+    const belowBox = belowCard.getBoundingClientRect();
+    const eps = 0.75;
+    const inside = mountBox.bottom <= cardBox.bottom + eps;
+    const noOverlap = mountBox.bottom <= belowBox.top + eps;
+    const reasons = [];
+    if (!inside) {
+      reasons.push(
+        `mount.bottom ${mountBox.bottom.toFixed(2)} > card.bottom ${cardBox.bottom.toFixed(2)}`
+      );
+    }
+    if (!noOverlap) {
+      reasons.push(
+        `mount overlaps next row by ${(mountBox.bottom - belowBox.top).toFixed(2)}px`
+      );
+    }
+    const result = reasons.length ? 'FAIL:' + reasons.join('; ') : 'PASS';
+    document.title = result;
+    document.documentElement.setAttribute('data-csi-layout', result);
+    document.body.setAttribute('data-csi-layout', result);
+  </script>
+</body>
+</html>

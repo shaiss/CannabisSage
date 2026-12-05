@@ -90,7 +90,7 @@ Checks per listing:
 | Filter bar shows **TerraVida (Zen Leaf Malvern)** (Malvern uses TerraVida alias) | | |
 | Cards enhance with THC badge from on-card ranges | | |
 | Compare Select + hover tooltip | | |
-| **v1.3.28+ / #89:** badge row + Compare/Save stay compact and fully visible (full-width mount below `overflow-hidden` card; Compare/Save inline in the badge row; scoped flex resets — hosts use `h-full` + `overflow-hidden`, not fixed px height) | | |
+| **v1.3.28+ / #89:** badge row + Compare/Save stay compact, fully visible, and **inside** the card border box (mount in grow content column + `height:auto` on the `h-full` chain so the grid cell grows; 0px overlap with the next row; Compare/Save inline in the badge row — hosts use `h-full` + `overflow-hidden`, not fixed px height) | | |
 | Open a product PDP from a card (`.../menu/<category>/<slug>`) | | |
 | PDP panel loads chem / empty / error (never silent) | | |
 | Non-Malvern Zen Leaf (e.g. Abington) shows **Zen Leaf** in filter title | https://zenleafdispensaries.com/locations/abington/medical-menu/menu | |

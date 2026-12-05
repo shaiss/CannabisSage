@@ -127,16 +127,30 @@
     }
   }
 
+  function isFlexRow(el) {
+    if (!el) return false;
+    try {
+      const cs = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
+      if (
+        cs &&
+        (cs.display === 'flex' || cs.display === 'inline-flex') &&
+        (cs.flexDirection === 'row' || cs.flexDirection === 'row-reverse')
+      ) {
+        return true;
+      }
+    } catch {
+      /* fall through */
+    }
+    return (
+      (el.classList?.contains?.('flex') || hasClassToken(el, 'flex')) &&
+      !hasClassToken(el, 'flex-col')
+    );
+  }
+
   function ensureRowFlexWrap(el) {
     if (!el?.style) return;
     try {
-      const cs = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
-      const rowFlex =
-        (cs &&
-          cs.display === 'flex' &&
-          (cs.flexDirection === 'row' || cs.flexDirection === 'row-reverse')) ||
-        (el.classList?.contains('flex') && !el.classList.contains('flex-col'));
-      if (rowFlex && !el.style.flexWrap) {
+      if (isFlexRow(el) && !el.style.flexWrap) {
         el.style.flexWrap = 'wrap';
         el.setAttribute('data-csi-flex-wrap', '1');
       }
@@ -148,42 +162,66 @@
     }
   }
 
-  const LISTING_MOUNT_CSS =
+  /** Let h-full / overflow-hidden ancestors size to content so in-card chrome is not clipped. */
+  function allowHeightAuto(el) {
+    if (!el?.style) return;
+    el.style.height = 'auto';
+    el.setAttribute('data-csi-height-auto', '1');
+  }
+
+  function allowCardChainGrow(fromEl, root) {
+    let node = fromEl;
+    while (node) {
+      if (isOverflowHidden(node) || hasClassToken(node, 'h-full') || node === root) {
+        allowHeightAuto(node);
+      }
+      if (node === root) break;
+      node = node.parentElement;
+    }
+    const item =
+      (root && root.closest?.('[role="listitem"]')) ||
+      fromEl?.closest?.('[role="listitem"]');
+    if (item) allowHeightAuto(item);
+  }
+
+  // Inside a flex-col content stack (preferred).
+  const LISTING_MOUNT_IN_COL_CSS =
+    'flex:0 0 auto;width:100%;max-width:100%;box-sizing:border-box;display:block;align-self:stretch;height:auto;min-height:0;';
+  // Fallback when parent is still a flex-row card root.
+  const LISTING_MOUNT_ROW_WRAP_CSS =
     'flex:1 0 100%;flex-basis:100%;min-width:100%;width:100%;max-width:100%;box-sizing:border-box;display:block;align-self:stretch;height:auto;min-height:0;';
 
-  /** Full-width mount under a flex-row parent (sibling of an overflow-hidden card). */
   function ensureListingMount(parent, afterSibling) {
     if (!parent) return null;
     let mount =
       (afterSibling?.nextElementSibling?.classList?.contains?.('csi-listing-mount') &&
         afterSibling.nextElementSibling) ||
       parent.querySelector?.(':scope > .csi-listing-mount');
+    const rowParent = isFlexRow(parent);
+    const css = rowParent ? LISTING_MOUNT_ROW_WRAP_CSS : LISTING_MOUNT_IN_COL_CSS;
     if (!mount) {
       mount = document.createElement('div');
       mount.className = 'csi-listing-mount';
-      // flex-shrink:0 + min-width:100% forces a new flex line beside flex-1/min-w-0 cards
-      mount.style.cssText = LISTING_MOUNT_CSS;
-      ensureRowFlexWrap(parent);
+      mount.style.cssText = css;
+      if (rowParent) ensureRowFlexWrap(parent);
       if (afterSibling && afterSibling.parentElement === parent) {
         afterSibling.insertAdjacentElement('afterend', mount);
       } else {
         parent.appendChild(mount);
       }
     } else {
-      mount.style.cssText = LISTING_MOUNT_CSS;
-      ensureRowFlexWrap(parent);
+      mount.style.cssText = css;
+      if (rowParent) ensureRowFlexWrap(parent);
     }
     return mount;
   }
 
   /**
    * Mount point for badge row + Compare Select.
-   * Sweed product-card roots are often `display:flex; flex-direction:row`
-   * (`relative flex h-full w-full`), sometimes with an extra flex-row wrapper
-   * around a flex-col card that uses `overflow-hidden`. Appending chrome as a
-   * flex-row sibling stretches; mounting inside the clipped flex-col gets cut
-   * off. Prefer a full-width mount just below the overflow-hidden card; else a
-   * flex-col content stack; else a root-level flex-basis:100% mount with wrap.
+   * Sweed cards nest a flex-row root → flex-col `overflow-hidden` + `h-full` card →
+   * grow flex-col content. Mount chrome **inside** the content column (and loosen
+   * `h-full` on the chain) so the grid cell grows with the chrome — mounting as a
+   * wrapped sibling below the card paints into the next row.
    */
   function listingMount(cardEl) {
     const root = cardHost(cardEl);
@@ -206,14 +244,11 @@
         node = node.parentElement;
       }
 
-      // Outside overflow-hidden so Compare/Save are not clipped by h-full cells.
-      if (clipCol && clipCol.parentElement && root.contains?.(clipCol.parentElement)) {
-        const mount = ensureListingMount(clipCol.parentElement, clipCol);
-        if (mount) return mount;
-      }
-
       const preferred = growCol || outerCol;
       if (preferred && preferred !== root && root.contains?.(preferred)) {
+        allowCardChainGrow(clipCol || preferred, root);
+        const mount = ensureListingMount(preferred, null);
+        if (mount) return mount;
         return preferred;
       }
 
@@ -223,10 +258,12 @@
         col = col.parentElement;
       }
       if (col && col !== root && root.contains?.(col) && isFlexColumn(col)) {
-        return col;
+        allowCardChainGrow(col, root);
+        return ensureListingMount(col, null) || col;
       }
     }
 
+    allowCardChainGrow(root, root);
     return ensureListingMount(root, null) || root;
   }
 

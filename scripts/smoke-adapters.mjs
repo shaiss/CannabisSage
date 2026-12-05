@@ -1341,16 +1341,38 @@ assert(
   Object.assign(sandbox.location, prevLoc);
 }
 
-// v1.3.28: Sweed flex-row card — listingMount prefers content column / full-width mount
+// v1.3.28 / #89: Sweed flex-row card — listingMount inside content column + height:auto
 {
+  const attrs = (el) => {
+    el.attrs = el.attrs || {};
+    el.setAttribute = function (k, v) {
+      this.attrs[k] = v;
+    };
+    el.getAttribute = function (k) {
+      return this.attrs[k] || null;
+    };
+    el.removeAttribute = function (k) {
+      delete this.attrs[k];
+    };
+  };
   const contentCol = {
     className: 'flex flex-col grow',
+    style: {},
     parentElement: null,
-    querySelector: () => null,
+    _mount: null,
+    querySelector(sel) {
+      if (String(sel).includes('csi-listing-mount')) return this._mount || null;
+      return null;
+    },
+    appendChild(el) {
+      this._mount = el;
+      el.parentElement = this;
+    },
     contains(n) {
-      return n === this || n === titleLink;
+      return n === this || n === titleLink || n === this._mount;
     }
   };
+  attrs(contentCol);
   const titleLink = {
     getAttribute: () =>
       '/locations/norristown/medical-menu/menu/flower-709/blue-dream-1',
@@ -1374,20 +1396,40 @@ assert(
       return null;
     },
     contains(n) {
-      return n === contentCol || n === titleLink;
+      return n === contentCol || n === titleLink || n === contentCol._mount;
     },
     appendChild() {}
   };
+  attrs(flexCard);
   contentCol.parentElement = flexCard;
+  const prevCreateCol = sandbox.document.createElement;
+  sandbox.document.createElement = (tag) => {
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      className: '',
+      style: { cssText: '' },
+      parentElement: null,
+      setAttribute() {},
+      appendChild() {}
+    };
+    return el;
+  };
   const mountCol = CSI.adapters.zenleaf.listingMount(flexCard);
-  assert(mountCol === contentCol, 'zenleaf listingMount uses inner content column');
+  sandbox.document.createElement = prevCreateCol;
+  assert(
+    mountCol && mountCol.className === 'csi-listing-mount',
+    'zenleaf listingMount returns csi-listing-mount in content column'
+  );
+  assert(mountCol.parentElement === contentCol, 'mount is a child of the grow content column');
+  assert(/flex:\s*0 0 auto/.test(mountCol.style.cssText), 'in-column mount is flex 0 0 auto');
+  assert(flexCard.style.height === 'auto', 'h-full card root gets height:auto so chrome fits');
+  assert(flexCard.getAttribute('data-csi-height-auto') === '1', 'height:auto marked for teardown');
   assert(
     CSI.adapters.terravida.listingMount === CSI.adapters.zenleaf.listingMount ||
       CSI.adapters.terravida.listingMount === CSI.adapters._sweedShared.listingMount,
     'terravida shares listingMount'
   );
 
-  const created = [];
   const prevCreate = sandbox.document.createElement;
   sandbox.document.createElement = (tag) => {
     const el = {
@@ -1397,7 +1439,6 @@ assert(
       setAttribute() {},
       appendChild() {}
     };
-    created.push(el);
     return el;
   };
   const flexCardNoTitle = {
@@ -1406,6 +1447,7 @@ assert(
         return c === 'flex';
       }
     },
+    className: 'flex',
     style: {},
     closest() {
       return this;
@@ -1421,16 +1463,7 @@ assert(
       return true;
     }
   };
-  flexCardNoTitle.setAttribute = function (k, v) {
-    this.attrs = this.attrs || {};
-    this.attrs[k] = v;
-  };
-  flexCardNoTitle.getAttribute = function (k) {
-    return (this.attrs && this.attrs[k]) || null;
-  };
-  flexCardNoTitle.removeAttribute = function (k) {
-    if (this.attrs) delete this.attrs[k];
-  };
+  attrs(flexCardNoTitle);
   const mountWrap = CSI.adapters.zenleaf.listingMount(flexCardNoTitle);
   assert(mountWrap && mountWrap.className === 'csi-listing-mount', 'fallback csi-listing-mount');
   assert(/flex-basis:\s*100%/.test(mountWrap.style.cssText), 'fallback mount is flex-basis 100%');
@@ -1446,7 +1479,7 @@ assert(
   sandbox.document.createElement = prevCreate;
 
   // Current markup: product-card flex-row → inner flex-row wrapper → overflow-hidden
-  // flex-col card → grow flex-col content. Mount below the clipped card (not inside it).
+  // flex-col card → grow flex-col content. Mount INSIDE grow content; loosen h-full.
   const nestedTitle = {
     getAttribute: () =>
       '/locations/abington/medical-menu/menu/flower-709/blue-dream-1',
@@ -1463,22 +1496,49 @@ assert(
   };
   const growContent = {
     className: 'flex grow flex-col p-2',
+    style: {},
     parentElement: null,
-    querySelector: () => null,
+    _mount: null,
+    querySelector(sel) {
+      if (String(sel).includes('csi-listing-mount')) return this._mount || null;
+      return null;
+    },
+    appendChild(el) {
+      this._mount = el;
+      el.parentElement = this;
+    },
     contains(n) {
-      return n === this || n === titleStack || n === nestedTitle;
+      return n === this || n === titleStack || n === nestedTitle || n === this._mount;
     }
   };
+  attrs(growContent);
   const roundedCard = {
     className:
       'rounded-card flex h-full w-full flex-1 min-w-0 cursor-pointer flex-col overflow-hidden',
+    style: {},
     parentElement: null,
     nextElementSibling: null,
     querySelector: () => null,
     contains(n) {
-      return n === this || n === growContent || n === titleStack || n === nestedTitle;
+      return (
+        n === this ||
+        n === growContent ||
+        n === titleStack ||
+        n === nestedTitle ||
+        n === growContent._mount
+      );
     }
   };
+  attrs(roundedCard);
+  const listItem = {
+    role: 'listitem',
+    style: {},
+    className: 'h-full',
+    closest(sel) {
+      return String(sel).includes('listitem') ? this : null;
+    }
+  };
+  attrs(listItem);
   const rowWrap = {
     className: 'w-full flex block h-full',
     classList: {
@@ -1488,9 +1548,7 @@ assert(
     },
     style: {},
     parentElement: null,
-    _mount: null,
-    querySelector(sel) {
-      if (String(sel).includes('csi-listing-mount')) return this._mount || null;
+    querySelector() {
       return null;
     },
     contains(n) {
@@ -1500,30 +1558,12 @@ assert(
         n === growContent ||
         n === titleStack ||
         n === nestedTitle ||
-        n === this._mount
+        n === growContent._mount
       );
     },
-    appendChild(el) {
-      this._mount = el;
-      roundedCard.nextElementSibling = el;
-    },
-    setAttribute(k, v) {
-      this.attrs = this.attrs || {};
-      this.attrs[k] = v;
-    },
-    getAttribute(k) {
-      return (this.attrs && this.attrs[k]) || null;
-    }
+    appendChild() {}
   };
-  roundedCard.insertAdjacentElement = function (pos, el) {
-    if (pos === 'afterend') {
-      rowWrap._mount = el;
-      this.nextElementSibling = el;
-      el.parentElement = rowWrap;
-      return el;
-    }
-    return null;
-  };
+  attrs(rowWrap);
   const nestedCard = {
     classList: {
       contains(c) {
@@ -1533,7 +1573,9 @@ assert(
     className: 'relative flex h-full w-full',
     style: {},
     closest(sel) {
-      return String(sel).includes('product-card') ? this : null;
+      if (String(sel).includes('product-card')) return this;
+      if (String(sel).includes('listitem')) return listItem;
+      return null;
     },
     querySelector(sel) {
       const s = String(sel);
@@ -1547,16 +1589,20 @@ assert(
         n === growContent ||
         n === titleStack ||
         n === nestedTitle ||
-        n === rowWrap._mount
+        n === growContent._mount
       );
     },
     appendChild() {}
   };
+  attrs(nestedCard);
   nestedTitle.parentElement = titleStack;
   titleStack.parentElement = growContent;
   growContent.parentElement = roundedCard;
   roundedCard.parentElement = rowWrap;
   rowWrap.parentElement = nestedCard;
+  nestedCard.parentElement = listItem;
+  growContent.closest = (sel) => nestedCard.closest(sel);
+  roundedCard.closest = (sel) => nestedCard.closest(sel);
   const prevCreateNested = sandbox.document.createElement;
   sandbox.document.createElement = (tag) => {
     const el = {
@@ -1580,14 +1626,20 @@ assert(
   sandbox.document.createElement = prevCreateNested;
   assert(
     mountNested && mountNested.className === 'csi-listing-mount',
-    'nested overflow-hidden card gets csi-listing-mount below the clip'
+    'nested overflow-hidden card gets csi-listing-mount'
   );
-  assert(mountNested !== growContent, 'must not mount inside clipped grow content');
-  assert(mountNested !== rowWrap, 'nested listingMount must not use flex-row wrapper itself');
-  assert(rowWrap.style.flexWrap === 'wrap', 'row wrapper gets flex-wrap for full-width mount');
   assert(
-    /min-width:\s*100%/.test(mountNested.style.cssText),
-    'nested mount min-width 100% so flex-1 card sibling cannot share the row'
+    mountNested.parentElement === growContent,
+    'mount is inside grow content (card height includes chrome)'
+  );
+  assert(mountNested !== rowWrap, 'nested listingMount must not use flex-row wrapper itself');
+  assert(roundedCard.style.height === 'auto', 'overflow-hidden h-full card gets height:auto');
+  assert(rowWrap.style.height === 'auto', 'h-full row wrap gets height:auto');
+  assert(nestedCard.style.height === 'auto', 'h-full product-card root gets height:auto');
+  assert(listItem.style.height === 'auto', 'listitem grid cell gets height:auto');
+  assert(
+    /flex:\s*0 0 auto/.test(mountNested.style.cssText),
+    'in-column nested mount is not a flex-line wrap hammer'
   );
 }
 
@@ -3642,5 +3694,49 @@ assert(
   'picks not in content scripts'
 );
 assert(fs.readFileSync(path.join(ext, 'lib/csi-core.js'), 'utf8').includes("onSale: !!product.onSale") || fs.readFileSync(path.join(ext, 'lib/csi-core.js'), 'utf8').includes('rec.onSale'), 'cache record can keep onSale');
+
+// #89 layout fixture: mount.bottom <= card.bottom (real Chromium geometry)
+{
+  const fixture = path.join(__dirname, 'fixtures/zenleaf-card-mount-layout.html');
+  assert(fs.existsSync(fixture), 'zenleaf card mount layout fixture present');
+  const chromeCandidates = [
+    process.env.CHROME_PATH,
+    'google-chrome-stable',
+    'google-chrome',
+    'chromium',
+    'chromium-browser'
+  ].filter(Boolean);
+  let chromeBin = null;
+  for (const c of chromeCandidates) {
+    try {
+      if (c.includes('/') && fs.existsSync(c)) {
+        chromeBin = c;
+        break;
+      }
+      execFileSync('which', [c], { stdio: 'pipe' });
+      chromeBin = c;
+      break;
+    } catch {
+      /* try next */
+    }
+  }
+  assert(chromeBin, 'Chrome/Chromium required for zenleaf mount layout fixture');
+  const dumped = spawnSync(
+    chromeBin,
+    [
+      '--headless=new',
+      '--disable-gpu',
+      '--no-sandbox',
+      '--allow-file-access-from-files',
+      '--dump-dom',
+      'file://' + fixture
+    ],
+    { encoding: 'utf8', timeout: 30000, maxBuffer: 4 * 1024 * 1024 }
+  );
+  assert(dumped.status === 0, `layout fixture chrome exit ${dumped.status}: ${dumped.stderr || ''}`);
+  const marker = (dumped.stdout || '').match(/data-csi-layout="([^"]+)"/);
+  assert(marker, 'layout fixture did not emit data-csi-layout');
+  assert(marker[1] === 'PASS', `layout fixture failed: ${marker[1]}`);
+}
 
 console.log('smoke-adapters: OK');

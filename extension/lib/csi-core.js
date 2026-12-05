@@ -1133,7 +1133,10 @@
       cannabinoids.total_thc
     ]) {
       const pot = parsePotency(c);
-      if (pot && pot.unit === 'percent' && pot.rangeText) return true;
+      if (!pot) continue;
+      // First usable preferred field wins — only block when that field is a % range.
+      if (pot.unit === 'percent' && pot.rangeText) return true;
+      return false;
     }
     return false;
   }

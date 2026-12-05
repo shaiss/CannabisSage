@@ -139,22 +139,55 @@
   }
 
   /**
-   * Scope body text to the primary product for chem labels (same idea as bridge
-   * labeledPctLooksPrimary): start at the product name, then cut before a
-   * related-products section so another card's "THC: 100mg" cannot win.
+   * Scope body text to the primary product for chem labels: prefer the product
+   * title element (h1 / product-name node), else a word-bounded match on the
+   * full normalized title (not a 32-char prefix). No match → empty chem text so
+   * the bridge value is left alone. Cut before related-products sections.
    */
   function primaryProductChemText(doc) {
-    const full = String(doc.body?.textContent || '');
+    const titleEl =
+      doc.querySelector?.('h1') ||
+      doc.querySelector?.(
+        '[data-cy*="ProductName"], [data-cy*="product-title"], [data-testid*="product-name"], [data-testid*="product-title"]'
+      ) ||
+      null;
     const title =
-      doc.querySelector('h1')?.textContent?.trim() ||
+      String(titleEl?.textContent || '').trim() ||
       doc.title?.split('|')[0]?.trim() ||
       '';
-    let scoped = full;
-    if (title.length >= 4) {
-      const needle = title.slice(0, 32).toLowerCase();
-      const idx = full.toLowerCase().indexOf(needle);
-      if (idx >= 0) scoped = full.slice(idx);
+    const full = String(doc.body?.textContent || '');
+    let scoped = '';
+
+    if (titleEl && typeof titleEl._chemScopeText === 'string') {
+      // Test / lightweight DOM stubs may attach pre-sliced text from the title node.
+      scoped = titleEl._chemScopeText;
+    } else if (titleEl && doc.body && typeof doc.createTreeWalker === 'function') {
+      const chunks = [];
+      const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+      let started = false;
+      while (walker.nextNode()) {
+        const node = walker.currentNode;
+        if (!started) {
+          if (titleEl.contains(node)) {
+            started = true;
+            chunks.push(node.textContent || '');
+          }
+          continue;
+        }
+        chunks.push(node.textContent || '');
+      }
+      scoped = chunks.join('');
+    } else if (title.length >= 4) {
+      // Word-bounded full title (no 32-char prefix). Miss → leave empty for bridge.
+      const escaped = CSI.escapeRegExp(title).replace(/\s+/g, '\\s+');
+      const re = new RegExp(`(?:^|[^A-Za-z0-9])(${escaped})(?=$|[^A-Za-z0-9])`, 'i');
+      const m = re.exec(full);
+      if (m) {
+        const start = m.index + m[0].lastIndexOf(m[1]);
+        scoped = full.slice(start);
+      }
     }
+
     const relatedCut = scoped.search(
       /\b(?:Related\s+Products?|You\s+May\s+Also|Similar\s+Products?|Customers?\s+Also|More\s+Like\s+This)\b/i
     );

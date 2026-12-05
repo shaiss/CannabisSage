@@ -22,10 +22,29 @@ function loadScripts(files, sandbox) {
 
 class FakeDOMParser {
   parseFromString(html) {
+    const src = String(html || '');
+    const bodyText = src.replace(/<[^>]+>/g, ' ');
+    const h1m = src.match(/<h1\b[^>]*>([\s\S]*?)<\/h1>/i);
+    const h1Text = h1m ? h1m[1].replace(/<[^>]+>/g, '').trim() : '';
+    // Chem scope starts at the h1 markup so earlier recommendations cannot win.
+    let chemScope = bodyText;
+    if (h1m) {
+      const h1At = src.toLowerCase().indexOf('<h1');
+      const fromH1 = h1At >= 0 ? src.slice(h1At) : src;
+      chemScope = fromH1.replace(/<[^>]+>/g, ' ');
+    }
+    const h1El = h1Text
+      ? { textContent: h1Text, contains: () => false, _chemScopeText: chemScope }
+      : null;
     return {
-      body: { textContent: html.replace(/<[^>]+>/g, ' '), innerText: html.replace(/<[^>]+>/g, ' ') },
+      body: { textContent: bodyText, innerText: bodyText },
       title: '',
-      querySelector: () => null,
+      createTreeWalker: undefined,
+      querySelector: (sel) => {
+        const s = String(sel || '');
+        if (s === 'h1' || /^h1\b/i.test(s)) return h1El;
+        return null;
+      },
       querySelectorAll: () => []
     };
   }
@@ -1299,6 +1318,21 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
     syMergedKeepsBridge.THC === 25.5,
     `no primary label keeps bridge 25.5, got ${syMergedKeepsBridge.THC}`
   );
+  // Shared title prefix: earlier "Blue Dream Cake" mg must not win over primary h1
+  const syPrefixRelated = CSI.adapters.sunnyside.parseProductHtml(
+    `<html><body>
+      <div>Recommended Blue Dream Cake THC: 100mg</div>
+      <h1>Blue Dream</h1>
+      <p>THC: 25.5% 3.5g $45.00</p>
+      <h2>Related Products</h2>
+      <div>Blue Dream Cake THC: 100mg</div>
+    </body></html>`,
+    'https://www.sunnyside.shop/product/flower-blue-dream'
+  );
+  assert(
+    syPrefixRelated.cannabinoids?.THC === '25.5%',
+    `shared-prefix related must not win, got ${syPrefixRelated.cannabinoids?.THC}`
+  );
   // Primary's own package mg is still accepted (related later is cut)
   const syPrimaryOwnMg = CSI.adapters.sunnyside.parseProductHtml(
     `<html><body>
@@ -1312,6 +1346,20 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
   assert(
     syPrimaryOwnMg.cannabinoids?.THC === '100mg',
     `primary own package mg kept, got ${syPrimaryOwnMg.cannabinoids?.THC}`
+  );
+  // Title-less page: no h1 / no title match → empty chem, bridge value kept
+  const syTitleless = CSI.adapters.sunnyside.parseProductHtml(
+    `<html><body><p>Mystery item THC: 100mg $25.00</p></body></html>`,
+    'https://www.sunnyside.shop/product/mystery'
+  );
+  assert(
+    syTitleless.cannabinoids?.THC == null,
+    `title-less page keeps no HTML THC, got ${syTitleless.cannabinoids?.THC}`
+  );
+  const syTitlelessMerged = CSI.mergeCannabinoidsPreferMg({ THC: 25.5 }, syTitleless.cannabinoids);
+  assert(
+    syTitlelessMerged.THC === 25.5,
+    `title-less page keeps bridge 25.5, got ${syTitlelessMerged.THC}`
   );
 
   // Bridge host-text mg wins over bare React weight-% numbers

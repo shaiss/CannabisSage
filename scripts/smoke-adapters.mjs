@@ -20,14 +20,232 @@ function loadScripts(files, sandbox) {
   }
 }
 
+/**
+ * Minimal HTML tree for adapter smokes. Supports data-cy / class / tag selectors,
+ * nested querySelector(All), and spaced textContent (element boundaries → spaces)
+ * so Sunnyside label/value pairs parse like a real DOM.
+ */
+function miniParseAttrs(raw) {
+  const attrs = {};
+  const re = /([^\s=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  let m;
+  while ((m = re.exec(String(raw || ''))) !== null) {
+    attrs[m[1].toLowerCase()] = m[2] ?? m[3] ?? m[4] ?? '';
+  }
+  return attrs;
+}
+
+function miniMatchSel(el, sel) {
+  if (!el || el.nodeType !== 1 || !sel) return false;
+  const parts = String(sel)
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return parts.some((part) => {
+    let rest = part;
+    let tag = null;
+    const tagM = rest.match(/^([a-zA-Z][\w-]*)/);
+    if (tagM) {
+      tag = tagM[1].toUpperCase();
+      rest = rest.slice(tagM[0].length);
+    }
+    if (tag && el.tagName !== tag) return false;
+    while (rest.length) {
+      if (rest[0] === '.') {
+        const cm = rest.match(/^\.([a-zA-Z_][\w-]*)/);
+        if (!cm) return false;
+        const classes = String(el.attrs.class || '').split(/\s+/);
+        if (!classes.includes(cm[1])) return false;
+        rest = rest.slice(cm[0].length);
+        continue;
+      }
+      if (rest[0] === '#') {
+        const im = rest.match(/^#([a-zA-Z_][\w-]*)/);
+        if (!im || el.attrs.id !== im[1]) return false;
+        rest = rest.slice(im[0].length);
+        continue;
+      }
+      if (rest[0] === '[') {
+        const am = rest.match(/^\[([^\s=\]]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\]]+)))?\]/);
+        if (!am) return false;
+        const key = am[1].toLowerCase();
+        const expect = am[2] ?? am[3] ?? am[4];
+        const actual = el.attrs[key];
+        if (expect === undefined) {
+          if (actual == null) return false;
+        } else if (String(actual) !== String(expect).replace(/^["']|["']$/g, '')) {
+          return false;
+        }
+        rest = rest.slice(am[0].length);
+        continue;
+      }
+      if (rest.startsWith('*=')) return false;
+      return false;
+    }
+    return true;
+  });
+}
+
+function miniCreateEl(tagName, attrs) {
+  const el = {
+    nodeType: 1,
+    tagName: String(tagName || 'DIV').toUpperCase(),
+    attrs: attrs || {},
+    childNodes: [],
+    parentElement: null,
+    get children() {
+      return this.childNodes.filter((c) => c.nodeType === 1);
+    },
+    get className() {
+      return this.attrs.class || '';
+    },
+    get id() {
+      return this.attrs.id || '';
+    },
+    getAttribute(name) {
+      const v = this.attrs[String(name || '').toLowerCase()];
+      return v == null ? null : v;
+    },
+    matches(sel) {
+      return miniMatchSel(this, sel);
+    },
+    closest(sel) {
+      let n = this;
+      while (n) {
+        if (n.nodeType === 1 && miniMatchSel(n, sel)) return n;
+        n = n.parentElement;
+      }
+      return null;
+    },
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] || null;
+    },
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = (node) => {
+        for (const child of node.childNodes || []) {
+          if (child.nodeType === 1) {
+            if (miniMatchSel(child, sel)) out.push(child);
+            walk(child);
+          }
+        }
+      };
+      walk(this);
+      return out;
+    },
+    get textContent() {
+      return this.childNodes
+        .map((c) => (c.nodeType === 3 ? c.textContent : c.textContent))
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    },
+    set textContent(v) {
+      this.childNodes = [{ nodeType: 3, textContent: String(v ?? '') }];
+    },
+    get innerText() {
+      return this.textContent;
+    },
+    get innerHTML() {
+      return this.childNodes
+        .map((c) => {
+          if (c.nodeType === 3) return c.textContent;
+          const attrs = Object.entries(c.attrs || {})
+            .map(([k, v]) => ` ${k}="${String(v).replace(/"/g, '&quot;')}"`)
+            .join('');
+          return `<${c.tagName.toLowerCase()}${attrs}>${c.innerHTML}</${c.tagName.toLowerCase()}>`;
+        })
+        .join('');
+    }
+  };
+  return el;
+}
+
+function miniParseHtml(html) {
+  const root = miniCreateEl('DOCUMENT', {});
+  const stack = [root];
+  const re = /<!--[\s\S]*?-->|<\/([a-zA-Z][\w-]*)\s*>|<([a-zA-Z][\w-]*)([^>]*)\/?\s*>|([^<]+)/g;
+  const voidTags = new Set([
+    'AREA',
+    'BASE',
+    'BR',
+    'COL',
+    'EMBED',
+    'HR',
+    'IMG',
+    'INPUT',
+    'LINK',
+    'META',
+    'PARAM',
+    'SOURCE',
+    'TRACK',
+    'WBR'
+  ]);
+  let m;
+  while ((m = re.exec(String(html || ''))) !== null) {
+    if (m[0].startsWith('<!--')) continue;
+    if (m[1]) {
+      const close = m[1].toUpperCase();
+      for (let i = stack.length - 1; i >= 1; i--) {
+        if (stack[i].tagName === close) {
+          stack.length = i;
+          break;
+        }
+      }
+      continue;
+    }
+    if (m[2]) {
+      const tag = m[2].toUpperCase();
+      const rawAttrs = m[3] || '';
+      const selfClosing = /\/>\s*$/.test(m[0]) || voidTags.has(tag);
+      const el = miniCreateEl(tag, miniParseAttrs(rawAttrs));
+      const parent = stack[stack.length - 1];
+      el.parentElement = parent === root ? null : parent;
+      parent.childNodes.push(el);
+      if (!selfClosing) stack.push(el);
+      continue;
+    }
+    if (m[4] != null) {
+      const text = m[4];
+      if (!text) continue;
+      stack[stack.length - 1].childNodes.push({ nodeType: 3, textContent: text });
+    }
+  }
+  const body =
+    root.querySelector('body') ||
+    (() => {
+      const b = miniCreateEl('BODY', {});
+      b.childNodes = root.childNodes.filter((c) => c.nodeType === 1 && c.tagName !== 'HTML');
+      return b;
+    })();
+  // Ensure body.parent chain still queryable from document-like root.
+  const htmlEl = root.querySelector('html');
+  const doc = miniCreateEl('DOCUMENT', {});
+  doc.childNodes = htmlEl ? [htmlEl] : [body];
+  const titleEl = doc.querySelector('title');
+  doc.title = titleEl ? titleEl.textContent : '';
+  doc.body = body;
+  // Document-level query should search the whole tree.
+  doc.querySelector = (sel) => doc.querySelectorAll(sel)[0] || null;
+  doc.querySelectorAll = (sel) => {
+    const out = [];
+    const walk = (node) => {
+      for (const child of node.childNodes || []) {
+        if (child.nodeType === 1) {
+          if (miniMatchSel(child, sel)) out.push(child);
+          walk(child);
+        }
+      }
+    };
+    walk(doc);
+    return out;
+  };
+  return doc;
+}
+
 class FakeDOMParser {
   parseFromString(html) {
-    return {
-      body: { textContent: html.replace(/<[^>]+>/g, ' '), innerText: html.replace(/<[^>]+>/g, ' ') },
-      title: '',
-      querySelector: () => null,
-      querySelectorAll: () => []
-    };
+    return miniParseHtml(html);
   }
 }
 
@@ -1167,18 +1385,330 @@ const mgTerravida = CSI.adapters.terravida.parseProductHtml(
 );
 assert(mgTerravida.cannabinoids?.THC === '100mg', 'TerraVida alias shares mg labValue');
 
-// Sunnyside HTML scrape
-const syHtml = `<html><body><h1>Widget</h1><p>THC: 25.5%</p><h3>Terpenes</h3><div>Limonene 0.55% Beta-Myrcene 0.22%</div></body></html>`;
+// Sunnyside HTML scrape — primary node only; host-labeled unit kept
+const syHtml = `<html><body><div data-cy="ProductSingle"><h2 class="product-name">Widget</h2><div data-cy="PotencyDetailsCard"><h6 class="text-info-label">THC</h6><h3>25.5%</h3></div><h3>Terpenes</h3><div>Limonene 0.55% Beta-Myrcene 0.22%</div></div></body></html>`;
 const syParsed = CSI.adapters.sunnyside.parseProductHtml(
   syHtml,
   'https://www.sunnyside.shop/product/1'
 );
-assert(String(syParsed.cannabinoids.THC) === '25.5', 'sy thc');
+assert(String(syParsed.cannabinoids.THC) === '25.5%', 'sy thc labeled %');
 assert(
   Array.isArray(syParsed.terpenes) && syParsed.terpenes.some((t) => t.name === 'Limonene'),
   'sy limonene'
 );
 assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
+
+// ---------------------------------------------------------------------------
+// #115 — Sunnyside primary-node potency (fixtures + edge smokes)
+// ---------------------------------------------------------------------------
+{
+  const fixturesDir = path.join(root, 'scripts/fixtures/sunnyside');
+  const loadFixture = (name) => {
+    const html = fs.readFileSync(path.join(fixturesDir, `${name}.html`), 'utf8');
+    const meta = JSON.parse(fs.readFileSync(path.join(fixturesDir, `${name}.meta.json`), 'utf8'));
+    return { html, meta, doc: miniParseHtml(html) };
+  };
+  const listingCards = (doc) => doc.querySelectorAll('[data-cy="ProductListItem"]');
+
+  const listingExpectations = {
+    'listing-troche': ['100mg', '100mg', '1000mg'],
+    'listing-flower': ['30.03%', '29.35%', '30.83%'],
+    'listing-vape': ['74.64%', '78.96%', '73.68%'],
+    'listing-edible': ['100mg', '100mg', '50mg']
+  };
+
+  for (const [name, expected] of Object.entries(listingExpectations)) {
+    const { doc, meta } = loadFixture(name);
+    const cards = listingCards(doc);
+    assert(cards.length >= expected.length, `${name}: expected >= ${expected.length} cards`);
+    expected.forEach((thc, idx) => {
+      const hints = CSI.adapters.sunnyside.parseListingHints(cards[idx]);
+      assert(
+        hints.cannabinoids?.THC === thc,
+        `${name} card ${idx + 1}: expected THC ${thc}, got ${hints.cannabinoids?.THC}`
+      );
+    });
+    assert(
+      CSI.adapters.sunnyside.parseListingHints(cards[0]).cannabinoids?.THC === meta.expectedThc,
+      `${name}: first card matches meta ${meta.expectedThc}`
+    );
+    // Shared parent must not leak card-1 Total THC onto card-2 / card-3.
+    if (cards.length >= 3 && name === 'listing-flower') {
+      assert(
+        CSI.adapters.sunnyside.parseListingHints(cards[1]).cannabinoids?.THC === '29.35%',
+        'listing-flower card 2 keeps own Total THC (not 30.03%)'
+      );
+      assert(
+        CSI.adapters.sunnyside.parseListingHints(cards[2]).cannabinoids?.THC === '30.83%',
+        'listing-flower card 3 keeps own Total THC'
+      );
+    }
+    assert(
+      CSI.adapters.sunnyside.shouldSuppressListingCannabinoidBadges(cards[0]) === true,
+      `${name}: suppress duplicate host potency badge`
+    );
+  }
+
+  // Host range potency also suppresses duplicate badges
+  {
+    const rangeCard = {
+      matches: (sel) => sel.includes('ProductListItem'),
+      closest: () => null,
+      getAttribute: (n) => (n === 'data-cy' ? 'ProductListItem' : null),
+      querySelector: () => null,
+      textContent: 'Range Flower 3.5g THC: 20-25% $40.00',
+      innerHTML: 'Range Flower 3.5g THC: 20-25% $40.00'
+    };
+    assert(
+      CSI.adapters.sunnyside.shouldSuppressListingCannabinoidBadges(rangeCard) === true,
+      'range-form THC suppresses duplicate listing badge'
+    );
+  }
+
+  // Troche card 2 also lists CBD: 100mg
+  {
+    const { doc } = loadFixture('listing-troche');
+    const hints = CSI.adapters.sunnyside.parseListingHints(listingCards(doc)[1]);
+    assert(hints.cannabinoids?.CBD === '100mg', 'listing-troche card 2 CBD 100mg');
+  }
+
+  // Total THC beats THC 0.58% on listing card and PDP
+  {
+    const { doc, meta } = loadFixture('listing-total-vs-thc');
+    const hints = CSI.adapters.sunnyside.parseListingHints(listingCards(doc)[0]);
+    assert(
+      hints.cannabinoids?.THC === meta.expectedThc,
+      `listing-total-vs-thc: expected ${meta.expectedThc}, got ${hints.cannabinoids?.THC}`
+    );
+    assert(hints.cannabinoids?.THC !== '0.58%', 'listing-total-vs-thc: not chip delta-9');
+  }
+
+  for (const name of ['pdp-troche', 'pdp-flower', 'pdp-vape', 'pdp-edible', 'pdp-empty-h1']) {
+    const { html, meta } = loadFixture(name);
+    const parsed = CSI.adapters.sunnyside.parseProductHtml(html, meta.url);
+    assert(
+      parsed.cannabinoids?.THC === meta.expectedThc,
+      `${name}: expected ${meta.expectedThc}, got ${parsed.cannabinoids?.THC}`
+    );
+  }
+
+  {
+    const { html, meta } = loadFixture('pdp-empty-h1');
+    const parsed = CSI.adapters.sunnyside.parseProductHtml(html, meta.url);
+    assert(
+      parsed.name === 'Acai Embrace Soft Troches',
+      `pdp-empty-h1: skips empty h1 for product-name, got ${parsed.name}`
+    );
+  }
+
+  {
+    const { html, meta } = loadFixture('pdp-flower');
+    const parsed = CSI.adapters.sunnyside.parseProductHtml(html, meta.url);
+    assert(parsed.cannabinoids?.THC !== '0.58%', 'pdp-flower: Total THC beats chip THC 0.58%');
+    assert(parsed.cannabinoids?.THC !== '29.45%', 'pdp-flower: Total THC beats THCA chip');
+  }
+
+  // Serving line: THC 100mg (5mg each) → 100mg only
+  {
+    const { html, meta } = loadFixture('pdp-troche');
+    const parsed = CSI.adapters.sunnyside.parseProductHtml(html, meta.url);
+    assert(parsed.cannabinoids?.THC === '100mg', 'serving line keeps package 100mg');
+    assert(parsed.cannabinoids?.THC !== '5mg', 'serving line must not show 5mg each');
+    assert(
+      CSI.adapters.sunnyside.parseListedCannabinoid('THC 100mg (5mg each)', 'THC') === '100mg',
+      'parseListedCannabinoid serving qualifier'
+    );
+    assert(
+      CSI.adapters.sunnyside.parseListedCannabinoid('Per serving THC: 5mg', 'THC') == null,
+      'serving-only label omitted'
+    );
+  }
+
+  // Related products — primary 100mg; never borrow related CBD/CBN
+  {
+    const { html, meta } = loadFixture('pdp-related');
+    const parsed = CSI.adapters.sunnyside.parseProductHtml(html, meta.url);
+    assert(parsed.cannabinoids?.THC === meta.expectedThc, `pdp-related THC ${parsed.cannabinoids?.THC}`);
+    assert(parsed.cannabinoids?.CBD == null, 'pdp-related must not borrow related CBD');
+    assert(parsed.cannabinoids?.CBN == null, 'pdp-related must not borrow related CBN');
+    assert(parsed.cannabinoids?.THC !== '1000mg', 'pdp-related must not borrow related 1000mg');
+    assert(parsed.cannabinoids?.THC !== '500mg', 'pdp-related must not borrow related 500mg');
+    assert(
+      parsed.name === 'Acai Embrace Soft Troches',
+      `pdp-related name stays primary, got ${parsed.name}`
+    );
+  }
+
+  // No primary node: product h1 beats a generic document title
+  {
+    const parsed = CSI.adapters.sunnyside.parseProductHtml(
+      `<html><head><title>Sunnyside | Medical &amp; Recreational Cannabis Dispensaries</title></head><body><h1>Standalone Flower</h1><p>THC: 20%</p></body></html>`,
+      'https://www.sunnyside.shop/product/standalone'
+    );
+    assert(
+      parsed.name === 'Standalone Flower',
+      `h1 beats generic doc.title, got ${parsed.name}`
+    );
+  }
+
+  // No primary node / no title page — show nothing (no body fallback)
+  {
+    const unsure = CSI.adapters.sunnyside.parseProductHtml(
+      `<html><body><p>Mystery item THC: 100mg $25.00</p></body></html>`,
+      'https://www.sunnyside.shop/product/mystery'
+    );
+    assert(
+      unsure.cannabinoids?.THC == null,
+      `no-primary-node keeps no HTML THC, got ${unsure.cannabinoids?.THC}`
+    );
+  }
+
+  // Only THC + THCA with no Total THC: show each as labeled, never sum
+  {
+    const html = `<html><body><div data-cy="ProductSingle"><h2 class="product-name">Chip Flower</h2><div data-cy="PotencyDetailsCard"><div data-cy="TotalPotencyCard"><span class="potency-chip">THC: 0.58%</span><span class="potency-chip">THCA: 29.45%</span></div></div></div></body></html>`;
+    const parsed = CSI.adapters.sunnyside.parseProductHtml(
+      html,
+      'https://www.sunnyside.shop/product/chip-only'
+    );
+    assert(parsed.cannabinoids?.THC === '0.58%', `thc+thca THC got ${parsed.cannabinoids?.THC}`);
+    assert(parsed.cannabinoids?.THCA === '29.45%', `thc+thca THCA got ${parsed.cannabinoids?.THCA}`);
+    const sum = 0.58 + 29.45;
+    assert(
+      parsed.cannabinoids?.THC !== `${sum}%` && parsed.cannabinoids?.THC !== '30.03%',
+      'thc+thca must not invent Total THC sum'
+    );
+  }
+
+  // Ranges kept as labeled (no midpoint) — % and mg
+  {
+    assert(
+      CSI.adapters.sunnyside.parseListedCannabinoid('THC: 20.1–20.3%', 'THC') === '20.1–20.3%',
+      'range kept as labeled en-dash'
+    );
+    assert(
+      CSI.adapters.sunnyside.parseListedCannabinoid('THC: 20.1-20.3%', 'THC') === '20.1-20.3%',
+      'range kept as labeled hyphen'
+    );
+    assert(
+      CSI.adapters.sunnyside.parseListedCannabinoid('THC: 100–200mg', 'THC') === '100–200mg',
+      'mg range 100–200mg preserved'
+    );
+    assert(
+      CSI.adapters.sunnyside.parseListedCannabinoid('THC: 100mg–200mg', 'THC') === '100–200mg',
+      'mg range 100mg–200mg preserved'
+    );
+    assert(
+      CSI.adapters.sunnyside.parseListedCannabinoid('THC: 5mg (per serving)', 'THC') == null,
+      'parenthesized (per serving) rejected'
+    );
+    assert(
+      CSI.adapters.sunnyside.parseListedCannabinoid('Per serving: THC: 5mg', 'THC') == null,
+      'Per serving: punctuation keeps serving context'
+    );
+    assert(
+      CSI.adapters.sunnyside.parseListedCannabinoid('Total THC: 20%–25%', 'THC') === '20–25%',
+      'Total THC range with % on both ends'
+    );
+    assert(
+      CSI.adapters.sunnyside.parseListedCannabinoid('THC: 20%–25%', 'THC') === '20–25%',
+      'THC range with % on both ends'
+    );
+    assert(
+      CSI.adapters.sunnyside.parseListedCannabinoid('THC: 20%–25mg', 'THC') == null,
+      'mixed-unit 20%–25mg omitted'
+    );
+    assert(
+      CSI.adapters.sunnyside.parseListedCannabinoid('THC: 20mg–25%', 'THC') == null,
+      'mixed-unit 20mg–25% omitted'
+    );
+    const listedRange = CSI.readListedThcDisplay({ THC: '20.1–20.3%' });
+    assert(
+      listedRange?.rangeText === '20.1–20.3%',
+      `readListedThcDisplay keeps range, got ${listedRange?.rangeText}`
+    );
+  }
+
+  // Gram/oz guard on finalize exit
+  {
+    const guarded = CSI.adapters.sunnyside.finalizeSunnysideCannabinoids(
+      { THC: '700mg', THCA: '29.45%', CBD: '20mg', CBDa: '1%' },
+      'Example Flower 3.5g'
+    );
+    assert(guarded.THC == null, 'gram guard drops THC mg');
+    assert(guarded.CBD == null, 'gram guard drops CBD mg');
+    assert(guarded.THCA === '29.45%', 'gram guard keeps THCA %');
+    assert(guarded.CBDa === '1%', 'gram guard keeps CBDa %');
+  }
+
+  // Bridge summarizeSunnyside supplies no cannabinoids / no potency
+  {
+    const bridgeCode = fs.readFileSync(path.join(ext, 'bridge.js'), 'utf8');
+    const start = bridgeCode.indexOf('function summarizeSunnyside');
+    const end = bridgeCode.indexOf('function summarizeZenleaf');
+    assert(start >= 0 && end > start, 'locate summarizeSunnyside');
+    const deps = `
+      function parsePrice(text) {
+        if (text == null || text === '') return null;
+        if (typeof text === 'number' && !Number.isNaN(text) && text > 0) return text;
+        const raw = String(text).replace(/,/g, '').trim();
+        const withDollar = raw.match(/\\$\\s*([0-9]+(?:\\.[0-9]+)?)/);
+        if (withDollar) return parseFloat(withDollar[1]);
+        return null;
+      }
+      function provenanceRaw() { return undefined; }
+    `;
+    const fns = vm.runInNewContext(
+      `${deps}\n${bridgeCode.slice(start, end)}\n({ summarizeSunnyside })`,
+      { console }
+    );
+    const summary = fns.summarizeSunnyside(
+      {
+        id: 1,
+        name: 'Bits Acai Embrace Soft Troches',
+        usable_thc: 100,
+        potency: { thc: 0.17 },
+        price: 25,
+        terpenes: { Limonene: 0.1 }
+      },
+      { textContent: 'Bits THC: 100mg $25.00', querySelector: () => null }
+    );
+    assert(summary.cannabinoids == null, 'summarizeSunnyside omits cannabinoids');
+    assert(summary.potency == null, 'summarizeSunnyside omits raw potency');
+    assert(summary.price === 25, 'summarizeSunnyside still returns price');
+    assert(summary.terpenes?.Limonene === 0.1, 'summarizeSunnyside keeps terpenes');
+    const fromPot = fns.summarizeSunnyside(
+      {
+        id: 2,
+        name: 'Flower',
+        potency: { thc: 22, terpenes: { Myrcene: 0.4 }, terps: 1.2 }
+      },
+      { textContent: 'Flower $40', querySelector: () => null }
+    );
+    assert(fromPot.cannabinoids == null, 'potency.thc not forwarded as cannabinoids');
+    assert(fromPot.potency == null, 'raw potency object still omitted');
+    assert(fromPot.terpenes?.Myrcene === 0.4, 'terpenes lifted from potency.terpenes only');
+  }
+}
+
+// Zen Leaf golden-output fixture (works on shallow CI checkout; no git show)
+{
+  const golden = JSON.parse(
+    fs.readFileSync(path.join(root, 'scripts/fixtures/zenleaf/golden-output.json'), 'utf8')
+  );
+  const zlFlower = CSI.adapters.zenleaf.parseProductHtml(golden.inputs.flowerHtml, golden.inputs.flowerUrl);
+  const zlMg = CSI.adapters.zenleaf.parseProductHtml(golden.inputs.mgHtml, golden.inputs.mgUrl);
+  assert(
+    JSON.stringify(zlFlower.cannabinoids) === JSON.stringify(golden.flower.cannabinoids),
+    `zenleaf flower cannabinoids match golden: got ${JSON.stringify(zlFlower.cannabinoids)}`
+  );
+  assert(zlFlower.price === golden.flower.price, 'zenleaf flower price matches golden');
+  assert(zlFlower.onSale === golden.flower.onSale, 'zenleaf flower onSale matches golden');
+  assert(
+    JSON.stringify(zlMg.cannabinoids) === JSON.stringify(golden.mg.cannabinoids),
+    `zenleaf mg cannabinoids match golden: got ${JSON.stringify(zlMg.cannabinoids)}`
+  );
+  assert(CSI.readThcMg(zlMg.cannabinoids) === 100, 'zenleaf golden readThcMg');
+}
 
 // iHeartJane / RISE flight-payload sample (verified shape from live KoP PDP HTML)
 const janeHtml = `
@@ -3137,11 +3667,43 @@ assert(
   assert(/100mg/.test(csvMg) && /200mg/.test(csvMg), 'compare CSV keeps mg potency');
   const csvPct = CSI.ui.exportCompareCsv([{ name: 'F', cannabinoids: { THC: 22.5, CBD: 1.2 } }]);
   assert(/,22\.5,/.test(csvPct) && /,1\.2,/.test(csvPct), 'compare CSV keeps percent numbers');
+  const csvRange = CSI.ui.exportCompareCsv([{ name: 'R', cannabinoids: { THC: '20.1–20.3%' } }]);
+  assert(/20\.1–20\.3%/.test(csvRange), 'CSV export keeps THC rangeText');
+  assert(CSI.parsePotency('20%–25%')?.rangeText === '20–25%', 'parsePotency dual-% range');
+  assert(CSI.parsePotency('20%–25mg') == null, 'parsePotency rejects mixed-unit range');
+  assert(
+    CSI.dollarsPerMgThc(25, { THC: '100–200mg', THCA: 1 }, 1) == null,
+    'mg-range THC does not fall back to percent $/mg'
+  );
+  assert(
+    CSI.readThcMg({ THC: '100–200mg', THCA: '5mg' }) == null,
+    'mg-range THC does not fall through to THCA mg'
+  );
+  assert(
+    CSI.dollarsPerMgThc(20, { THC: '100–200mg', THCA: '5mg' }, 1) == null,
+    'mg-range THC does not use THCA for $/mg'
+  );
+  assert(
+    CSI.dollarsPerMgThc(40, { THC: '20–25%', THCA: '22%' }, 3.5) == null,
+    'percent-range THC does not fall back to THCA $/mg'
+  );
+  assert(
+    CSI.dollarsPerMgThc(40, { THC: '22%', totalTHC: '20–25%' }, 3.5) != null,
+    'scalar preferred THC still allows $/mg despite lower-priority range'
+  );
+  assert(
+    CSI.dollarsPerMgThc(25, { THC: '100mg' }, 1) === 0.25,
+    'scalar mg THC still drives $/mg'
+  );
   const fmtMg = CSI.ui.formatCannabinoids({ THC: '100.00MG', CBD: '200mg' });
   assert(/THC:\s*100\.00mg/.test(fmtMg) && !/THC:[^<]*%/.test(fmtMg), 'formatCannabinoids shows mg not %');
   assert(/CBD:\s*200\.00mg/.test(fmtMg), 'formatCannabinoids CBD mg');
   const fmtPct = CSI.ui.formatCannabinoids({ THC: '22.5%', CBD: 1.2 });
   assert(/THC:\s*22\.50%/.test(fmtPct) && /CBD:\s*1\.20%/.test(fmtPct), 'formatCannabinoids keeps percent');
+  assert(
+    CSI.ui.formatChemLead({ cannabinoids: { THC: '20.1–20.3%' } }) === 'THC 20.1–20.3%',
+    'formatChemLead keeps labeled % range'
+  );
   assert(
     CSI.ui.formatChemLead({ cannabinoids: { THC: '100mg' } }) === 'THC 100.0mg',
     'chem lead shows mg unit'
@@ -3166,6 +3728,24 @@ const mixedBadge = CSI.ui.buildListingBadgeChips({
   status: 'ok'
 }).join('');
 assert(mixedBadge.includes('THC 22.0%') && !mixedBadge.includes('THCA 30'), 'listing badge uses listed THC when both exist');
+{
+  const suppressAdapter = {
+    shouldSuppressListingCannabinoidBadges: () => true
+  };
+  const suppressed = CSI.ui
+    .buildListingBadgeChips({
+      product: { cannabinoids: { THC: '100mg' } },
+      status: 'ok',
+      adapter: suppressAdapter,
+      cardEl: { textContent: 'THC: 100mg' }
+    })
+    .join('');
+  assert(
+    !/No chem data/i.test(suppressed),
+    'host-suppressed potency does not show No chem data'
+  );
+  assert(!/THC 100/.test(suppressed), 'host-suppressed potency omits duplicate THC chip');
+}
 assert(
   CSI.ui.buildTooltipContent({ status: 'error', error: 'Fetch failed' }).includes(
     'Could not load listed chemistry. Fetch failed'
@@ -3869,6 +4449,28 @@ assert(!/same listed/i.test(zeroVsPositiveCbn.matches[0].reason), 'CBN 0 vs posi
 assert(
   CSI.listedCannabinoidsAgree({ THC: 22, CBN: 0 }, { THC: 22, CBN: 5 }) === false,
   'shared CBN 0 vs 5 fails listedCannabinoidsAgree'
+);
+assert(
+  CSI.listedCannabinoidsAgree(
+    { THC: '0.58%', THCA: '20–22%' },
+    { THC: 0.58, THCA: 29.45 }
+  ) === false,
+  'range THCA vs scalar THCA is not identical chemistry'
+);
+assert(
+  CSI.listedCannabinoidsAgree(
+    { THC: '0.58%', THCA: '20–22%' },
+    { THC: 0.58, THCA: '20–22%' }
+  ) === true,
+  'matching THCA rangeText still agrees'
+);
+assert(
+  CSI.listedCannabinoidsAgree({ THCA: '20-25%' }, { THCA: '20–25%' }) === true,
+  'hyphen and en-dash percent ranges agree'
+);
+assert(
+  CSI.listedCannabinoidsAgree({ THCA: '20–25%' }, { THCA: '21–25%' }) === false,
+  'different percent range endpoints disagree'
 );
 
 const absentCbnNotDisqualifying = CSI.rankCrossStoreSoftMatch(

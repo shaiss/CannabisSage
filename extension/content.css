@@ -493,11 +493,10 @@
   color: #445;
 }
 
-#csi-filter-bar .csi-upgrade-inline {
+#csi-filter-bar .csi-pro-coming-soon {
   margin-left: 6px;
-  background: #ff6b35;
-  color: #fff;
-  border-color: #ff6b35;
+  color: #667;
+  font-weight: 600;
 }
 
 #csi-store-gate {
@@ -583,14 +582,11 @@
 }
 
 #csi-soft-unlock .csi-soft-unlock-upgrade {
-  padding: 4px 10px;
-  border-radius: 4px;
-  border: 1px solid #ff6b35;
-  background: #ff6b35;
-  color: #fff;
-  font-weight: 700;
+  margin: 0;
+  padding: 4px 0;
+  color: #667;
+  font-weight: 600;
   font-size: 12px;
-  cursor: pointer;
 }
 
 #csi-soft-unlock .csi-soft-unlock-dismiss {
@@ -1154,15 +1150,11 @@ a.csi-store-switcher-chip:hover {
 }
 
 .csi-cross-store-upgrade {
-  margin-top: 6px;
-  padding: 6px 10px;
-  border: none;
-  border-radius: 6px;
-  background: #ff6b35;
-  color: #fff;
+  margin: 6px 0 0;
+  padding: 0;
+  color: #667;
   font-size: 12px;
   font-weight: 600;
-  cursor: pointer;
   font-family: inherit;
 }
 

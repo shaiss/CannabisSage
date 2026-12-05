@@ -1,6 +1,6 @@
 # CannabisSage web
 
-Next.js (App Router) landing page + Stripe Checkout + Neon license entitlement API.
+Next.js (App Router) landing page (Pro coming soon; no live checkout) + license entitlement API.
 
 See [`../docs/MONETIZATION.md`](../docs/MONETIZATION.md).
 

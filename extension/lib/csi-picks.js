@@ -27,7 +27,7 @@
     listedNote: 'Listed, not guaranteed.',
     locked:
       'Picks for you is a Pro tool. It reads your local taste profile and already-cached menus — no new fetches.',
-    upgrade: 'Upgrade',
+    upgrade: 'Pro is coming soon',
     profileOff:
       'Turn on your local taste profile and save home or secondary stores, then visit a supported menu so listings can cache.',
     noStores: 'Set a home store (and optional secondary stores) in your local taste profile.',

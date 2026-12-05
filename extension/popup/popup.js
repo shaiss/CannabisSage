@@ -788,9 +788,6 @@
     }
   }
 
-  document.getElementById('digest-upgrade').addEventListener('click', () => {
-    CSI.entitlement.openUpgrade();
-  });
   document.getElementById('digest-saved-list').addEventListener('click', async (event) => {
     const btn = event.target.closest('.digest-remove');
     if (!btn) return;
@@ -812,9 +809,6 @@
     }
   });
 
-  document.getElementById('picks-upgrade').addEventListener('click', () => {
-    CSI.entitlement.openUpgrade();
-  });
   document.getElementById('picks-refresh').addEventListener('click', async () => {
     await loadPicksUi();
     showStatus('Picks refreshed');
@@ -831,7 +825,6 @@
     showStatus('Defaults restored');
   });
 
-  document.getElementById('upgrade').addEventListener('click', () => CSI.entitlement.openUpgrade());
   document.getElementById('manage').addEventListener('click', () => CSI.entitlement.openManage());
   document.getElementById('activate').addEventListener('click', async () => {
     try {

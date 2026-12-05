@@ -3274,12 +3274,13 @@ assert(
   'line names match and $/mg'
 );
 assert(/Chemistry and compare stay/.test(CSI.ui.SOFT_UNLOCK_COPY.line), 'line keeps chem and compare');
-assert(CSI.ui.SOFT_UNLOCK_COPY.upgrade === 'Upgrade', 'reuses Upgrade label');
+assert(CSI.ui.SOFT_UNLOCK_COPY.upgrade === 'Pro is coming soon', 'soft unlock says Pro is coming soon');
 assert(!/sunnyside|zen\s*leaf|zenleaf|terravida/i.test(softCopy), 'no retailer brand in soft unlock copy');
 assert(
   !/\b(medical|effects?|cure|cures|treat|treats|treatment|relief|pain|anxiety|euphoria)\b/i.test(softCopy),
   'no medical or effects claims in soft unlock copy'
 );
+assert(!/\b(stripe|checkout|\$\d)\b/i.test(softCopy), 'soft unlock names no payment provider, price, or checkout');
 const readyOffer = {
   hasPro: false,
   storeAllowed: true,
@@ -3301,7 +3302,10 @@ assert(
 assert(CSI.ui.shouldOfferSoftUnlock({ ...readyOffer, dismissed: true }) === false, 'dismiss stays quiet');
 const softHtml = CSI.ui.buildSoftUnlockPrompt();
 assert(softHtml.includes('data-csi-soft-unlock="1"'), 'prompt marker');
-assert(softHtml.includes('data-csi-soft-unlock-upgrade="1"'), 'upgrade control');
+assert(softHtml.includes('data-csi-soft-unlock-upgrade="1"'), 'coming-soon control marker');
+assert(softHtml.includes('data-csi-pro-coming-soon="1"'), 'soft unlock marks coming soon');
+assert(softHtml.includes('Pro is coming soon'), 'soft unlock copy');
+assert(!/<button[^>]*data-csi-soft-unlock-upgrade/i.test(softHtml), 'soft unlock coming soon is not a purchase button');
 assert(softHtml.includes('data-csi-soft-unlock-dismiss="1"'), 'dismiss control');
 assert(softHtml.includes('role="note"'), 'prompt is a note');
 assert(!/role="dialog"|aria-modal/i.test(softHtml), 'prompt is not a modal wall');
@@ -3312,7 +3316,7 @@ const softSrc = listingSrc.slice(
   listingSrc.indexOf('async function startListing')
 );
 assert(softSrc.includes('shouldOfferSoftUnlock'), 'listing asks before showing');
-assert(softSrc.includes('openUpgrade'), 'upgrade uses the existing deep link');
+assert(!softSrc.includes('openUpgrade'), 'soft unlock does not open checkout');
 assert(softSrc.includes('saveSoftUnlockDismissed'), 'dismiss is remembered');
 assert(!softSrc.includes('csi-filtered-out'), 'prompt does not hide cards');
 assert(!/stripe\.elements|PaymentElement|cardNumber/i.test(softSrc), 'no card collection in the prompt');
@@ -3354,7 +3358,10 @@ assert(storageSrc.includes('function saveSoftUnlockDismissed'), 'dismiss save');
 assert(listingSrc.includes("addEventListener('scroll', onSoftUnlockScroll"), 'scroll can count as mid-browse');
 assert(listingSrc.includes('noteBrowseEngagement();'), 'hover counts as mid-browse');
 const configSoft = JSON.parse(fs.readFileSync(path.join(ext, 'data/config.json'), 'utf8'));
-assert(configSoft.upgradeUrl === 'https://cannabissage.app/#pricing', 'upgrade still opens site checkout');
+assert(configSoft.upgradeUrl === 'https://cannabissage.app/#pricing', 'upgradeUrl retained for account config');
+const entitlementSrcSoft = fs.readFileSync(path.join(ext, 'lib/csi-entitlement.js'), 'utf8');
+assert(/async function openUpgrade\(\)\s*\{\s*return;\s*\}/.test(entitlementSrcSoft), 'openUpgrade is a no-op');
+assert(!/tabs\?\.create[\s\S]{0,80}upgradeUrl|window\.open\([\s\S]{0,40}upgradeUrl/.test(entitlementSrcSoft), 'openUpgrade does not navigate to checkout');
 
 // Cross-store soft match (v1.3.17) + store switcher (v1.3.18) — other adapters, cached only, multiStore Pro
 assert(CSI.CROSS_STORE_MAX_MATCHES === 3, 'at most three other-store rows');
@@ -3968,8 +3975,14 @@ assert(
   'multiStore off is a soft lock'
 );
 assert(
-  CSI.ui.buildCrossStoreMatchPanel({ crossStoreMatch: rankedCross }).includes('Upgrade'),
-  'locked panel reuses Upgrade'
+  CSI.ui.buildCrossStoreMatchPanel({ crossStoreMatch: rankedCross }).includes('Pro is coming soon'),
+  'locked panel says Pro is coming soon'
+);
+assert(
+  !/<button[^>]*data-csi-cross-store-upgrade/i.test(
+    CSI.ui.buildCrossStoreMatchPanel({ crossStoreMatch: rankedCross })
+  ),
+  'locked cross-store note is not a purchase button'
 );
 const freeCrossHtml = CSI.ui.buildCrossStoreMatchPanel({ crossStoreMatch: rankedCross });
 assert(!freeCrossHtml.includes('data-csi-store-switcher'), 'switcher hidden for free');
@@ -4105,7 +4118,9 @@ assert(pdpSrc.includes('buildCrossStoreMatchPanel(product)'), 'floating panel mo
 assert(pdpSrc.includes('attachCrossStoreSoftMatch'), 'pdp attaches other-store matches');
 assert(pdpSrc.includes("listPdpCache?.({ excludeAdapterId"), 'pdp lists cache excluding this adapter');
 assert(pdpSrc.includes("can?.('multiStore')"), 'pdp uses existing multiStore gate');
-assert(pdpSrc.includes('data-csi-cross-store-upgrade') && pdpSrc.includes('openUpgrade'), 'locked Upgrade uses site checkout');
+assert(uiSrc.includes('data-csi-cross-store-upgrade'), 'locked cross-store marker remains in UI builder');
+assert(pdpSrc.includes('buildCrossStoreMatchPanel'), 'pdp still mounts cross-store panel');
+assert(!pdpSrc.includes('openUpgrade'), 'cross-store locked note does not open checkout');
 const crossAttach = pdpSrc.slice(
   pdpSrc.indexOf('async function attachCrossStoreSoftMatch'),
   pdpSrc.indexOf('function clearPdpBuyboxChemInject')

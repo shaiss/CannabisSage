@@ -144,7 +144,12 @@ function cacheRow(url, data, fetchedAt, adapterId) {
     url,
     fetchedAt: fetchedAt || now - 5 * 60 * 1000,
     adapterId: adapterId || data.adapterId || 'sunnyside',
-    data: { ...data, url, adapterId: adapterId || data.adapterId || 'sunnyside' }
+    data: {
+      ...data,
+      url,
+      adapterId: adapterId || data.adapterId || 'sunnyside',
+      chemRep: data.chemRep != null ? data.chemRep : CSI.PDP_CACHE_CHEM_REP
+    }
   };
 }
 
@@ -722,7 +727,8 @@ const unprovenShopdCache = [
       cannabinoids: { THC: 22, CBD: 0.1 },
       terpenes: [{ name: 'Limonene', percentage: 0.5 }],
       url: bareShopdPdp,
-      status: 'ok'
+      status: 'ok',
+      chemRep: CSI.PDP_CACHE_CHEM_REP
     }
   }
 ];
@@ -757,7 +763,8 @@ const provenShopdCache = [
       cannabinoids: { THC: 22, CBD: 0.1 },
       terpenes: [{ name: 'Limonene', percentage: 0.5 }],
       url: provenShopdPdp,
-      status: 'ok'
+      status: 'ok',
+      chemRep: CSI.PDP_CACHE_CHEM_REP
     }
   }
 ];

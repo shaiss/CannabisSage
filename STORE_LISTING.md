@@ -11,7 +11,7 @@ Use this copy when submitting **v1.3+** to the Chrome Web Store. Keep claims fac
 | **Category** | Shopping (or Productivity) |
 | **Language** | English |
 | **Support email** | support@cannabissage.app |
-| **Single purpose** | Surface cannabinoid/terpene details on supported dispensary listings and product pages; compare and optionally unlock Pro tools (filters, taste-map, multi-store) after website Stripe Checkout. |
+| **Single purpose** | Surface cannabinoid/terpene details on supported dispensary listings and product pages; compare products. Optional Pro tools (filters, taste-map, multi-store) are coming soon; there is no live checkout yet. |
 
 ## Release notes (v1.3.33)
 
@@ -56,7 +56,7 @@ Wave 1 PA adapter #3: dedicated **Trulieve shopd** adapter for the **Limerick, P
 ## Short description (≤ 132 characters)
 
 ```
-Chem insights on supported dispensary menus. Free hover/compare; Pro via Stripe on our site. Not medical advice.
+Chem insights on supported dispensary menus. Free hover/compare; Pro coming soon, no live checkout yet. Not medical advice.
 ```
 
 ## Detailed description
@@ -70,7 +70,7 @@ Free features:
 • Product detail panel on supported menus
 • Optional on-device taste profile (opt-in; never leaves the browser)
 
-Pro features (unlock after purchase on the CannabisSage website):
+Pro features (coming soon; not available for purchase yet):
 • Taste-map match, listing filters & sort
 • CSV/JSON export and deal badges
 • Chem insights across more stores you shop
@@ -78,9 +78,10 @@ Pro features (unlock after purchase on the CannabisSage website):
 • One daily restock and deal digest for products you save on this device
 
 Payments:
-• Subscription checkout uses Stripe Checkout on our website — never inside the extension
-• Launch promo: $9/year or $4/month for the first 30 days after launch — then $59/year or $9/month (see cannabissage.app for dates)
-• Activate a license key in the extension popup; manage/cancel via Stripe Customer Portal
+• There is no live checkout yet; Pro is coming soon
+• Cards are never collected inside the extension
+• When purchase is offered, it will use Stripe Checkout on our website
+• If you already have a license key, activate it in the extension popup; manage/cancel via the website account page
 
 What it does not do
 • Medical advice or claims about effects/dosing/treatment
@@ -139,14 +140,14 @@ Persist compare tray, saved products and the on-device restock/deal digest, tast
 ## Single purpose statement
 
 ```
-Enhance supported cannabis retailer listing and detail pages by displaying retailer-published cannabinoid and terpene information, enabling comparison of up to three products, and optionally unlocking local Pro tools after a website Stripe subscription. Not medical advice. Payments are not collected inside the extension.
+Enhance supported cannabis retailer listing and detail pages by displaying retailer-published cannabinoid and terpene information and enabling comparison of up to three products. Optional Pro tools are coming soon; there is no live checkout yet. Not medical advice. Payments are not collected inside the extension.
 ```
 
 ## Remote code attestation notes
 
 - All extension logic ships inside the package.
 - No eval of remote scripts; adapters are in-repo only.
-- Network: retailer HTML fetches + CannabisSage entitlement HTTPS API + remote denylist JSON (config only) + partner registry JSON (`/partners.json`, config only) + user-initiated navigation to Stripe Checkout on the website. The same partners file feeds the landing Supported list. Not remote extension code.
+- Network: retailer HTML fetches + CannabisSage entitlement HTTPS API + remote denylist JSON (config only) + partner registry JSON (`/partners.json`, config only) + user-initiated navigation to the CannabisSage website (Pro coming soon; no live checkout yet). The same partners file feeds the landing Supported list. Not remote extension code.
 
 ## Human steps remaining
 

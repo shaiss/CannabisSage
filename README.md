@@ -1,6 +1,6 @@
 # CannabisSage
 
-Chrome extension (**Manifest V3**, v1.3) that enhances supported dispensary listing and product pages with retailer-published cannabinoid and terpene information, comparison, filters, sorting, and a local taste-map match score. Optional **Pro** unlocks via Stripe Checkout on the website (never inside the extension).
+Chrome extension (**Manifest V3**, v1.3) that enhances supported dispensary listing and product pages with retailer-published cannabinoid and terpene information, comparison, filters, sorting, and a local taste-map match score. Optional **Pro** is coming soon (no live checkout yet). Cards are never collected inside the extension.
 
 **Stores:** Supported dispensary menus via in-repo adapters — see [`docs/ADAPTERS.md`](docs/ADAPTERS.md). The public **Supported** list is the partner registry — see [`docs/PARTNERS.md`](docs/PARTNERS.md). Ops can pause a host without a rebuild — see [`docs/DENYLIST.md`](docs/DENYLIST.md).
 
@@ -28,11 +28,11 @@ Creates `dist/cannabis-sage-<version>.zip`.
 
 **Free:** hover tooltips, basic badges, compare tray, PDP panel on supported dispensary menus, optional on-device taste profile.
 
-**Pro (launch promo $9/yr or $4/mo for 30 days after `LAUNCH_DATE`, then $59/yr or $9/mo):** taste-map match, filters/sort, export, deal badges, chem insights across more stores you shop, picks for you from your local profile + cached menus, and one daily restock and deal digest for products saved on this device.
+**Pro (coming soon; not available for purchase yet):** taste-map match, filters/sort, export, deal badges, chem insights across more stores you shop, picks for you from your local profile + cached menus, and one daily restock and deal digest for products saved on this device.
 
 **P0–P2:** compare, PDP, badges, TTL cache, taste-map/filters/sort/glossary/export/deals, in-repo store adapters.
 
-**P3:** Stripe Checkout website, webhooks, license keys, extension entitlement gates.
+**P3:** website entitlement, license keys, extension entitlement gates. The public site has no live checkout yet (Pro coming soon).
 
 ## Architecture
 
@@ -40,10 +40,12 @@ Creates `dist/cannabis-sage-<version>.zip`.
 | --- | --- |
 | `extension/adapters/*` | Store registry + site-specific parsing |
 | `extension/lib/csi-entitlement.js` / `csi-features.js` | License + Free/Pro gates |
-| `web/` | Next.js landing, Checkout, webhooks, activate/validate/portal APIs |
+| `web/` | Next.js landing (Pro coming soon), webhooks, activate/validate/portal APIs |
 | `bridge.js` | MAIN-world React/client props + SPA notify |
 
-## Local web + Stripe test
+## Local web + test Checkout
+
+The public site has no live checkout. For local or test Checkout only, see [`docs/MONETIZATION.md`](docs/MONETIZATION.md).
 
 ```bash
 cd web && cp .env.example .env.local   # add Stripe test keys + price id

@@ -4,7 +4,7 @@ import Link from 'next/link';
 export const metadata: Metadata = {
   title: 'Privacy Policy — CannabisSage',
   description:
-    'Privacy policy for the CannabisSage Chrome extension and CannabisSage website (Stripe Checkout, license entitlement).'
+    'Privacy policy for the CannabisSage Chrome extension and CannabisSage website (Pro coming soon; license entitlement).'
 };
 
 export default function PrivacyPage() {
@@ -25,7 +25,7 @@ export default function PrivacyPage() {
         <article className="legal-article">
           <h1>Privacy Policy — CannabisSage</h1>
           <p className="legal-meta">
-            <strong>Last updated:</strong> November 28, 2026
+            <strong>Last updated:</strong> December 5, 2026
             <br />
             <strong>Extension version covered:</strong> 1.3.x
           </p>
@@ -33,18 +33,20 @@ export default function PrivacyPage() {
             CannabisSage is a Chrome extension that helps shoppers view cannabinoid and terpene
             information on supported retailer product listing and detail pages, compare a small
             number of products, filter/sort visible cards, and score products against a local taste
-            preference map. Optional <strong>Pro</strong> features unlock after a subscription
-            purchased on the CannabisSage website via <strong>Stripe Checkout</strong> (not inside
-            the extension).
+            preference map. Optional <strong>Pro</strong> is coming soon and is not available for
+            purchase yet. Cards are never collected inside the extension. When purchase is offered,
+            Pro will unlock after a subscription on the CannabisSage website via{' '}
+            <strong>Stripe Checkout</strong> (not inside the extension). If you already have a
+            license key, you can activate it in the popup.
           </p>
 
           <h2>Summary</h2>
           <p>
             CannabisSage does <strong>not</strong> sell personal data. The free extension does not
-            require an account. Paid Pro uses Stripe-hosted Checkout on the CannabisSage website;
-            after you activate a license, the extension stores the license key, your entitlement status,
-            and the purchaser email returned by the license API on your device, and the popup shows
-            that email next to your Pro status.
+            require an account. <strong>Pro</strong> is coming soon and is not available for
+            purchase yet. If you already have a license, after you activate it the extension stores
+            the license key, your entitlement status, and the purchaser email returned by the license
+            API on your device, and the popup shows that email next to your Pro status.
           </p>
 
           <h2>Data the extension accesses</h2>
@@ -116,14 +118,15 @@ export default function PrivacyPage() {
           <ul>
             <li>
               <strong>Cards are never collected in the extension UI.</strong> Upgrade opens the
-              CannabisSage website, which redirects to <strong>Stripe Checkout</strong> (hosted by
-              Stripe).
+              CannabisSage website, which currently shows Pro as coming soon. There is no live
+              checkout yet. When purchase is offered, it will use <strong>Stripe Checkout</strong> on
+              the website (hosted by Stripe).
             </li>
             <li>
-              After payment, Stripe may process your <strong>email</strong> and payment details under
-              Stripe’s privacy policy. CannabisSage’s server may store license key, Stripe
-              customer/subscription ids, subscription status, period end, and checkout email to
-              fulfill entitlement.
+              If you pay when purchase is offered, or if you already have a subscription, Stripe may
+              process your <strong>email</strong> and payment details under Stripe’s privacy policy.
+              CannabisSage’s server may store license key, Stripe customer/subscription ids,
+              subscription status, period end, and checkout email to fulfill entitlement.
             </li>
             <li>
               The extension calls the CannabisSage HTTPS API (
@@ -291,8 +294,8 @@ export default function PrivacyPage() {
               <code>trulieve.com</code> shopd)
             </li>
             <li>
-              <strong>Stripe</strong> (Checkout, Billing, Customer Portal) when you purchase or
-              manage Pro — see{' '}
+              <strong>Stripe</strong> (Checkout, Billing, Customer Portal) when purchase is offered,
+              or if you already manage a Pro subscription — see{' '}
               <a href="https://stripe.com/privacy" rel="noopener noreferrer">
                 Stripe Privacy Policy
               </a>

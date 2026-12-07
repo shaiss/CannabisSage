@@ -3688,6 +3688,14 @@ assert(
     'percent-range THC does not fall back to THCA $/mg'
   );
   assert(
+    CSI.dollarsPerMgThc(40, { THC: '20–25%', THCA: '500mg' }, 3.5) == null,
+    'percent-range THC does not fall through to THCA mg for $/mg'
+  );
+  assert(
+    CSI.dollarsPerMgThc(40, { THC: '20–25%', totalTHC: '700mg' }, 3.5) == null,
+    'percent-range THC does not fall through to totalTHC mg for $/mg'
+  );
+  assert(
     CSI.dollarsPerMgThc(40, { THC: '22%', totalTHC: '20–25%' }, 3.5) != null,
     'scalar preferred THC still allows $/mg despite lower-priority range'
   );

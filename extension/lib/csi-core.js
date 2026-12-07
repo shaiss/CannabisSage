@@ -1143,6 +1143,9 @@
 
   function dollarsPerMgThc(price, cannabinoids, weightGrams) {
     if (price == null || price <= 0) return null;
+    // Preferred THC is a percent range — never derive $/mg from another field
+    // (THCA %, or a lower-priority totalTHC/THCA milligram value).
+    if (preferredThcIsPercentRange(cannabinoids)) return null;
     // Genuine total-mg THC (edibles / troches / vapes) — price ÷ listed mg.
     const thcMgListed = readThcMg(cannabinoids);
     if (thcMgListed != null && thcMgListed > 0) {
@@ -1150,8 +1153,6 @@
     }
     // Mg-labeled product (including mg ranges) — never convert via percent/THCA.
     if (listedThcIsMgFamily(cannabinoids)) return null;
-    // Preferred THC is a percent range — do not invent $/mg from THCA scalar.
-    if (preferredThcIsPercentRange(cannabinoids)) return null;
     // Percent-of-weight × package grams (flower / concentrate semantics).
     const thcPct = readThcPercent(cannabinoids);
     if (thcPct == null || thcPct <= 0) return null;

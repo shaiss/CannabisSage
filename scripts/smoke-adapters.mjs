@@ -1605,6 +1605,56 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
       CSI.adapters.sunnyside.parseListedCannabinoid('Per serving: THC: 5mg', 'THC') == null,
       'Per serving: punctuation keeps serving context'
     );
+    // CodeRabbit r4826511018: denominators and serving-qualified mg ranges are unsure → omit.
+    for (const bad of [
+      'THC: 10mg/mL',
+      'THC: 10 mg/ml',
+      'THC: 10mg/g',
+      'THC: 5mg–10mg per serving',
+      'THC: 5mg-10mg per serving',
+      'Total THC: 5mg–10mg per serving',
+    ]) {
+      assert(
+        CSI.adapters.sunnyside.parseListedCannabinoid(bad, 'THC') == null,
+        `denominator / serving-range rejected: ${bad}`
+      );
+    }
+    assert(
+      CSI.adapters.sunnyside.parseListedCannabinoid('THC: 100mg', 'THC') === '100mg',
+      'plain mg total preserved'
+    );
+    assert(
+      CSI.adapters.sunnyside.parseListedCannabinoid('THC: 100mg (5mg each)', 'THC') === '100mg',
+      'mg total with (5mg each) preserved'
+    );
+    // Intentional: a label mixing a concentration with a package total is ambiguous host
+    // text, so the label is blank (null), never a guess at either value.
+    assert(
+      CSI.adapters.sunnyside.parseListedCannabinoid('THC: 1mg/g and THC: 50mg', 'THC') == null,
+      'mixed concentration + total on one label is blank, not a guess'
+    );
+    // Blank is per label: a clean CBD on the same text still reads.
+    {
+      const mixedText = 'Example Tincture THC: 10mg/mL CBD: 20mg $30.00';
+      assert(
+        CSI.adapters.sunnyside.parseListedCannabinoid(mixedText, 'THC') == null,
+        'THC concentration label blank on shared text'
+      );
+      assert(
+        CSI.adapters.sunnyside.parseListedCannabinoid(mixedText, 'CBD') === '20mg',
+        'clean CBD label kept on text with a THC concentration'
+      );
+    }
+    // Listing card: THC concentration blank, clean CBD badge kept.
+    {
+      const cardDoc = miniParseHtml(
+        '<div data-cy="ProductListItem"><h2>Example Tincture</h2>' +
+          '<p>THC: 10mg/mL</p><p>CBD: 20mg</p><span>$30.00</span></div>'
+      );
+      const hints = CSI.adapters.sunnyside.parseListingHints(listingCards(cardDoc)[0]);
+      assert(hints.cannabinoids?.THC == null, 'listing card: THC concentration blank');
+      assert(hints.cannabinoids?.CBD === '20mg', 'listing card: clean CBD kept');
+    }
     assert(
       CSI.adapters.sunnyside.parseListedCannabinoid('Total THC: 20%–25%', 'THC') === '20–25%',
       'Total THC range with % on both ends'

@@ -201,6 +201,24 @@
         if (String(mm[2]).toLowerCase() !== String(mm[4]).toLowerCase()) return null;
       }
     }
+    // Unsure = blank: a per-volume/weight denominator ("10mg/mL") or a serving-qualified mg range
+    // ("5mg–10mg per serving") on this label omits the whole label, never a partial "5mg".
+    {
+      const denomRe = new RegExp(
+        `\\b${esc}\\s*:?\\s*${num}\\s*(?:mg\\s*)?(?:${dash}\\s*${num}\\s*)?mg\\s*\\/\\s*(?:ml|g|oz|l)\\b`,
+        'i'
+      );
+      if (denomRe.test(src)) return null;
+      const servingTailOk = new RegExp(`^${servingAfter}`, 'i');
+      const mgRangeRe = new RegExp(
+        `\\b${esc}\\s*:?\\s*${num}\\s*(?:mg\\s*)?${dash}\\s*${num}\\s*mg\\b`,
+        'gi'
+      );
+      let rm;
+      while ((rm = mgRangeRe.exec(src)) !== null) {
+        if (!servingTailOk.test(src.slice(rm.index + rm[0].length))) return null;
+      }
+    }
     // Optional % on the first endpoint covers "20%–25%" as well as "20–25%".
     pushMatches(
       new RegExp(`Total\\s+${esc}\\s*:?\\s*${num}\\s*%?\\s*${dash}\\s*${num}\\s*%`, 'gi'),

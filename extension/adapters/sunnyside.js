@@ -201,11 +201,17 @@
         if (String(mm[2]).toLowerCase() !== String(mm[4]).toLowerCase()) return null;
       }
     }
-    // Unsure = blank: a per-volume/weight denominator ("10mg/mL") or a serving-qualified mg range
-    // ("5mg–10mg per serving") on this label omits the whole label, never a partial "5mg".
+    // Unsure = blank: a per-volume/weight/serving denominator ("10mg/mL", "10mg/gram",
+    // "100mg/serving") or a serving-qualified mg range ("5mg–10mg per serving") on this label
+    // omits the whole label, never a partial "5mg".
     {
+      // "/mL", "/ 1 mL", "/gram", "/lb", "/serving", "per mL", "per gram" (optional quantity).
+      const qty = '(?:\\d+(?:\\.\\d+)?\\s*)?';
+      const unit =
+        '(?:millilit(?:er|re)s?|ml|lit(?:er|re)s?|l|grams?|g|ounces?|oz|pounds?|lbs?)';
+      const perUnit = `(?:\\/\\s*${qty}(?:${unit}|servings?|pieces?|units?|doses?)|per\\s+${qty}${unit})\\b`;
       const denomRe = new RegExp(
-        `\\b${esc}\\s*:?\\s*${num}\\s*(?:mg\\s*)?(?:${dash}\\s*${num}\\s*)?mg\\s*\\/\\s*(?:ml|g|oz|l)\\b`,
+        `\\b${esc}\\s*:?\\s*${num}\\s*(?:mg\\s*)?(?:${dash}\\s*${num}\\s*)?mg\\s*${perUnit}`,
         'i'
       );
       if (denomRe.test(src)) return null;

@@ -1645,6 +1645,31 @@ assert(!syParsed.provenance, 'sunnyside chem html has no provenance');
         'clean CBD label kept on text with a THC concentration'
       );
     }
+    // Wider denominators / serving units are unsure too (THC and Total THC).
+    for (const bad of [
+      'THC: 10mg/gram',
+      'THC: 10mg/lb',
+      'THC: 10mg/ 1 mL',
+      'THC: 10 mg / 1mL',
+      'THC: 100mg/serving',
+      'Total THC: 10mg/gram',
+      'THC: 10mg per mL',
+      'THC: 10mg per gram',
+      'THC: 10mg per 1 mL',
+      'THC: 5–10mg/gram',
+      'Total THC: 100mg/serving',
+      'Total THC: 10 mg / 1mL',
+    ]) {
+      assert(
+        CSI.adapters.sunnyside.parseListedCannabinoid(bad, 'THC') == null,
+        `wider denominator / serving unit rejected: ${bad}`
+      );
+    }
+    // Still read: a package total followed by a count (existing asserts cover 5mg each and ranges).
+    assert(
+      CSI.adapters.sunnyside.parseListedCannabinoid('THC: 100mg 20ct', 'THC') === '100mg',
+      'mg total followed by count still read'
+    );
     // Listing card: THC concentration blank, clean CBD badge kept.
     {
       const cardDoc = miniParseHtml(

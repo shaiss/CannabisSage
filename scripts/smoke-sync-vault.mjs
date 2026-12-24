@@ -276,6 +276,8 @@ function loadVault(chrome, clock) {
   assert(sandbox.CSI.syncCrypto, 'syncCrypto loaded');
   assert(sandbox.CSI.syncVault, 'syncVault loaded');
   if (clock) sandbox.CSI.syncVault._testOnly.setNow(clock);
+  // Smoke-only: allow stubbing generateRecoveryKey for prepareSetup failure paths.
+  sandbox.CSI.syncVault._testOnly.__sc = sandbox.CSI.syncCrypto;
   return sandbox.CSI.syncVault;
 }
 
@@ -739,6 +741,63 @@ async function main() {
         recoveryConfirm: second.recoveryDisplay
       });
     }, 'completeSetup rejects already configured vault');
+  }
+
+  // -----------------------------------------------------------------------
+  // Failed prepareSetup regenerate cannot leave stale recovery display
+  // -----------------------------------------------------------------------
+  {
+    const chrome = makeChromeMock();
+    const vault = loadVault(chrome);
+    vault._testOnly.setEnabled(true);
+    const first = await vault.prepareSetup();
+    const origGenerate = vault._testOnly.__sc.generateRecoveryKey;
+    vault._testOnly.__sc.generateRecoveryKey = async function () {
+      throw new Error('forced prepare failure');
+    };
+    await assertRejects(async () => {
+      await vault.prepareSetup();
+    }, 'second prepareSetup can fail during regenerate');
+    vault._testOnly.__sc.generateRecoveryKey = origGenerate;
+    const err = await assertRejects(async () => {
+      await vault.completeSetup({
+        passphrase: PASSPHRASE,
+        recoveryKeySavedConfirmed: true,
+        recoveryConfirm: first.recoveryDisplay
+      });
+    }, 'stale recovery display cannot complete after failed prepare');
+    assert(err && err.message === 'no_pending_setup', 'pending setup cleared on failed regenerate');
+    const retry = await vault.prepareSetup();
+    const st = await vault.completeSetup({
+      passphrase: PASSPHRASE,
+      recoveryKeySavedConfirmed: true,
+      recoveryConfirm: retry.recoveryDisplay
+    });
+    assert(st.configured && st.unlocked, 'fresh prepareSetup after failure still works');
+  }
+
+  // -----------------------------------------------------------------------
+  // completeSetup rejects duplicate normalized integer slot keys
+  // -----------------------------------------------------------------------
+  {
+    const chrome = makeChromeMock();
+    const vault = loadVault(chrome);
+    vault._testOnly.setEnabled(true);
+    const prepared = await vault.prepareSetup();
+    await assertRejects(async () => {
+      await vault.completeSetup({
+        passphrase: PASSPHRASE,
+        recoveryKeySavedConfirmed: true,
+        recoveryConfirm: prepared.recoveryDisplay,
+        slotToRecordType: { '0': 'taste_profile', '00': 'other_type' }
+      });
+    }, 'duplicate normalized slots rejected at setup');
+    const ok = await vault.completeSetup({
+      passphrase: PASSPHRASE,
+      recoveryKeySavedConfirmed: true,
+      recoveryConfirm: prepared.recoveryDisplay
+    });
+    assert(ok.configured && ok.unlocked, 'default slots still complete after duplicate reject');
   }
 
   // -----------------------------------------------------------------------

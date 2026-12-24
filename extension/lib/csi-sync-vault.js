@@ -606,6 +606,9 @@
       if (pendingSetup && pendingSetup.recoveryBytes) {
         pendingSetup.recoveryBytes.fill(0);
       }
+      // Drop pending immediately so a failed regenerate cannot leave a
+      // recovery display paired with zeroed key bytes.
+      pendingSetup = null;
       const recovery = await sc.generateRecoveryKey();
       const accountId = opts.accountId || randomUuid();
       pendingSetup = {
@@ -675,9 +678,12 @@
 
         const dekWraps = [];
         const deks = {};
+        const seenSlots = new Set();
         for (let i = 0; i < slotKeys.length; i++) {
           const slot = Number(slotKeys[i]);
           if (!Number.isSafeInteger(slot) || slot < 0) throw SyncVaultError();
+          if (seenSlots.has(slot)) throw SyncVaultError();
+          seenSlots.add(slot);
           const dekRaw = global.crypto.getRandomValues(new Uint8Array(sc.KEY_BYTES));
           dekRaws.push(dekRaw);
           const dek = await global.crypto.subtle.importKey(
@@ -712,8 +718,9 @@
         };
 
         const startedLockEpoch = lockEpoch;
+        const lastTouch = nowFn();
         const nextRing = sc.createKeyRing({ idleMs: idleTimeoutMs, now: nowFn });
-        nextRing.unlock({ umk: umk, deks: deks });
+        nextRing.unlock({ umk: umk, deks: deks, lastTouch: lastTouch });
         await saveStoredVault(record);
         if (startedLockEpoch !== lockEpoch) {
           throw SyncVaultError('locked');
@@ -730,7 +737,8 @@
             deks: deks,
             umkKeyVersion: 1,
             dekKeyVersion: 1,
-            idleTimeoutMs: idleTimeoutMs
+            idleTimeoutMs: idleTimeoutMs,
+            lastTouch: lastTouch
           });
         } catch (e) {
           await clearSessionKeys();
@@ -787,8 +795,9 @@
     }
     if (startedLockEpoch !== lockEpoch) throw SyncVaultError('locked');
     const idleTimeoutMs = idleTimeoutOrDefault(stored.idle_timeout_ms);
+    const lastTouch = nowFn();
     ring = sc.createKeyRing({ idleMs: idleTimeoutMs, now: nowFn });
-    ring.unlock({ umk: umk, deks: deks });
+    ring.unlock({ umk: umk, deks: deks, lastTouch: lastTouch });
     lockedReason = null;
     meta = stored;
     await persistSessionKeys({
@@ -797,7 +806,8 @@
       deks: deks,
       umkKeyVersion: stored.umk_key_version,
       dekKeyVersion: stored.dek_key_version,
-      idleTimeoutMs: idleTimeoutMs
+      idleTimeoutMs: idleTimeoutMs,
+      lastTouch: lastTouch
     });
     return statusSnapshot();
   }
@@ -894,7 +904,8 @@
           await dropRing('manual');
           throw SyncVaultError('locked');
         }
-        ring.unlock({ umk: rotated.umk, deks: deks });
+        const lastTouch = nowFn();
+        ring.unlock({ umk: rotated.umk, deks: deks, lastTouch: lastTouch });
         lockedReason = null;
         await persistSessionKeys({
           accountId: record.account_id,
@@ -902,7 +913,8 @@
           deks: deks,
           umkKeyVersion: record.umk_key_version,
           dekKeyVersion: record.dek_key_version,
-          idleTimeoutMs: record.idle_timeout_ms
+          idleTimeoutMs: record.idle_timeout_ms,
+          lastTouch: lastTouch
         });
         return statusSnapshot();
       } finally {

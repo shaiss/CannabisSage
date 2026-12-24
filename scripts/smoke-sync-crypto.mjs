@@ -399,9 +399,9 @@ async function main() {
     });
   }, 'encryptRecord rejects inherited toJSON non-finite payload');
 
-  await assertRejects(async () => {
+  {
     let reads = 0;
-    const payload = { x: Number.POSITIVE_INFINITY };
+    const payload = { x: 1 };
     Object.defineProperty(payload, 'toJSON', {
       configurable: true,
       enumerable: false,
@@ -411,6 +411,34 @@ async function main() {
         return function () {
           return { x: null };
         };
+      }
+    });
+    await assertRejects(async () => {
+      await sc.encryptRecord({
+        dek,
+        accountId: ACCOUNT,
+        recordId: RECORD_ID,
+        dekSlot: 0,
+        keyVersion: 1,
+        recordVersion: 1,
+        recordType: 'taste_profile',
+        schemaVersion: 2,
+        payload: payload
+      });
+    }, 'encryptRecord rejects accessor-backed toJSON hook');
+    assert(reads === 0, 'accessor toJSON getter was not invoked');
+  }
+
+  await assertRejects(async () => {
+    const target = { x: 1 };
+    const payload = new Proxy(target, {
+      get: function (obj, prop, receiver) {
+        if (prop === 'toJSON') {
+          return function () {
+            return { x: null };
+          };
+        }
+        return Reflect.get(obj, prop, receiver);
       }
     });
     await sc.encryptRecord({
@@ -424,7 +452,27 @@ async function main() {
       schemaVersion: 2,
       payload: payload
     });
-  }, 'encryptRecord rejects accessor-backed toJSON hook');
+  }, 'encryptRecord rejects Proxy toJSON hook');
+
+  await assertRejects(async () => {
+    const payload = {};
+    const proxy = new Proxy(payload, {
+      getPrototypeOf: function () {
+        return proxy;
+      }
+    });
+    await sc.encryptRecord({
+      dek,
+      accountId: ACCOUNT,
+      recordId: RECORD_ID,
+      dekSlot: 0,
+      keyVersion: 1,
+      recordVersion: 1,
+      recordType: 'taste_profile',
+      schemaVersion: 2,
+      payload: proxy
+    });
+  }, 'encryptRecord rejects cyclic Proxy prototype');
 
   await assertRejects(async () => {
     await sc.encryptRecord({

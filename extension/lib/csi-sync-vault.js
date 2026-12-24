@@ -419,7 +419,9 @@
       try {
         lockGen = await readLockGen();
       } catch (e) {
-        sessionKeysSupported = false;
+        // A lock-generation read failure is not a CryptoKey probe failure.
+        // Skip this persist, but leave session support cached so a later
+        // unlock can persist again once the generation is readable.
         await clearSessionKeys();
         return false;
       }

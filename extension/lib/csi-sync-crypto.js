@@ -156,8 +156,16 @@
   }
 
   function hasToJsonHook(value) {
+    const seen = [];
     let cur = value;
+    let depth = 0;
     while (cur) {
+      if (depth > 32) return true;
+      for (let i = 0; i < seen.length; i++) {
+        if (seen[i] === cur) return true;
+      }
+      seen.push(cur);
+      depth += 1;
       let desc;
       try {
         desc = Object.getOwnPropertyDescriptor(cur, 'toJSON');
@@ -170,7 +178,21 @@
         if (typeof desc.get === 'function' || typeof desc.set === 'function') return true;
         if (typeof desc.value === 'function') return true;
       }
-      cur = Object.getPrototypeOf(cur);
+      let next;
+      try {
+        next = Object.getPrototypeOf(cur);
+      } catch (e) {
+        return true;
+      }
+      if (next === cur) return true;
+      cur = next;
+    }
+    // JSON.stringify uses Get, which a Proxy can answer differently from the
+    // descriptor scan. Observe that value only after accessors are rejected.
+    try {
+      if (typeof value.toJSON === 'function') return true;
+    } catch (e) {
+      return true;
     }
     return false;
   }

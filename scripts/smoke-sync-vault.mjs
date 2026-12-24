@@ -35,21 +35,32 @@ async function assertRejects(fn, msg) {
   return err;
 }
 
+function assertNoRawKeyMaterial(value, label) {
+  if (value == null) return;
+  if (value instanceof Uint8Array) {
+    assert(false, label + ' contains raw key bytes');
+  }
+  if (Array.isArray(value)) {
+    assert(value.length !== 32, label + ' contains raw key bytes');
+    for (let i = 0; i < value.length; i++) {
+      assertNoRawKeyMaterial(value[i], label + '[' + i + ']');
+    }
+    return;
+  }
+  if (typeof value !== 'object') return;
+  assert(!('umk' in value) && !('deks' in value), label + ' has no raw key fields');
+  const keys = Object.keys(value);
+  for (let i = 0; i < keys.length; i++) {
+    assertNoRawKeyMaterial(value[keys[i]], label + '.' + keys[i]);
+  }
+}
+
 function assertWrapsHaveNoRawKeys(record, label) {
   const wraps = []
     .concat(record && record.umk_wraps ? record.umk_wraps : [])
     .concat(record && record.dek_wraps ? record.dek_wraps : []);
   for (let i = 0; i < wraps.length; i++) {
-    const wrap = wraps[i] || {};
-    assert(!('umk' in wrap) && !('deks' in wrap), label + ' wrap has no raw key fields');
-    const keys = Object.keys(wrap);
-    for (let j = 0; j < keys.length; j++) {
-      const v = wrap[keys[j]];
-      assert(
-        !(v instanceof Uint8Array) && !(Array.isArray(v) && v.length === 32),
-        label + ' wrap has no raw key bytes'
-      );
-    }
+    assertNoRawKeyMaterial(wraps[i] || {}, label + ' wrap');
   }
 }
 
@@ -641,10 +652,8 @@ async function main() {
     const st = await restarted.status();
     assert(st.unlocked === false, 'dropped session keys do not restore');
     assert(
-      chrome.storage.session._store[vault.SESSION_KEY] == null ||
-        chrome.storage.session._store[vault.SESSION_KEY].dropped === true ||
-        !chrome.storage.session._store[vault.SESSION_KEY].umk,
-      'unusable session payload not treated as unlocked keys'
+      chrome.storage.session._store[vault.SESSION_KEY] == null,
+      'unusable session payload removed after restart'
     );
   }
 
@@ -669,6 +678,15 @@ async function main() {
     chrome.storage.local._store.csi_sync_vault_lock_gen = 0;
     const again = await vault.unlockWithPassphrase(NEW_PASS);
     assert(again.unlocked === true, 'rotated passphrase works after lock generation fallback');
+    assert(
+      chrome.storage.session._store[vault.SESSION_KEY] &&
+        chrome.storage.session._store[vault.SESSION_KEY].umk,
+      'session persistence resumes after lock generation is readable'
+    );
+    const restarted = loadVault(chrome);
+    restarted._testOnly.setEnabled(true);
+    const restored = await restarted.status();
+    assert(restored.unlocked === true, 'session restore works after lock generation recovers');
   }
 
   // -----------------------------------------------------------------------

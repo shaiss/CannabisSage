@@ -448,13 +448,27 @@ async function main() {
       await sc.unwrapUmkWithPassphrase(bad, PASSPHRASE);
     }, 'iterations mismatch in AAD');
 
-    await assertRejects(async () => {
-      const bad = {
-        ...passWrap,
-        kdf_params: { ...passWrap.kdf_params, iterations: sc.PBKDF2_MAX_ITERATIONS + 1 }
+    {
+      const subtle = webcrypto.subtle;
+      const origDeriveBits = subtle.deriveBits.bind(subtle);
+      let deriveCalls = 0;
+      subtle.deriveBits = function () {
+        deriveCalls += 1;
+        return origDeriveBits.apply(this, arguments);
       };
-      await sc.unwrapUmkWithPassphrase(bad, PASSPHRASE);
-    }, 'iterations above cap rejected before KDF');
+      try {
+        await assertRejects(async () => {
+          const bad = {
+            ...passWrap,
+            kdf_params: { ...passWrap.kdf_params, iterations: sc.PBKDF2_MAX_ITERATIONS + 1 }
+          };
+          await sc.unwrapUmkWithPassphrase(bad, PASSPHRASE);
+        }, 'iterations above cap rejected before KDF');
+        assert(deriveCalls === 0, 'over-cap reject must not invoke PBKDF2');
+      } finally {
+        subtle.deriveBits = origDeriveBits;
+      }
+    }
 
     await assertRejects(async () => {
       const otherSalt = Buffer.from(webcrypto.getRandomValues(new Uint8Array(16)))
@@ -776,6 +790,18 @@ async function main() {
     const newDek = await sc.unwrapDek(rotated.dekWraps[0], rotated.umk);
     const still2 = await sc.decryptRecord(oldRow, newDek, { slotToRecordType });
     assert(still2.payload.rotated === false, 'same dek decrypts old rows');
+
+    await assertRejects(async () => {
+      await sc.routineRotateUmk({
+        accountId: ACCOUNT,
+        newKeyVersion: 4,
+        currentUmk: umk,
+        umkWraps: [
+          { wrapKind: 'passphrase', passphrase: PASSPHRASE, wrapId: WRAP_ID }
+        ],
+        dekWraps: [dekWrap, dekWrap]
+      });
+    }, 'routine rotation rejects duplicate dek slots');
   }
 
   // -------------------------------------------------------------------------
@@ -838,6 +864,18 @@ async function main() {
       );
     }, 'old ciphertext fails under new versions');
 
+    const otherAccount = '44444444-4444-4444-8444-444444444444';
+    const otherSlotRow = await sc.encryptRecord({
+      dek: oldDek,
+      accountId: ACCOUNT,
+      recordId: RECORD_ID,
+      dekSlot: 1,
+      keyVersion: 1,
+      recordVersion: 3,
+      recordType: 'taste_profile',
+      schemaVersion: 2,
+      payload: { secret: 'slot1' }
+    });
     await assertRejects(async () => {
       await sc.compromiseRotate({
         accountId: ACCOUNT,
@@ -850,11 +888,40 @@ async function main() {
         slots: [
           {
             dekSlot: 0,
-            records: [{ row: { ...oldRow, dek_slot: 1 }, dek: oldDek }]
+            records: [{ row: otherSlotRow, dek: oldDek }]
           }
         ]
       });
-    }, 'compromise rotation rejects dek_slot mismatch');
+    }, 'compromise rotation rejects authentic row from another slot');
+
+    const otherAccountRow = await sc.encryptRecord({
+      dek: oldDek,
+      accountId: otherAccount,
+      recordId: RECORD_ID,
+      dekSlot: 0,
+      keyVersion: 1,
+      recordVersion: 3,
+      recordType: 'taste_profile',
+      schemaVersion: 2,
+      payload: { secret: 'other-account' }
+    });
+    await assertRejects(async () => {
+      await sc.compromiseRotate({
+        accountId: ACCOUNT,
+        newUmkKeyVersion: 6,
+        newDekKeyVersion: 3,
+        umkWraps: [
+          { wrapKind: 'passphrase', passphrase: PASSPHRASE, wrapId: WRAP_ID }
+        ],
+        slotToRecordType,
+        slots: [
+          {
+            dekSlot: 0,
+            records: [{ row: otherAccountRow, dek: oldDek }]
+          }
+        ]
+      });
+    }, 'compromise rotation rejects authentic row from another account');
 
     await assertRejects(async () => {
       await sc.compromiseRotate({
@@ -866,21 +933,11 @@ async function main() {
         ],
         slotToRecordType,
         slots: [
-          {
-            dekSlot: 0,
-            records: [
-              {
-                row: {
-                  ...oldRow,
-                  account_id: '44444444-4444-4444-8444-444444444444'
-                },
-                dek: oldDek
-              }
-            ]
-          }
+          { dekSlot: 0, records: [{ row: oldRow, dek: oldDek }] },
+          { dek_slot: 0, records: [] }
         ]
       });
-    }, 'compromise rotation rejects account_id mismatch');
+    }, 'compromise rotation rejects duplicate slots');
   }
 
   // -------------------------------------------------------------------------
@@ -957,7 +1014,7 @@ async function main() {
     }
     // eval as word — already checked substring; also avoid Function(
     assert(!/\beval\b/.test(src), 'no eval identifier');
-    assert(!/Math\s*\[\s*['"]random['"]\s*\]/.test(src), 'no computed Math.random access');
+    assert(!/Math\s*\[\s*['"`]random['"`]\s*\]/.test(src), 'no computed Math.random access');
 
     const manifest = fs.readFileSync(path.join(ext, 'manifest.json'), 'utf8');
     const background = fs.readFileSync(path.join(ext, 'background.js'), 'utf8');

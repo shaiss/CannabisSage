@@ -872,6 +872,7 @@
       const dekWraps = [];
       const deks = opts.deks || opts.dekWraps || [];
       const currentUmk = opts.currentUmk || opts.umk;
+      const seenSlots = Object.create(null);
       for (let i = 0; i < deks.length; i++) {
         const d = deks[i];
         let dekRaw;
@@ -891,6 +892,9 @@
         } else {
           throw SyncCryptoError();
         }
+        assertNonNegInt(dekSlot);
+        if (seenSlots[dekSlot]) throw SyncCryptoError();
+        seenSlots[dekSlot] = true;
         dekWraps.push(
           await wrapDek({
             dekRaw: dekRaw,
@@ -959,11 +963,14 @@
       const recordsOut = [];
       const slots = opts.slots || [];
       const newDeks = {};
+      const seenSlots = Object.create(null);
 
       for (let i = 0; i < slots.length; i++) {
         const slot = slots[i];
         const dekSlot = slot.dekSlot != null ? slot.dekSlot : slot.dek_slot;
         assertNonNegInt(dekSlot);
+        if (seenSlots[dekSlot]) throw SyncCryptoError();
+        seenSlots[dekSlot] = true;
         const dekRaw = randomBytes(KEY_BYTES);
         opened.push(dekRaw);
         const dek = await importAesGcmKey(dekRaw, false);

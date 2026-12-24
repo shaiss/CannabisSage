@@ -84,7 +84,7 @@ function makeChromeMock(opts) {
   const localStore = opts.localStore || {};
   const sessionStore = opts.sessionStore || {};
   const syncStore = opts.syncStore || {};
-  const sessionMode = opts.sessionMode || 'support'; // support | fail-set | drop-key
+  const sessionMode = opts.sessionMode || 'support'; // support | fail-set | drop-key | fail-remove
 
   function areaGet(store) {
     return function (keys, cb) {
@@ -118,6 +118,15 @@ function makeChromeMock(opts) {
       ) {
         throw new Error('session set failed after probe');
       }
+      if (
+        name === 'session' &&
+        sessionMode === 'fail-remove' &&
+        Object.prototype.hasOwnProperty.call(obj, 'csi_sync_vault_session') &&
+        store.csi_sync_vault_session &&
+        store.csi_sync_vault_session.umk
+      ) {
+        throw new Error('session overwrite failed');
+      }
       if (name === 'session' && sessionMode === 'drop-key') {
         const keys = Object.keys(obj);
         for (let i = 0; i < keys.length; i++) {
@@ -140,9 +149,17 @@ function makeChromeMock(opts) {
     };
   }
 
-  function areaRemove(store) {
+  function areaRemove(store, name) {
     return function (keys, cb) {
-      (Array.isArray(keys) ? keys : [keys]).forEach(function (k) {
+      const list = Array.isArray(keys) ? keys : [keys];
+      if (name === 'session' && sessionMode === 'fail-remove') {
+        for (let i = 0; i < list.length; i++) {
+          if (list[i] === 'csi_sync_vault_session') {
+            throw new Error('session remove failed');
+          }
+        }
+      }
+      list.forEach(function (k) {
         delete store[k];
       });
       cb && cb();
@@ -163,19 +180,19 @@ function makeChromeMock(opts) {
       local: {
         get: areaGet(localStore),
         set: areaSet(localStore, 'local'),
-        remove: areaRemove(localStore),
+        remove: areaRemove(localStore, 'local'),
         _store: localStore
       },
       session: {
         get: areaGet(sessionStore),
         set: areaSet(sessionStore, 'session'),
-        remove: areaRemove(sessionStore),
+        remove: areaRemove(sessionStore, 'session'),
         _store: sessionStore
       },
       sync: {
         get: areaGet(syncStore),
         set: areaSet(syncStore, 'sync'),
-        remove: areaRemove(syncStore),
+        remove: areaRemove(syncStore, 'sync'),
         _store: syncStore
       }
     }
@@ -486,6 +503,83 @@ async function main() {
     restarted._testOnly.setEnabled(true);
     const st = await restarted.status();
     assert(st.unlocked === true, 'session restore unlocks after restart');
+  }
+
+  // -----------------------------------------------------------------------
+  // Session restore requires matching key versions and lock generation
+  // -----------------------------------------------------------------------
+  {
+    const chrome = makeChromeMock({ sessionMode: 'support' });
+    const vault = loadVault(chrome);
+    await setupUnlocked(vault);
+    const session = chrome.storage.session._store[vault.SESSION_KEY];
+    assert(session && session.umk_key_version === 1, 'session stores umk version');
+    session.umk_key_version = 99;
+    const restarted = loadVault(chrome);
+    restarted._testOnly.setEnabled(true);
+    const st = await restarted.status();
+    assert(st.unlocked === false, 'mismatched key version does not restore');
+  }
+
+  // -----------------------------------------------------------------------
+  // Passphrase change after worker restart restores the session first
+  // -----------------------------------------------------------------------
+  {
+    const chrome = makeChromeMock({ sessionMode: 'support' });
+    const vault = loadVault(chrome);
+    const prepared = await setupUnlocked(vault);
+    const restarted = loadVault(chrome);
+    restarted._testOnly.setEnabled(true);
+    const NEW_PASS = 'restart change horse battery!!';
+    const st = await restarted.changePassphrase({
+      newPassphrase: NEW_PASS,
+      recoveryKey: prepared.recoveryDisplay
+    });
+    assert(st.unlocked === true, 'passphrase change restores session after restart');
+    await restarted.lock();
+    const unlocked = await restarted.unlockWithPassphrase(NEW_PASS);
+    assert(unlocked.unlocked === true, 'new passphrase works after restart change');
+  }
+
+  // -----------------------------------------------------------------------
+  // Session restore preserves the original idle deadline
+  // -----------------------------------------------------------------------
+  {
+    let t = 8_000_000;
+    const chrome = makeChromeMock({ sessionMode: 'support' });
+    const vault = loadVault(chrome, function () {
+      return t;
+    });
+    await setupUnlocked(vault);
+    t += vault.DEFAULT_IDLE_LOCK_MS - 50;
+    const restarted = loadVault(chrome, function () {
+      return t;
+    });
+    restarted._testOnly.setEnabled(true);
+    let st = await restarted.status();
+    assert(st.unlocked === true, 'restore near idle deadline stays unlocked');
+    t += 51;
+    st = await restarted.status();
+    assert(st.unlocked === false, 'restored session expires at original idle deadline');
+    assert(st.lockedReason === 'idle', 'restored idle reason');
+  }
+
+  // -----------------------------------------------------------------------
+  // Failed session clear cannot undo a manual lock
+  // -----------------------------------------------------------------------
+  {
+    const chrome = makeChromeMock({ sessionMode: 'fail-remove' });
+    const vault = loadVault(chrome);
+    await setupUnlocked(vault);
+    assert(chrome.storage.session._store[vault.SESSION_KEY], 'session present before lock');
+    await vault.lock();
+    let st = await vault.status();
+    assert(st.unlocked === false, 'lock stays locked if session remove fails');
+    assert(st.lockedReason === 'manual', 'manual reason after failed session clear');
+    const restarted = loadVault(chrome);
+    restarted._testOnly.setEnabled(true);
+    st = await restarted.status();
+    assert(st.unlocked === false, 'restart does not restore after failed session clear');
   }
 
   // -----------------------------------------------------------------------

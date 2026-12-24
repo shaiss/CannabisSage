@@ -1222,6 +1222,20 @@ async function main() {
     // onLock does not fire again while already locked
     ring.lock();
     assert(lockCount === 2, 'onLock once per unlock session');
+
+    t = 2_000_000;
+    ring.unlock({ umk, deks: { 0: dek }, lastTouch: t - 400 });
+    assert(!ring.isLocked(), 'restore keeps prior lastTouch');
+    t += 599;
+    assert(!ring.isLocked(), 'restored idle window still open');
+    t += 2;
+    assert(ring.isLocked(), 'restored idle window expires from original lastTouch');
+    await assertRejects(async () => {
+      ring.unlock({ umk, deks: { 0: dek }, lastTouch: t + 1 });
+    }, 'future lastTouch rejected');
+    await assertRejects(async () => {
+      ring.unlock({ umk, deks: { 0: dek }, lastTouch: Infinity });
+    }, 'non-finite lastTouch rejected');
   }
 
   // -------------------------------------------------------------------------

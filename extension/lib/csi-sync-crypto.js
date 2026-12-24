@@ -1166,11 +1166,24 @@
         if (!isCryptoKey(incoming[keys[i]])) throw SyncCryptoError();
         nextDeks[slot] = incoming[keys[i]];
       }
+      // Optional lastTouch restores a prior idle window (session restore).
+      // Omit it for a fresh unlock, which starts idle from now.
+      let nextTouch = nowFn();
+      if (state.lastTouch != null) {
+        if (
+          typeof state.lastTouch !== 'number' ||
+          !Number.isFinite(state.lastTouch) ||
+          state.lastTouch > nextTouch
+        ) {
+          throw SyncCryptoError();
+        }
+        nextTouch = state.lastTouch;
+      }
       umk = state.umk;
       deks = nextDeks;
       locked = false;
       lockEventFired = false;
-      lastTouch = nowFn();
+      lastTouch = nextTouch;
     }
 
     function getUmk() {

@@ -18,6 +18,7 @@
 
   const STORAGE_KEY = 'csi_sync_vault';
   const SESSION_KEY = 'csi_sync_vault_session';
+  const LOCK_GEN_KEY = 'csi_sync_vault_lock_gen';
   const DEFAULT_IDLE_LOCK_MS = sc.DEFAULT_IDLE_LOCK_MS;
   const FORMAT_VERSION = 1;
 
@@ -345,13 +346,57 @@
     return sessionKeysSupported;
   }
 
+  async function readLockGen() {
+    const local = storageArea('local');
+    if (!local) throw SyncVaultError();
+    const result = await storageGet(local, LOCK_GEN_KEY);
+    const n = result[LOCK_GEN_KEY];
+    if (n == null) return 0;
+    if (!Number.isSafeInteger(n) || n < 0) throw SyncVaultError();
+    return n;
+  }
+
+  async function bumpLockGen() {
+    const next = (await readLockGen()) + 1;
+    if (!Number.isSafeInteger(next) || next < 1) throw SyncVaultError();
+    const local = storageArea('local');
+    if (!local) throw SyncVaultError();
+    const payload = {};
+    payload[LOCK_GEN_KEY] = next;
+    await storageSet(local, payload);
+    return next;
+  }
+
+  async function sessionPayloadPresent() {
+    const session = storageArea('session');
+    if (!session) return false;
+    const got = await storageGet(session, SESSION_KEY);
+    const stored = got[SESSION_KEY];
+    if (stored == null) return false;
+    if (stored && typeof stored === 'object' && stored.locked === true && !stored.umk) {
+      return false;
+    }
+    return true;
+  }
+
   async function clearSessionKeys() {
     const session = storageArea('session');
-    if (!session) return;
+    if (!session) return true;
     try {
       await storageRemove(session, SESSION_KEY);
     } catch (e) {
-      /* ignore */
+      try {
+        const tomb = {};
+        tomb[SESSION_KEY] = { locked: true };
+        await storageSet(session, tomb);
+      } catch (e2) {
+        /* fall through to presence check */
+      }
+    }
+    try {
+      return !(await sessionPayloadPresent());
+    } catch (e) {
+      return false;
     }
   }
 
@@ -367,6 +412,7 @@
       return false;
     }
     const session = storageArea('session');
+    const lockGen = await readLockGen();
     const payload = {};
     payload[SESSION_KEY] = {
       account_id: state.accountId,
@@ -375,7 +421,8 @@
       umk_key_version: state.umkKeyVersion,
       dek_key_version: state.dekKeyVersion,
       idle_timeout_ms: state.idleTimeoutMs,
-      last_touch: nowFn()
+      last_touch: state.lastTouch != null ? state.lastTouch : nowFn(),
+      lock_gen: lockGen
     };
     try {
       await storageSet(session, payload);
@@ -417,11 +464,34 @@
       lockedReason = meta ? 'locked' : 'never_configured';
       return false;
     }
+    let lockGen;
+    try {
+      lockGen = await readLockGen();
+    } catch (e) {
+      await clearSessionKeys();
+      lockedReason = 'locked';
+      return false;
+    }
+    if (
+      !Number.isSafeInteger(stored.lock_gen) ||
+      stored.lock_gen !== lockGen ||
+      !Number.isSafeInteger(stored.umk_key_version) ||
+      stored.umk_key_version !== meta.umk_key_version ||
+      !Number.isSafeInteger(stored.dek_key_version) ||
+      stored.dek_key_version !== meta.dek_key_version
+    ) {
+      await clearSessionKeys();
+      lockedReason = 'locked';
+      return false;
+    }
     const idleMs =
       stored.idle_timeout_ms != null ? stored.idle_timeout_ms : DEFAULT_IDLE_LOCK_MS;
+    const now = nowFn();
     if (
       typeof stored.last_touch !== 'number' ||
-      nowFn() - stored.last_touch >= idleMs
+      !Number.isFinite(stored.last_touch) ||
+      stored.last_touch > now ||
+      now - stored.last_touch >= idleMs
     ) {
       await clearSessionKeys();
       lockedReason = 'idle';
@@ -440,7 +510,13 @@
     }
     try {
       ring = sc.createKeyRing({ idleMs: idleMs, now: nowFn });
-      ring.unlock({ umk: stored.umk, deks: deks });
+      ring.unlock({ umk: stored.umk, deks: deks, lastTouch: stored.last_touch });
+      if (ring.isLocked()) {
+        ring = null;
+        await clearSessionKeys();
+        lockedReason = 'idle';
+        return false;
+      }
       lockedReason = null;
       return true;
     } catch (e) {
@@ -463,7 +539,17 @@
     }
     ring = null;
     lockedReason = reason || 'locked';
-    await clearSessionKeys();
+    // Bump the durable generation before clearing session keys so a failed
+    // remove cannot restore leftover keys on the next status call.
+    let bumped = false;
+    try {
+      await bumpLockGen();
+      bumped = true;
+    } catch (e) {
+      /* clear is the remaining backstop */
+    }
+    const cleared = await clearSessionKeys();
+    if (!bumped && !cleared) throw SyncVaultError();
   }
 
   function statusSnapshot() {
@@ -709,10 +795,10 @@
     return enqueueOp(async function () {
       assertEnabled();
       opts = opts || {};
-      await tryRestoreFromSession();
-      if (!ring || ring.isLocked()) throw SyncVaultError('locked');
       const stored = await ensureMetaLoaded();
       if (!stored) throw SyncVaultError('not_configured');
+      await tryRestoreFromSession();
+      if (!ring || ring.isLocked()) throw SyncVaultError('locked');
       const newPassphrase = sc.assertPassphrase(opts.newPassphrase);
       if (opts.recoveryKey == null) throw SyncVaultError('recovery_required');
 
@@ -818,13 +904,25 @@
       await ensureMetaLoaded();
       if (!ring || (ring && ring.isLocked())) {
         if (ring && ring.isLocked()) {
-          await dropRing('idle');
-        } else {
+          try {
+            await dropRing('idle');
+          } catch (e) {
+            ring = null;
+            lockedReason = 'idle';
+          }
+        } else if (lockedReason !== 'manual' && lockedReason !== 'idle') {
+          // An explicit lock in this worker must not be undone by leftover
+          // session keys if session removal failed.
           await tryRestoreFromSession();
         }
       }
       if (ring && ring.isLocked()) {
-        await dropRing('idle');
+        try {
+          await dropRing('idle');
+        } catch (e) {
+          ring = null;
+          lockedReason = 'idle';
+        }
       }
       return statusSnapshot();
     });
@@ -980,6 +1078,7 @@
     ENABLED: SYNC_VAULT_ENABLED,
     STORAGE_KEY: STORAGE_KEY,
     SESSION_KEY: SESSION_KEY,
+    LOCK_GEN_KEY: LOCK_GEN_KEY,
     DEFAULT_IDLE_LOCK_MS: DEFAULT_IDLE_LOCK_MS,
     isEnabled: isEnabled,
     status: status,

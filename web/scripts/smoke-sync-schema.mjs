@@ -24,16 +24,93 @@ function assertAscii(label, text) {
   }
 }
 
-/** Strip SQL line (-- ...) and block comments before DDL/policy parsing. */
+/**
+ * Strip SQL line (-- ...) and nested block comments before DDL/policy
+ * parsing. Comments become spaces so leftover text inside an outer
+ * PostgreSQL comment cannot reach table or policy checks.
+ */
 function stripSqlComments(sql) {
-  const withoutBlocks = sql.replace(/\/\*[\s\S]*?\*\//g, '');
-  return withoutBlocks
-    .split('\n')
-    .map((line) => {
-      const idx = line.indexOf('--');
-      return idx === -1 ? line : line.slice(0, idx);
-    })
-    .join('\n');
+  let out = '';
+  let i = 0;
+  let inLine = false;
+  let blockDepth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  while (i < sql.length) {
+    const c = sql[i];
+    const n = sql[i + 1];
+    if (inLine) {
+      if (c === '\n') {
+        inLine = false;
+        out += '\n';
+      } else {
+        out += ' ';
+      }
+      i++;
+      continue;
+    }
+    if (blockDepth > 0) {
+      if (c === '/' && n === '*') {
+        blockDepth++;
+        out += '  ';
+        i += 2;
+        continue;
+      }
+      if (c === '*' && n === '/') {
+        blockDepth--;
+        out += '  ';
+        i += 2;
+        continue;
+      }
+      out += c === '\n' ? '\n' : ' ';
+      i++;
+      continue;
+    }
+    if (inSingle) {
+      out += c;
+      if (c === "'" && n === "'") {
+        out += n;
+        i += 2;
+        continue;
+      }
+      if (c === "'") inSingle = false;
+      i++;
+      continue;
+    }
+    if (inDouble) {
+      out += c;
+      if (c === '"') inDouble = false;
+      i++;
+      continue;
+    }
+    if (c === '-' && n === '-') {
+      inLine = true;
+      out += '  ';
+      i += 2;
+      continue;
+    }
+    if (c === '/' && n === '*') {
+      blockDepth = 1;
+      out += '  ';
+      i += 2;
+      continue;
+    }
+    if (c === "'") {
+      inSingle = true;
+      out += c;
+      i++;
+      continue;
+    }
+    if (c === '"') {
+      inDouble = true;
+      out += c;
+      i++;
+      continue;
+    }
+    out += c;
+    i++;
+  }
+  return out;
 }
 
 function tableBlock(sql, table) {

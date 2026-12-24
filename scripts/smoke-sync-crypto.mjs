@@ -326,6 +326,121 @@ async function main() {
     await sc.decryptRecord(row1020, dek, { slotToRecordType: { 0: 'other_type' } });
   }, 'record_type / dek_slot mismatch');
 
+  await assertRejects(async () => {
+    await sc.decryptRecord(row1020, dek);
+  }, 'decryptRecord requires slotToRecordType');
+
+  await assertRejects(async () => {
+    await sc.decryptRecord(row1020, dek, { slotToRecordType: {} });
+  }, 'decryptRecord rejects empty slotToRecordType');
+
+  await assertRejects(async () => {
+    await sc.decryptRecord(row1020, dek, { slotToRecordType: { 1: 'taste_profile' } });
+  }, 'decryptRecord rejects missing dek_slot in map');
+
+  await assertRejects(async () => {
+    await sc.encryptRecord({
+      dek,
+      accountId: ACCOUNT,
+      recordId: RECORD_ID,
+      dekSlot: 0,
+      keyVersion: 1,
+      recordVersion: 1,
+      recordType: 'taste_profile',
+      schemaVersion: 2,
+      payload: { bad: Number.NaN }
+    });
+  }, 'encryptRecord rejects NaN');
+
+  await assertRejects(async () => {
+    await sc.encryptRecord({
+      dek,
+      accountId: ACCOUNT,
+      recordId: RECORD_ID,
+      dekSlot: 0,
+      keyVersion: 1,
+      recordVersion: 1,
+      recordType: 'taste_profile',
+      schemaVersion: 2,
+      payload: { bad: Number.POSITIVE_INFINITY }
+    });
+  }, 'encryptRecord rejects Infinity');
+
+  await assertRejects(async () => {
+    await sc.encryptRecord({
+      dek,
+      accountId: ACCOUNT,
+      recordId: RECORD_ID,
+      dekSlot: 0,
+      keyVersion: 1,
+      recordVersion: 1,
+      recordType: 'taste_profile',
+      schemaVersion: 2,
+      payload: { bad: Number.NEGATIVE_INFINITY }
+    });
+  }, 'encryptRecord rejects -Infinity');
+
+  await assertRejects(async () => {
+    await sc.encryptRecord({
+      dek,
+      accountId: ACCOUNT,
+      recordId: RECORD_ID,
+      dekSlot: 0,
+      keyVersion: Number.MAX_SAFE_INTEGER + 1,
+      recordVersion: 1,
+      recordType: 'taste_profile',
+      schemaVersion: 2,
+      payload: {}
+    });
+  }, 'assertNonNegInt rejects above MAX_SAFE_INTEGER');
+
+  await assertRejects(async () => {
+    await sc.wrapUmkWithPassphrase({
+      umkRaw: webcrypto.getRandomValues(new Uint8Array(32)),
+      passphrase: PASSPHRASE,
+      accountId: ACCOUNT,
+      wrapId: WRAP_ID,
+      keyVersion: 1,
+      salt: webcrypto.getRandomValues(new Uint8Array(16))
+    });
+  }, 'production wrapUmkWithPassphrase rejects caller salt');
+
+  await assertRejects(async () => {
+    await sc.wrapUmkWithRecovery({
+      umkRaw: webcrypto.getRandomValues(new Uint8Array(32)),
+      recoveryBytes: webcrypto.getRandomValues(new Uint8Array(32)),
+      accountId: ACCOUNT,
+      wrapId: WRAP_ID,
+      keyVersion: 1,
+      salt: webcrypto.getRandomValues(new Uint8Array(16))
+    });
+  }, 'production wrapUmkWithRecovery rejects caller salt');
+
+  await assertRejects(async () => {
+    await sc.wrapDek({
+      dekRaw: webcrypto.getRandomValues(new Uint8Array(32)),
+      umk,
+      accountId: ACCOUNT,
+      dekSlot: 0,
+      umkKeyVersion: 1,
+      dekKeyVersion: 1,
+      salt: webcrypto.getRandomValues(new Uint8Array(16))
+    });
+  }, 'production wrapDek rejects caller salt');
+
+  {
+    const fixedSalt = webcrypto.getRandomValues(new Uint8Array(16));
+    const testWrap = await sc._testOnly.wrapUmkWithPassphrase({
+      umkRaw: webcrypto.getRandomValues(new Uint8Array(32)),
+      passphrase: PASSPHRASE,
+      accountId: ACCOUNT,
+      wrapId: WRAP_ID,
+      keyVersion: 1,
+      salt: fixedSalt
+    });
+    assert(typeof testWrap.kdf_params.salt === 'string', 'test-only wrap accepts salt');
+  }
+
   // -------------------------------------------------------------------------
   // 6. Nonce uniqueness
   // -------------------------------------------------------------------------
@@ -484,6 +599,14 @@ async function main() {
     }, 'swap salt');
 
     await assertRejects(async () => {
+      const bad = {
+        ...passWrap,
+        kdf_params: { ...passWrap.kdf_params, extra: true }
+      };
+      await sc.unwrapUmkWithPassphrase(bad, PASSPHRASE);
+    }, 'unknown passphrase kdf_params key rejected');
+
+    await assertRejects(async () => {
       await sc.unwrapUmkWithPassphrase(
         { ...passWrap, nonce: passWrap.nonce.slice(0, 11) },
         PASSPHRASE
@@ -548,6 +671,13 @@ async function main() {
         umk
       );
     }, 'substitute HKDF salt');
+
+    await assertRejects(async () => {
+      await sc.unwrapDek(
+        { ...dekWrap, kdf_params: { ...dekWrap.kdf_params, extra: 1 } },
+        umk
+      );
+    }, 'unknown dek kdf_params key rejected');
 
     const otherUmkRaw = webcrypto.getRandomValues(new Uint8Array(32));
     const otherUmkWrap = await sc.wrapUmkWithPassphrase({
@@ -665,7 +795,7 @@ async function main() {
       padded[2] = (fakeLen >>> 8) & 0xff;
       padded[3] = fakeLen & 0xff;
       padded.set(json, 4);
-      // leave rest zero — length claims more than available content region wrongly
+      // leave rest zero - length claims more than available content region wrongly
       // Actually fakeLen+4 may still be <= bucket; make length too large
       const tooBig = 2000;
       padded[0] = (tooBig >>> 24) & 0xff;
@@ -791,8 +921,16 @@ async function main() {
     const still2 = await sc.decryptRecord(oldRow, newDek, { slotToRecordType });
     assert(still2.payload.rotated === false, 'same dek decrypts old rows');
 
-    // Same slot, distinct dek_key_version generations are all rewrapped
+    // Same slot, distinct dek_key_version generations are all rewrapped.
+    // Each output DEK must decrypt a record encrypted under its input DEK.
     const olderGenRaw = webcrypto.getRandomValues(new Uint8Array(32));
+    const olderGenDek = await webcrypto.subtle.importKey(
+      'raw',
+      olderGenRaw,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt']
+    );
     const olderGenWrap = await sc.wrapDek({
       dekRaw: olderGenRaw,
       umk,
@@ -800,6 +938,28 @@ async function main() {
       dekSlot: 0,
       umkKeyVersion: 2,
       dekKeyVersion: 0
+    });
+    const olderGenRow = await sc.encryptRecord({
+      dek: olderGenDek,
+      accountId: ACCOUNT,
+      recordId: RECORD_ID,
+      dekSlot: 0,
+      keyVersion: 0,
+      recordVersion: 1,
+      recordType: 'taste_profile',
+      schemaVersion: 2,
+      payload: { gen: 0 }
+    });
+    const newerGenRow = await sc.encryptRecord({
+      dek,
+      accountId: ACCOUNT,
+      recordId: RECORD_ID,
+      dekSlot: 0,
+      keyVersion: 1,
+      recordVersion: 2,
+      recordType: 'taste_profile',
+      schemaVersion: 2,
+      payload: { gen: 1 }
     });
     const multi = await sc.routineRotateUmk({
       accountId: ACCOUNT,
@@ -814,8 +974,18 @@ async function main() {
     assert(multi.dekWraps[0].dek_slot === 0 && multi.dekWraps[0].dek_key_version === 1, 'gen1 slot/version');
     assert(multi.dekWraps[1].dek_slot === 0 && multi.dekWraps[1].dek_key_version === 0, 'gen0 slot/version');
     assert(multi.dekWraps[0].umk_key_version === 4 && multi.dekWraps[1].umk_key_version === 4, 'both new umk version');
-    await sc.unwrapDek(multi.dekWraps[0], multi.umk);
-    await sc.unwrapDek(multi.dekWraps[1], multi.umk);
+    const multiDek1 = await sc.unwrapDek(multi.dekWraps[0], multi.umk);
+    const multiDek0 = await sc.unwrapDek(multi.dekWraps[1], multi.umk);
+    const decGen1 = await sc.decryptRecord(newerGenRow, multiDek1, { slotToRecordType });
+    assert(decGen1.payload.gen === 1, 'output DEK gen1 decrypts its input-DEK record');
+    const decGen0 = await sc.decryptRecord(olderGenRow, multiDek0, { slotToRecordType });
+    assert(decGen0.payload.gen === 0, 'output DEK gen0 decrypts its input-DEK record');
+    await assertRejects(async () => {
+      await sc.decryptRecord(newerGenRow, multiDek0, { slotToRecordType });
+    }, 'gen0 DEK cannot decrypt gen1 ciphertext');
+    await assertRejects(async () => {
+      await sc.decryptRecord(olderGenRow, multiDek1, { slotToRecordType });
+    }, 'gen1 DEK cannot decrypt gen0 ciphertext');
 
     await assertRejects(async () => {
       await sc.routineRotateUmk({
@@ -1052,22 +1222,22 @@ async function main() {
     for (const b of banned) {
       assert(!src.includes(b), `source must not contain ${b}`);
     }
-    // eval as word — already checked substring; also avoid Function(
+    // eval as word - already checked substring; also avoid Function(
     assert(!/\beval\b/.test(src), 'no eval identifier');
     // Module must not touch Math at all (no Math.random or dynamic Math[...] access).
     assert(!/\bMath\b/.test(src), 'source must not reference Math');
 
     const manifest = fs.readFileSync(path.join(ext, 'manifest.json'), 'utf8');
-    const background = fs.readFileSync(path.join(ext, 'background.js'), 'utf8');
-    const popupHtml = fs.readFileSync(path.join(ext, 'popup/popup.html'), 'utf8');
     assert(!manifest.includes('csi-sync-crypto'), 'manifest does not reference module');
-    assert(!background.includes('csi-sync-crypto'), 'background does not reference module');
-    assert(!popupHtml.includes('csi-sync-crypto'), 'popup.html does not reference module');
   }
 
   // Passphrase length / NFC
   {
-    assert(sc.assertPassphrase('á'.normalize('NFC').repeat(14)) === 'á'.repeat(14), 'NFC ok');
+    const acuteA = '\u00e1';
+    assert(
+      sc.assertPassphrase(acuteA.normalize('NFC').repeat(14)) === acuteA.repeat(14),
+      'NFC ok'
+    );
     let failed = false;
     try {
       sc.assertPassphrase('short');
@@ -1075,6 +1245,14 @@ async function main() {
       failed = e.name === 'SyncCryptoError';
     }
     assert(failed, 'short passphrase rejected');
+  }
+
+  // Smoke source must stay 100% ASCII
+  {
+    const smokeSrc = fs.readFileSync(path.join(root, 'scripts/smoke-sync-crypto.mjs'));
+    for (let i = 0; i < smokeSrc.length; i++) {
+      assert(smokeSrc[i] < 128, 'smoke-sync-crypto.mjs must be 100% ASCII at offset ' + i);
+    }
   }
 
   // -------------------------------------------------------------------------

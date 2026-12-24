@@ -69,8 +69,17 @@ function parenExprAfter(text, keyword) {
   return '';
 }
 
-const TENANT_PRED =
-  /account_id\s*=\s*NULLIF\s*\(\s*current_setting\s*\(\s*'app\.account_id'\s*,\s*true\s*\)\s*,\s*''\s*\)\s*::\s*uuid/i;
+function normalizeSqlExpr(expr) {
+  return expr.replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+const TENANT_EXPR = normalizeSqlExpr(
+  "account_id = NULLIF(current_setting('app.account_id', true), '')::uuid"
+);
+
+function isExactTenantExpr(expr) {
+  return normalizeSqlExpr(expr) === TENANT_EXPR;
+}
 
 const migration = readWeb('db/migrations/003_sync.sql');
 const dryRun = readWeb('db/migrations/003_sync.dry-run.sql');
@@ -138,12 +147,12 @@ for (const table of syncTables) {
   const usingExpr = parenExprAfter(policy, 'USING\\s*');
   const checkExpr = parenExprAfter(policy, 'WITH CHECK\\s*');
   assert(
-    TENANT_PRED.test(usingExpr),
-    `${table} RLS USING must fail closed on app.account_id`
+    isExactTenantExpr(usingExpr),
+    `${table} RLS USING must be exactly the fail-closed app.account_id predicate`
   );
   assert(
-    TENANT_PRED.test(checkExpr),
-    `${table} RLS WITH CHECK must fail closed on app.account_id`
+    isExactTenantExpr(checkExpr),
+    `${table} RLS WITH CHECK must be exactly the fail-closed app.account_id predicate`
   );
 }
 
@@ -214,13 +223,16 @@ assert(
 const dryBody = stripSqlLineComments(dryRun);
 const dryTrimmed = dryRun.replace(/\s+$/u, '');
 assert(/ROLLBACK;\s*$/i.test(dryTrimmed), '003_sync.dry-run.sql must end with ROLLBACK;');
-assert(/^\s*BEGIN;/m.test(dryRun), '003_sync.dry-run.sql must start a transaction with BEGIN;');
+assert(
+  /^\s*BEGIN;/i.test(dryBody),
+  '003_sync.dry-run.sql must start its executable SQL with BEGIN;'
+);
 assert(
   !/\bCOMMIT\b/i.test(dryBody),
   '003_sync.dry-run.sql must not COMMIT (dry-run only)'
 );
 assert(
-  !/^\s*END\s*;/im.test(dryBody),
+  !/(?:^|;)\s*END(?:\s+(?:WORK|TRANSACTION))?\s*;/i.test(dryBody),
   '003_sync.dry-run.sql must not END the transaction (END commits)'
 );
 

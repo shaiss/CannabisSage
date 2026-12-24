@@ -876,6 +876,10 @@ async function main() {
       schemaVersion: 2,
       payload: { secret: 'slot1' }
     });
+    const otherSlotDec = await sc.decryptRecord(otherSlotRow, oldDek, {
+      slotToRecordType: { 0: 'taste_profile', 1: 'taste_profile' }
+    });
+    assert(otherSlotDec.payload.secret === 'slot1', 'other-slot row is authentic');
     await assertRejects(async () => {
       await sc.compromiseRotate({
         accountId: ACCOUNT,
@@ -905,6 +909,10 @@ async function main() {
       schemaVersion: 2,
       payload: { secret: 'other-account' }
     });
+    const otherAccountDec = await sc.decryptRecord(otherAccountRow, oldDek, {
+      slotToRecordType
+    });
+    assert(otherAccountDec.payload.secret === 'other-account', 'other-account row is authentic');
     await assertRejects(async () => {
       await sc.compromiseRotate({
         accountId: ACCOUNT,
@@ -975,14 +983,20 @@ async function main() {
       ring.getUmk();
     }, 'reads while locked throw');
 
-    ring.unlock({ umk, deks: { 0: dek } });
+    const sessionDek1 = await sc.generateDek();
+    const replacementUmk = await sc.generateUmk();
+    const replacementDek = await sc.generateDek();
+    ring.unlock({ umk, deks: { 0: dek, 1: sessionDek1 } });
     assert(!ring.isLocked(), 're-unlock works');
     await assertRejects(async () => {
-      ring.unlock({ umk, deks: { 0: dek, 1: null } });
+      ring.unlock({ umk: replacementUmk, deks: { 0: replacementDek, 1: null } });
     }, 'failed unlock rejects');
     assert(!ring.isLocked(), 'failed unlock leaves prior session');
     assert(ring.getUmk() === umk, 'failed unlock keeps umk');
     assert(ring.getDek(0) === dek, 'failed unlock keeps dek');
+    assert(ring.getDek(1) === sessionDek1, 'failed unlock keeps second dek');
+    assert(ring.getUmk() !== replacementUmk, 'failed unlock does not install replacement umk');
+    assert(ring.getDek(0) !== replacementDek, 'failed unlock does not install replacement dek');
     ring.lock();
     assert(ring.isLocked(), 'manual lock');
     assert(lockCount === 2, 'onLock on manual lock');

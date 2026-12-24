@@ -872,7 +872,7 @@
       const dekWraps = [];
       const deks = opts.deks || opts.dekWraps || [];
       const currentUmk = opts.currentUmk || opts.umk;
-      const seenSlots = Object.create(null);
+      const seenDekGens = Object.create(null);
       for (let i = 0; i < deks.length; i++) {
         const d = deks[i];
         let dekRaw;
@@ -893,8 +893,10 @@
           throw SyncCryptoError();
         }
         assertNonNegInt(dekSlot);
-        if (seenSlots[dekSlot]) throw SyncCryptoError();
-        seenSlots[dekSlot] = true;
+        assertNonNegInt(dekKeyVersion);
+        const genKey = dekSlot + '|' + dekKeyVersion;
+        if (seenDekGens[genKey]) throw SyncCryptoError();
+        seenDekGens[genKey] = true;
         dekWraps.push(
           await wrapDek({
             dekRaw: dekRaw,

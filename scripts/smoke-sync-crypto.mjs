@@ -791,17 +791,43 @@ async function main() {
     const still2 = await sc.decryptRecord(oldRow, newDek, { slotToRecordType });
     assert(still2.payload.rotated === false, 'same dek decrypts old rows');
 
+    // Same slot, distinct dek_key_version generations are all rewrapped
+    const olderGenRaw = webcrypto.getRandomValues(new Uint8Array(32));
+    const olderGenWrap = await sc.wrapDek({
+      dekRaw: olderGenRaw,
+      umk,
+      accountId: ACCOUNT,
+      dekSlot: 0,
+      umkKeyVersion: 2,
+      dekKeyVersion: 0
+    });
+    const multi = await sc.routineRotateUmk({
+      accountId: ACCOUNT,
+      newKeyVersion: 4,
+      currentUmk: umk,
+      umkWraps: [
+        { wrapKind: 'passphrase', passphrase: PASSPHRASE, wrapId: WRAP_ID }
+      ],
+      dekWraps: [dekWrap, olderGenWrap]
+    });
+    assert(multi.dekWraps.length === 2, 'both DEK generations rewrapped');
+    assert(multi.dekWraps[0].dek_slot === 0 && multi.dekWraps[0].dek_key_version === 1, 'gen1 slot/version');
+    assert(multi.dekWraps[1].dek_slot === 0 && multi.dekWraps[1].dek_key_version === 0, 'gen0 slot/version');
+    assert(multi.dekWraps[0].umk_key_version === 4 && multi.dekWraps[1].umk_key_version === 4, 'both new umk version');
+    await sc.unwrapDek(multi.dekWraps[0], multi.umk);
+    await sc.unwrapDek(multi.dekWraps[1], multi.umk);
+
     await assertRejects(async () => {
       await sc.routineRotateUmk({
         accountId: ACCOUNT,
-        newKeyVersion: 4,
+        newKeyVersion: 5,
         currentUmk: umk,
         umkWraps: [
           { wrapKind: 'passphrase', passphrase: PASSPHRASE, wrapId: WRAP_ID }
         ],
         dekWraps: [dekWrap, dekWrap]
       });
-    }, 'routine rotation rejects duplicate dek slots');
+    }, 'routine rotation rejects duplicate (dekSlot, dekKeyVersion)');
   }
 
   // -------------------------------------------------------------------------
@@ -1028,7 +1054,8 @@ async function main() {
     }
     // eval as word — already checked substring; also avoid Function(
     assert(!/\beval\b/.test(src), 'no eval identifier');
-    assert(!/Math\s*\[\s*['"`]random['"`]\s*\]/.test(src), 'no computed Math.random access');
+    // Module must not touch Math at all (no Math.random or dynamic Math[...] access).
+    assert(!/\bMath\b/.test(src), 'source must not reference Math');
 
     const manifest = fs.readFileSync(path.join(ext, 'manifest.json'), 'utf8');
     const background = fs.readFileSync(path.join(ext, 'background.js'), 'utf8');

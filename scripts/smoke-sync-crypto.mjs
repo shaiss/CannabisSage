@@ -381,6 +381,25 @@ async function main() {
   }, 'encryptRecord rejects -Infinity');
 
   await assertRejects(async () => {
+    const proto = {
+      toJSON: function () {
+        return { x: Number.POSITIVE_INFINITY };
+      }
+    };
+    await sc.encryptRecord({
+      dek,
+      accountId: ACCOUNT,
+      recordId: RECORD_ID,
+      dekSlot: 0,
+      keyVersion: 1,
+      recordVersion: 1,
+      recordType: 'taste_profile',
+      schemaVersion: 2,
+      payload: Object.create(proto)
+    });
+  }, 'encryptRecord rejects inherited toJSON non-finite payload');
+
+  await assertRejects(async () => {
     await sc.encryptRecord({
       dek,
       accountId: ACCOUNT,

@@ -164,10 +164,12 @@
       return;
     }
     if (Array.isArray(value)) {
+      if (typeof value.toJSON === 'function') throw SyncCryptoError();
       for (let i = 0; i < value.length; i++) assertJsonSafeValue(value[i]);
       return;
     }
     if (isPlainObject(value)) {
+      if (typeof value.toJSON === 'function') throw SyncCryptoError();
       const keys = Object.keys(value);
       for (let i = 0; i < keys.length; i++) assertJsonSafeValue(value[keys[i]]);
       return;

@@ -38,6 +38,7 @@
   let sessionKeysSupported = null;
   let lockedReason = 'never_configured';
   let sessionEpoch = 0;
+  let lockEpoch = 0;
   let opQueue = Promise.resolve();
   let nowFn = function () {
     return Date.now();
@@ -376,12 +377,22 @@
       idle_timeout_ms: state.idleTimeoutMs,
       last_touch: nowFn()
     };
-    await storageSet(session, payload);
+    try {
+      await storageSet(session, payload);
+    } catch (e) {
+      sessionKeysSupported = false;
+      await clearSessionKeys();
+      return false;
+    }
     if (epoch !== sessionEpoch || !ring || ring.isLocked()) {
       await clearSessionKeys();
       return false;
     }
     return true;
+  }
+
+  function idleTimeoutOrDefault(value) {
+    return value != null ? value : DEFAULT_IDLE_LOCK_MS;
   }
 
   async function tryRestoreFromSession() {
@@ -442,6 +453,7 @@
 
   async function dropRing(reason) {
     sessionEpoch += 1;
+    lockEpoch += 1;
     if (ring) {
       try {
         ring.lock();
@@ -461,7 +473,7 @@
       configured: !!(meta && meta.account_id),
       unlocked: unlocked,
       lockedReason: unlocked ? null : lockedReason,
-      idleTimeoutMs: (meta && meta.idle_timeout_ms) || DEFAULT_IDLE_LOCK_MS
+      idleTimeoutMs: idleTimeoutOrDefault(meta && meta.idle_timeout_ms)
     };
   }
 
@@ -593,9 +605,13 @@
           dek_wraps: dekWraps.map(serializeDekWrap)
         };
 
+        const startedLockEpoch = lockEpoch;
         const nextRing = sc.createKeyRing({ idleMs: idleTimeoutMs, now: nowFn });
         nextRing.unlock({ umk: umk, deks: deks });
         await saveStoredVault(record);
+        if (startedLockEpoch !== lockEpoch) {
+          throw SyncVaultError('locked');
+        }
         meta = record;
         ring = nextRing;
         lockedReason = null;
@@ -633,8 +649,9 @@
           return w.wrap_kind === 'passphrase';
         });
       if (!wraps.length) throw SyncVaultError();
+      const startedLockEpoch = lockEpoch;
       const umk = await sc.unwrapUmkWithPassphrase(wraps[0], passphrase);
-      return unlockWithUmk(umk, stored);
+      return unlockWithUmk(umk, stored, startedLockEpoch);
     });
   }
 
@@ -649,19 +666,21 @@
           return w.wrap_kind === 'recovery';
         });
       if (!wraps.length) throw SyncVaultError();
+      const startedLockEpoch = lockEpoch;
       const umk = await sc.unwrapUmkWithRecovery(wraps[0], recoveryInput);
-      return unlockWithUmk(umk, stored);
+      return unlockWithUmk(umk, stored, startedLockEpoch);
     });
   }
 
-  async function unlockWithUmk(umk, stored) {
+  async function unlockWithUmk(umk, stored, startedLockEpoch) {
     const dekWraps = (stored.dek_wraps || []).map(deserializeDekWrap);
     const deks = {};
     for (let i = 0; i < dekWraps.length; i++) {
       const w = dekWraps[i];
       deks[w.dek_slot] = await sc.unwrapDek(w, umk);
     }
-    const idleTimeoutMs = stored.idle_timeout_ms || DEFAULT_IDLE_LOCK_MS;
+    if (startedLockEpoch !== lockEpoch) throw SyncVaultError('locked');
+    const idleTimeoutMs = idleTimeoutOrDefault(stored.idle_timeout_ms);
     ring = sc.createKeyRing({ idleMs: idleTimeoutMs, now: nowFn });
     ring.unlock({ umk: umk, deks: deks });
     lockedReason = null;
@@ -719,6 +738,7 @@
       }
 
       try {
+        const startedLockEpoch = lockEpoch;
         const dekWraps = (stored.dek_wraps || []).map(deserializeDekWrap);
         const newKeyVersion = stored.umk_key_version + 1;
         const rotated = await sc.routineRotateUmk({
@@ -745,7 +765,7 @@
           account_id: stored.account_id,
           umk_key_version: newKeyVersion,
           dek_key_version: stored.dek_key_version,
-          idle_timeout_ms: stored.idle_timeout_ms || DEFAULT_IDLE_LOCK_MS,
+          idle_timeout_ms: idleTimeoutOrDefault(stored.idle_timeout_ms),
           slot_to_record_type: stored.slot_to_record_type || DEFAULT_SLOT_TO_RECORD_TYPE,
           umk_wraps: rotated.umkWraps.map(serializeUmkWrap),
           dek_wraps: rotated.dekWraps.map(serializeDekWrap)
@@ -762,6 +782,10 @@
           idleMs: record.idle_timeout_ms,
           now: nowFn
         });
+        if (startedLockEpoch !== lockEpoch) {
+          await dropRing('manual');
+          throw SyncVaultError('locked');
+        }
         ring.unlock({ umk: rotated.umk, deks: deks });
         lockedReason = null;
         await persistSessionKeys({
@@ -986,6 +1010,7 @@
         lockedReason = 'never_configured';
         enabledOverride = null;
         sessionEpoch = 0;
+        lockEpoch = 0;
         opQueue = Promise.resolve();
         nowFn = function () {
           return Date.now();

@@ -111,6 +111,13 @@ function makeChromeMock(opts) {
       if (name === 'session' && sessionMode === 'fail-set') {
         throw new Error('session set failed');
       }
+      if (
+        name === 'session' &&
+        sessionMode === 'fail-after-probe' &&
+        Object.prototype.hasOwnProperty.call(obj, 'csi_sync_vault_session')
+      ) {
+        throw new Error('session set failed after probe');
+      }
       if (name === 'session' && sessionMode === 'drop-key') {
         const keys = Object.keys(obj);
         for (let i = 0; i < keys.length; i++) {
@@ -368,6 +375,13 @@ async function main() {
       'local'
     );
     assert(!hit, 'local storage plaintext check: ' + (hit || ''));
+    const vaultKeys = Object.keys(stored).sort().join(',');
+    assert(
+      vaultKeys ===
+        'account_id,dek_key_version,dek_wraps,format_version,idle_timeout_ms,slot_to_record_type,umk_key_version,umk_wraps',
+      'vault record has only wrap metadata keys'
+    );
+    assert(!('umk' in stored) && !('deks' in stored), 'vault record has no raw key fields');
     assert(
       !Object.keys(chrome.storage.sync._store).length,
       'sync storage unused'
@@ -521,6 +535,29 @@ async function main() {
   }
 
   // -----------------------------------------------------------------------
+  // Zero idle timeout is preserved across unlock
+  // -----------------------------------------------------------------------
+  {
+    let t = 5_000_000;
+    const chrome = makeChromeMock();
+    const vault = loadVault(chrome, function () {
+      return t;
+    });
+    vault._testOnly.setEnabled(true);
+    const prepared = await vault.prepareSetup();
+    const st = await vault.completeSetup({
+      passphrase: PASSPHRASE,
+      recoveryKeySavedConfirmed: true,
+      recoveryConfirm: prepared.recoveryDisplay,
+      idleTimeoutMs: 0
+    });
+    assert(st.idleTimeoutMs === 0, 'setup reports zero idle timeout');
+    await vault.lock();
+    const unlocked = await vault.unlockWithPassphrase(PASSPHRASE);
+    assert(unlocked.idleTimeoutMs === 0, 'unlock preserves zero idle timeout');
+  }
+
+  // -----------------------------------------------------------------------
   // Session structured-clone support path
   // -----------------------------------------------------------------------
   {
@@ -543,6 +580,19 @@ async function main() {
   // -----------------------------------------------------------------------
   // Session structured-clone failure fallback (memory-only)
   // -----------------------------------------------------------------------
+  {
+    const chrome = makeChromeMock({ sessionMode: 'fail-after-probe' });
+    const vault = loadVault(chrome);
+    const prepared = await setupUnlocked(vault);
+    const st = await vault.status();
+    assert(st.unlocked === true, 'setup stays unlocked if session write fails after probe');
+    assert(chrome.storage.local._store.csi_sync_vault, 'vault record committed despite session write failure');
+    await vault.lock();
+    const unlocked = await vault.unlockWithPassphrase(PASSPHRASE);
+    assert(unlocked.unlocked === true, 'unlock stays memory-only after session write failure');
+    void prepared;
+  }
+
   {
     const chrome = makeChromeMock({ sessionMode: 'fail-set' });
     const vault = loadVault(chrome);

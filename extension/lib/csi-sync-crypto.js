@@ -9,6 +9,7 @@
 
   const FORMAT_VERSION = 1;
   const PBKDF2_MIN_ITERATIONS = 600000;
+  const PBKDF2_MAX_ITERATIONS = 10000000;
   const SALT_BYTES = 16;
   const NONCE_BYTES = 12;
   const TAG_BYTES = 16;
@@ -154,6 +155,16 @@
     if (typeof n !== 'number' || !Number.isInteger(n) || n < 0) throw SyncCryptoError();
   }
 
+  function assertPbkdf2Iterations(iterations) {
+    if (
+      !Number.isInteger(iterations) ||
+      iterations < PBKDF2_MIN_ITERATIONS ||
+      iterations > PBKDF2_MAX_ITERATIONS
+    ) {
+      throw SyncCryptoError();
+    }
+  }
+
   function assertFormatVersion(v) {
     if (v !== FORMAT_VERSION) throw SyncCryptoError();
   }
@@ -233,6 +244,8 @@
         bits -= 8;
       }
     }
+    // Leftover bits are encoder padding and must be zero.
+    if (bits > 0 && (value & ((1 << bits) - 1)) !== 0) throw SyncCryptoError();
     return new Uint8Array(out);
   }
 
@@ -261,13 +274,12 @@
   }
 
   async function decodeRecoveryKey(str) {
-    const decoded = decodeCrockford(str);
-    if (decoded.length < KEY_BYTES + 4) throw SyncCryptoError();
-    // Crockford may produce a trailing partial byte; take exactly 36 bytes
-    if (decoded.length !== KEY_BYTES + 4 && decoded.length !== KEY_BYTES + 5) {
-      // Accept exact 36; some bit padding may yield 37 with unused low bits — require prefix match
-      if (decoded.length < KEY_BYTES + 4) throw SyncCryptoError();
-    }
+    if (typeof str !== 'string') throw SyncCryptoError();
+    const cleaned = str.replace(/[\s\-]/g, '');
+    // 36 bytes (32-byte key + 4-byte checksum) encode to 58 Crockford characters.
+    if (cleaned.length !== 58) throw SyncCryptoError();
+    const decoded = decodeCrockford(cleaned);
+    if (decoded.length !== KEY_BYTES + 4) throw SyncCryptoError();
     const key = decoded.subarray(0, KEY_BYTES);
     const checksum = decoded.subarray(KEY_BYTES, KEY_BYTES + 4);
     const hash = await sha256(key);
@@ -319,9 +331,7 @@
 
   async function derivePassphraseWrapKey(passphrase, salt, iterations) {
     const subtle = getSubtle();
-    if (!Number.isInteger(iterations) || iterations < PBKDF2_MIN_ITERATIONS) {
-      throw SyncCryptoError();
-    }
+    assertPbkdf2Iterations(iterations);
     const baseKey = await subtle.importKey(
       'raw',
       teEncode(passphrase),
@@ -490,9 +500,7 @@
 
     const iterations =
       opts.iterations != null ? opts.iterations : PBKDF2_MIN_ITERATIONS;
-    if (!Number.isInteger(iterations) || iterations < PBKDF2_MIN_ITERATIONS) {
-      throw SyncCryptoError();
-    }
+    assertPbkdf2Iterations(iterations);
     const salt = opts.salt ? toU8(opts.salt) : randomBytes(SALT_BYTES);
     if (salt.length !== SALT_BYTES) throw SyncCryptoError();
 
@@ -573,9 +581,7 @@
       const kdf = row.kdf_params || {};
       if (kdf.alg !== 'PBKDF2-SHA-256') throw SyncCryptoError();
       const iterations = kdf.iterations;
-      if (!Number.isInteger(iterations) || iterations < PBKDF2_MIN_ITERATIONS) {
-        throw SyncCryptoError();
-      }
+      assertPbkdf2Iterations(iterations);
       const salt = base64UrlToBytes(kdf.salt);
       if (salt.length !== SALT_BYTES) throw SyncCryptoError();
       const aad = aadKeywrap(
@@ -671,30 +677,38 @@
     };
   }
 
+  async function unwrapDekRaw(row, umk) {
+    if (!row || !isCryptoKey(umk)) throw SyncCryptoError();
+    assertFormatVersion(row.format_version);
+    const nonce = assertNonce(row.nonce);
+    const wrapped = assertCipherOrTag(row.wrapped_dek);
+    const kdf = row.kdf_params || {};
+    const salt = base64UrlToBytes(kdf.salt);
+    if (salt.length !== SALT_BYTES) throw SyncCryptoError();
+    const aad = aadDekwrap(
+      row.account_id,
+      row.dek_slot,
+      row.umk_key_version,
+      row.dek_key_version,
+      row.format_version,
+      { salt: kdf.salt }
+    );
+    const wrapKey = await deriveHkdfWrapKey(umk, salt, HKDF_INFO.dek);
+    const raw = await aesGcmDecrypt(wrapKey, nonce, wrapped, aad);
+    if (raw.length !== KEY_BYTES) throw SyncCryptoError();
+    return raw;
+  }
+
   async function unwrapDek(row, umk) {
+    let raw = null;
     try {
-      if (!row || !isCryptoKey(umk)) throw SyncCryptoError();
-      assertFormatVersion(row.format_version);
-      const nonce = assertNonce(row.nonce);
-      const wrapped = assertCipherOrTag(row.wrapped_dek);
-      const kdf = row.kdf_params || {};
-      const salt = base64UrlToBytes(kdf.salt);
-      if (salt.length !== SALT_BYTES) throw SyncCryptoError();
-      const aad = aadDekwrap(
-        row.account_id,
-        row.dek_slot,
-        row.umk_key_version,
-        row.dek_key_version,
-        row.format_version,
-        { salt: kdf.salt }
-      );
-      const wrapKey = await deriveHkdfWrapKey(umk, salt, HKDF_INFO.dek);
-      const raw = await aesGcmDecrypt(wrapKey, nonce, wrapped, aad);
-      if (raw.length !== KEY_BYTES) throw SyncCryptoError();
+      raw = await unwrapDekRaw(row, umk);
       return await importAesGcmKey(raw, false);
     } catch (e) {
       if (e && e.name === 'SyncCryptoError') throw e;
       throw SyncCryptoError();
+    } finally {
+      if (raw) raw.fill(0);
     }
   }
 
@@ -746,18 +760,14 @@
       schema_version: opts.schemaVersion,
       payload: opts.payload === undefined ? null : opts.payload
     };
-    const jsonStr = canonicalJson(envelope);
-    // Use JSON.stringify for payload flexibility while keeping structure;
-    // envelope must round-trip: prefer JSON.stringify of a plain object
-    const jsonBytes = teEncode(
-      JSON.stringify({
-        record_type: opts.recordType,
-        schema_version: opts.schemaVersion,
-        payload: opts.payload === undefined ? null : opts.payload
-      })
-    );
-    // Silence unused if canonical path preferred for size checks
-    void jsonStr;
+    let jsonStr;
+    try {
+      jsonStr = JSON.stringify(envelope);
+    } catch (e) {
+      throw SyncCryptoError();
+    }
+    if (typeof jsonStr !== 'string') throw SyncCryptoError();
+    const jsonBytes = teEncode(jsonStr);
     const padded = padEnvelope(jsonBytes);
     const aad = aadRecord(
       opts.accountId,
@@ -827,60 +837,82 @@
     assertUuid(opts.accountId);
     assertNonNegInt(opts.newKeyVersion);
     const umkRaw = randomBytes(KEY_BYTES);
-    const umk = await importHkdfKey(umkRaw);
-    const umkWraps = [];
-    const wrapInputs = opts.umkWraps || [];
-    for (let i = 0; i < wrapInputs.length; i++) {
-      const w = wrapInputs[i];
-      if (w.wrapKind === WRAP_KINDS.passphrase || w.wrap_kind === WRAP_KINDS.passphrase) {
-        umkWraps.push(
-          await wrapUmkWithPassphrase({
-            umkRaw: umkRaw,
-            passphrase: w.passphrase,
-            accountId: opts.accountId,
-            wrapId: w.wrapId || w.wrap_id,
-            keyVersion: opts.newKeyVersion
-          })
-        );
-      } else if (w.wrapKind === WRAP_KINDS.recovery || w.wrap_kind === WRAP_KINDS.recovery) {
-        umkWraps.push(
-          await wrapUmkWithRecovery({
-            umkRaw: umkRaw,
-            recoveryBytes: w.recoveryBytes || w.recovery_bytes,
-            accountId: opts.accountId,
-            wrapId: w.wrapId || w.wrap_id,
-            keyVersion: opts.newKeyVersion
-          })
-        );
-      } else {
-        umkRaw.fill(0);
-        throw SyncCryptoError();
+    const opened = [];
+    try {
+      const umk = await importHkdfKey(umkRaw);
+      const umkWraps = [];
+      const wrapInputs = opts.umkWraps || [];
+      for (let i = 0; i < wrapInputs.length; i++) {
+        const w = wrapInputs[i];
+        if (w.wrapKind === WRAP_KINDS.passphrase || w.wrap_kind === WRAP_KINDS.passphrase) {
+          umkWraps.push(
+            await wrapUmkWithPassphrase({
+              umkRaw: umkRaw,
+              passphrase: w.passphrase,
+              accountId: opts.accountId,
+              wrapId: w.wrapId || w.wrap_id,
+              keyVersion: opts.newKeyVersion
+            })
+          );
+        } else if (w.wrapKind === WRAP_KINDS.recovery || w.wrap_kind === WRAP_KINDS.recovery) {
+          umkWraps.push(
+            await wrapUmkWithRecovery({
+              umkRaw: umkRaw,
+              recoveryBytes: w.recoveryBytes || w.recovery_bytes,
+              accountId: opts.accountId,
+              wrapId: w.wrapId || w.wrap_id,
+              keyVersion: opts.newKeyVersion
+            })
+          );
+        } else {
+          throw SyncCryptoError();
+        }
       }
-    }
 
-    const dekWraps = [];
-    const deks = opts.deks || [];
-    for (let i = 0; i < deks.length; i++) {
-      const d = deks[i];
-      dekWraps.push(
-        await wrapDek({
-          dekRaw: d.dekRaw || d.dek_raw,
-          umk: umk,
-          accountId: opts.accountId,
-          dekSlot: d.dekSlot != null ? d.dekSlot : d.dek_slot,
-          umkKeyVersion: opts.newKeyVersion,
-          dekKeyVersion: d.dekKeyVersion != null ? d.dekKeyVersion : d.dek_key_version
-        })
-      );
-    }
+      const dekWraps = [];
+      const deks = opts.deks || opts.dekWraps || [];
+      const currentUmk = opts.currentUmk || opts.umk;
+      for (let i = 0; i < deks.length; i++) {
+        const d = deks[i];
+        let dekRaw;
+        let dekSlot;
+        let dekKeyVersion;
+        if (d && (d.dekRaw || d.dek_raw)) {
+          dekRaw = toU8(d.dekRaw || d.dek_raw);
+          dekSlot = d.dekSlot != null ? d.dekSlot : d.dek_slot;
+          dekKeyVersion = d.dekKeyVersion != null ? d.dekKeyVersion : d.dek_key_version;
+        } else if (d && (d.wrapped_dek || d.wrap)) {
+          const wrap = d.wrapped_dek ? d : d.wrap;
+          if (wrap.account_id !== opts.accountId) throw SyncCryptoError();
+          dekRaw = await unwrapDekRaw(wrap, currentUmk);
+          opened.push(dekRaw);
+          dekSlot = wrap.dek_slot;
+          dekKeyVersion = wrap.dek_key_version;
+        } else {
+          throw SyncCryptoError();
+        }
+        dekWraps.push(
+          await wrapDek({
+            dekRaw: dekRaw,
+            umk: umk,
+            accountId: opts.accountId,
+            dekSlot: dekSlot,
+            umkKeyVersion: opts.newKeyVersion,
+            dekKeyVersion: dekKeyVersion
+          })
+        );
+      }
 
-    umkRaw.fill(0);
-    return {
-      umk: umk,
-      umkKeyVersion: opts.newKeyVersion,
-      umkWraps: umkWraps,
-      dekWraps: dekWraps
-    };
+      return {
+        umk: umk,
+        umkKeyVersion: opts.newKeyVersion,
+        umkWraps: umkWraps,
+        dekWraps: dekWraps
+      };
+    } finally {
+      umkRaw.fill(0);
+      for (let i = 0; i < opened.length; i++) opened[i].fill(0);
+    }
   }
 
   async function compromiseRotate(opts) {
@@ -890,94 +922,101 @@
     assertNonNegInt(opts.newDekKeyVersion);
 
     const umkRaw = randomBytes(KEY_BYTES);
-    const umk = await importHkdfKey(umkRaw);
+    const opened = [];
+    try {
+      const umk = await importHkdfKey(umkRaw);
 
-    const umkWraps = [];
-    const wrapInputs = opts.umkWraps || [];
-    for (let i = 0; i < wrapInputs.length; i++) {
-      const w = wrapInputs[i];
-      if (w.wrapKind === WRAP_KINDS.passphrase || w.wrap_kind === WRAP_KINDS.passphrase) {
-        umkWraps.push(
-          await wrapUmkWithPassphrase({
-            umkRaw: umkRaw,
-            passphrase: w.passphrase,
+      const umkWraps = [];
+      const wrapInputs = opts.umkWraps || [];
+      for (let i = 0; i < wrapInputs.length; i++) {
+        const w = wrapInputs[i];
+        if (w.wrapKind === WRAP_KINDS.passphrase || w.wrap_kind === WRAP_KINDS.passphrase) {
+          umkWraps.push(
+            await wrapUmkWithPassphrase({
+              umkRaw: umkRaw,
+              passphrase: w.passphrase,
+              accountId: opts.accountId,
+              wrapId: w.wrapId || w.wrap_id,
+              keyVersion: opts.newUmkKeyVersion
+            })
+          );
+        } else if (w.wrapKind === WRAP_KINDS.recovery || w.wrap_kind === WRAP_KINDS.recovery) {
+          umkWraps.push(
+            await wrapUmkWithRecovery({
+              umkRaw: umkRaw,
+              recoveryBytes: w.recoveryBytes || w.recovery_bytes,
+              accountId: opts.accountId,
+              wrapId: w.wrapId || w.wrap_id,
+              keyVersion: opts.newUmkKeyVersion
+            })
+          );
+        } else {
+          throw SyncCryptoError();
+        }
+      }
+
+      const dekWraps = [];
+      const recordsOut = [];
+      const slots = opts.slots || [];
+      const newDeks = {};
+
+      for (let i = 0; i < slots.length; i++) {
+        const slot = slots[i];
+        const dekSlot = slot.dekSlot != null ? slot.dekSlot : slot.dek_slot;
+        assertNonNegInt(dekSlot);
+        const dekRaw = randomBytes(KEY_BYTES);
+        opened.push(dekRaw);
+        const dek = await importAesGcmKey(dekRaw, false);
+        newDeks[dekSlot] = dek;
+
+        dekWraps.push(
+          await wrapDek({
+            dekRaw: dekRaw,
+            umk: umk,
             accountId: opts.accountId,
-            wrapId: w.wrapId || w.wrap_id,
-            keyVersion: opts.newUmkKeyVersion
+            dekSlot: dekSlot,
+            umkKeyVersion: opts.newUmkKeyVersion,
+            dekKeyVersion: opts.newDekKeyVersion
           })
         );
-      } else if (w.wrapKind === WRAP_KINDS.recovery || w.wrap_kind === WRAP_KINDS.recovery) {
-        umkWraps.push(
-          await wrapUmkWithRecovery({
-            umkRaw: umkRaw,
-            recoveryBytes: w.recoveryBytes || w.recovery_bytes,
+
+        const rows = slot.records || [];
+        for (let j = 0; j < rows.length; j++) {
+          const old = rows[j];
+          if (!old || !old.row) throw SyncCryptoError();
+          if (old.row.account_id !== opts.accountId) throw SyncCryptoError();
+          if (old.row.dek_slot !== dekSlot) throw SyncCryptoError();
+          const decrypted = await decryptRecord(old.row, old.dek, {
+            slotToRecordType: opts.slotToRecordType
+          });
+          const newRow = await encryptRecord({
+            dek: dek,
             accountId: opts.accountId,
-            wrapId: w.wrapId || w.wrap_id,
-            keyVersion: opts.newUmkKeyVersion
-          })
-        );
-      } else {
-        umkRaw.fill(0);
-        throw SyncCryptoError();
+            recordId: old.row.record_id,
+            dekSlot: dekSlot,
+            keyVersion: opts.newDekKeyVersion,
+            recordVersion: old.row.record_version + 1,
+            recordType: decrypted.record_type,
+            schemaVersion: decrypted.schema_version,
+            payload: decrypted.payload
+          });
+          recordsOut.push(newRow);
+        }
       }
+
+      return {
+        umk: umk,
+        umkKeyVersion: opts.newUmkKeyVersion,
+        dekKeyVersion: opts.newDekKeyVersion,
+        deks: newDeks,
+        umkWraps: umkWraps,
+        dekWraps: dekWraps,
+        records: recordsOut
+      };
+    } finally {
+      umkRaw.fill(0);
+      for (let i = 0; i < opened.length; i++) opened[i].fill(0);
     }
-
-    const dekWraps = [];
-    const recordsOut = [];
-    const slots = opts.slots || [];
-    const newDeks = {};
-
-    for (let i = 0; i < slots.length; i++) {
-      const slot = slots[i];
-      const dekSlot = slot.dekSlot != null ? slot.dekSlot : slot.dek_slot;
-      assertNonNegInt(dekSlot);
-      const dekRaw = randomBytes(KEY_BYTES);
-      const dek = await importAesGcmKey(dekRaw, false);
-      newDeks[dekSlot] = dek;
-
-      dekWraps.push(
-        await wrapDek({
-          dekRaw: dekRaw,
-          umk: umk,
-          accountId: opts.accountId,
-          dekSlot: dekSlot,
-          umkKeyVersion: opts.newUmkKeyVersion,
-          dekKeyVersion: opts.newDekKeyVersion
-        })
-      );
-
-      const rows = slot.records || [];
-      for (let j = 0; j < rows.length; j++) {
-        const old = rows[j];
-        const decrypted = await decryptRecord(old.row, old.dek, {
-          slotToRecordType: opts.slotToRecordType
-        });
-        const newRow = await encryptRecord({
-          dek: dek,
-          accountId: opts.accountId,
-          recordId: old.row.record_id,
-          dekSlot: dekSlot,
-          keyVersion: opts.newDekKeyVersion,
-          recordVersion: old.row.record_version + 1,
-          recordType: decrypted.record_type,
-          schemaVersion: decrypted.schema_version,
-          payload: decrypted.payload
-        });
-        recordsOut.push(newRow);
-      }
-      dekRaw.fill(0);
-    }
-
-    umkRaw.fill(0);
-    return {
-      umk: umk,
-      umkKeyVersion: opts.newUmkKeyVersion,
-      dekKeyVersion: opts.newDekKeyVersion,
-      deks: newDeks,
-      umkWraps: umkWraps,
-      dekWraps: dekWraps,
-      records: recordsOut
-    };
   }
 
   function createKeyRing(opts) {
@@ -1022,15 +1061,17 @@
     function unlock(state) {
       state = state || {};
       if (!isCryptoKey(state.umk)) throw SyncCryptoError();
-      umk = state.umk;
-      deks = Object.create(null);
+      const nextDeks = Object.create(null);
       const incoming = state.deks || {};
       const keys = Object.keys(incoming);
       for (let i = 0; i < keys.length; i++) {
         const slot = Number(keys[i]);
+        assertNonNegInt(slot);
         if (!isCryptoKey(incoming[keys[i]])) throw SyncCryptoError();
-        deks[slot] = incoming[keys[i]];
+        nextDeks[slot] = incoming[keys[i]];
       }
+      umk = state.umk;
+      deks = nextDeks;
       locked = false;
       lockEventFired = false;
       lastTouch = nowFn();
@@ -1100,6 +1141,7 @@
   CSI.syncCrypto = {
     FORMAT_VERSION: FORMAT_VERSION,
     PBKDF2_MIN_ITERATIONS: PBKDF2_MIN_ITERATIONS,
+    PBKDF2_MAX_ITERATIONS: PBKDF2_MAX_ITERATIONS,
     SALT_BYTES: SALT_BYTES,
     NONCE_BYTES: NONCE_BYTES,
     TAG_BYTES: TAG_BYTES,

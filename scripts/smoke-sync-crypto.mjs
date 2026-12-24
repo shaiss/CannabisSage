@@ -167,8 +167,11 @@ async function main() {
   assert(recovery.keyBytes.length === 32, 'recovery key 32 bytes');
   assert(typeof recovery.display === 'string' && recovery.display.length > 0, 'recovery display');
 
-  const decoded = await sc.decodeRecoveryKey(recovery.display.toLowerCase().replace(/-/g, ' '));
-  assert(bytesEq(decoded, recovery.keyBytes), 'decode case/separator tolerant');
+    const decoded = await sc.decodeRecoveryKey(recovery.display.toLowerCase().replace(/-/g, ' '));
+    assert(bytesEq(decoded, recovery.keyBytes), 'decode case/separator tolerant');
+    await assertRejects(async () => {
+      await sc.decodeRecoveryKey(recovery.display + 'AAAA');
+    }, 'recovery decoder rejects trailing data');
 
   const recWrap = await sc.wrapUmkWithRecovery({
     umkRaw,
@@ -292,6 +295,10 @@ async function main() {
   const dec1020 = await sc.decryptRecord(row1020, dek, { slotToRecordType });
   assert(dec1020.record_type === 'taste_profile', 'record_type from envelope');
   assert(JSON.stringify(dec1020.payload) === JSON.stringify(p1020), 'payload 1020');
+
+  const floatRow = await encryptSize({ rating: 4.5, budget: 12.25 });
+  const floatDec = await sc.decryptRecord(floatRow, dek, { slotToRecordType });
+  assert(floatDec.payload.rating === 4.5 && floatDec.payload.budget === 12.25, 'decimal payload round trip');
 
   // 4 KiB and 16 KiB and 64 KiB buckets via larger payloads
   const p4k = payloadForEnvelopeLen(4000);
@@ -440,6 +447,14 @@ async function main() {
       };
       await sc.unwrapUmkWithPassphrase(bad, PASSPHRASE);
     }, 'iterations mismatch in AAD');
+
+    await assertRejects(async () => {
+      const bad = {
+        ...passWrap,
+        kdf_params: { ...passWrap.kdf_params, iterations: sc.PBKDF2_MAX_ITERATIONS + 1 }
+      };
+      await sc.unwrapUmkWithPassphrase(bad, PASSPHRASE);
+    }, 'iterations above cap rejected before KDF');
 
     await assertRejects(async () => {
       const otherSalt = Buffer.from(webcrypto.getRandomValues(new Uint8Array(16)))
@@ -737,10 +752,11 @@ async function main() {
     const rotated = await sc.routineRotateUmk({
       accountId: ACCOUNT,
       newKeyVersion: 3,
+      currentUmk: umk,
       umkWraps: [
         { wrapKind: 'passphrase', passphrase: PASSPHRASE, wrapId: WRAP_ID }
       ],
-      deks: [{ dekSlot: 0, dekRaw, dekKeyVersion: 1 }]
+      dekWraps: [dekWrap]
     });
     assert(rotated.umkKeyVersion === 3, 'new umk version');
     assert(rotated.dekWraps[0].umk_key_version === 3, 'dek wrap new umk_key_version');
@@ -821,6 +837,50 @@ async function main() {
         { slotToRecordType }
       );
     }, 'old ciphertext fails under new versions');
+
+    await assertRejects(async () => {
+      await sc.compromiseRotate({
+        accountId: ACCOUNT,
+        newUmkKeyVersion: 6,
+        newDekKeyVersion: 3,
+        umkWraps: [
+          { wrapKind: 'passphrase', passphrase: PASSPHRASE, wrapId: WRAP_ID }
+        ],
+        slotToRecordType,
+        slots: [
+          {
+            dekSlot: 0,
+            records: [{ row: { ...oldRow, dek_slot: 1 }, dek: oldDek }]
+          }
+        ]
+      });
+    }, 'compromise rotation rejects dek_slot mismatch');
+
+    await assertRejects(async () => {
+      await sc.compromiseRotate({
+        accountId: ACCOUNT,
+        newUmkKeyVersion: 6,
+        newDekKeyVersion: 3,
+        umkWraps: [
+          { wrapKind: 'passphrase', passphrase: PASSPHRASE, wrapId: WRAP_ID }
+        ],
+        slotToRecordType,
+        slots: [
+          {
+            dekSlot: 0,
+            records: [
+              {
+                row: {
+                  ...oldRow,
+                  account_id: '44444444-4444-4444-8444-444444444444'
+                },
+                dek: oldDek
+              }
+            ]
+          }
+        ]
+      });
+    }, 'compromise rotation rejects account_id mismatch');
   }
 
   // -------------------------------------------------------------------------
@@ -860,6 +920,12 @@ async function main() {
 
     ring.unlock({ umk, deks: { 0: dek } });
     assert(!ring.isLocked(), 're-unlock works');
+    await assertRejects(async () => {
+      ring.unlock({ umk, deks: { 0: dek, 1: null } });
+    }, 'failed unlock rejects');
+    assert(!ring.isLocked(), 'failed unlock leaves prior session');
+    assert(ring.getUmk() === umk, 'failed unlock keeps umk');
+    assert(ring.getDek(0) === dek, 'failed unlock keeps dek');
     ring.lock();
     assert(ring.isLocked(), 'manual lock');
     assert(lockCount === 2, 'onLock on manual lock');
@@ -891,6 +957,7 @@ async function main() {
     }
     // eval as word — already checked substring; also avoid Function(
     assert(!/\beval\b/.test(src), 'no eval identifier');
+    assert(!/Math\s*\[\s*['"]random['"]\s*\]/.test(src), 'no computed Math.random access');
 
     const manifest = fs.readFileSync(path.join(ext, 'manifest.json'), 'utf8');
     const background = fs.readFileSync(path.join(ext, 'background.js'), 'utf8');

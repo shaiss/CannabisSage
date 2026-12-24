@@ -12,11 +12,6 @@ import { fileURLToPath } from 'url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const webRoot = path.resolve(__dirname, '..');
-const repoRoot = path.resolve(webRoot, '..');
-
-function readRepo(...parts) {
-  return fs.readFileSync(path.join(repoRoot, ...parts), 'utf8');
-}
 
 function readWeb(...parts) {
   return fs.readFileSync(path.join(webRoot, ...parts), 'utf8');
@@ -39,6 +34,43 @@ function stripSqlLineComments(sql) {
     })
     .join('\n');
 }
+
+function tableBlock(sql, table) {
+  const match = sql.match(
+    new RegExp(`CREATE TABLE IF NOT EXISTS ${table}\\s*\\(([\\s\\S]*?)\\);`, 'i')
+  );
+  assert(match, `could not parse CREATE TABLE for ${table}`);
+  return match[1];
+}
+
+function policyBlock(sql, table) {
+  const match = sql.match(
+    new RegExp(`CREATE POLICY \\w+ ON ${table}\\b([\\s\\S]*?);`, 'i')
+  );
+  assert(match, `could not parse CREATE POLICY for ${table}`);
+  return match[0];
+}
+
+/** Return the first parenthesized expression after `keyword` in `text`. */
+function parenExprAfter(text, keyword) {
+  const start = text.search(new RegExp(keyword, 'i'));
+  assert(start !== -1, `missing ${keyword} clause`);
+  const open = text.indexOf('(', start);
+  assert(open !== -1, `missing '(' after ${keyword}`);
+  let depth = 0;
+  for (let i = open; i < text.length; i++) {
+    if (text[i] === '(') depth++;
+    else if (text[i] === ')') {
+      depth--;
+      if (depth === 0) return text.slice(open + 1, i);
+    }
+  }
+  assert(false, `unbalanced '(' after ${keyword}`);
+  return '';
+}
+
+const TENANT_PRED =
+  /account_id\s*=\s*NULLIF\s*\(\s*current_setting\s*\(\s*'app\.account_id'\s*,\s*true\s*\)\s*,\s*''\s*\)\s*::\s*uuid/i;
 
 const migration = readWeb('db/migrations/003_sync.sql');
 const dryRun = readWeb('db/migrations/003_sync.dry-run.sql');
@@ -85,11 +117,11 @@ assert(
 
 const childTables = ['sync_key_wraps', 'sync_dek_wraps', 'sync_records'];
 for (const table of childTables) {
-  const cascadeRe = new RegExp(
-    `CREATE TABLE IF NOT EXISTS ${table}[\\s\\S]*?REFERENCES sync_accounts\\(account_id\\) ON DELETE CASCADE`,
-    'i'
+  const block = tableBlock(migration, table);
+  assert(
+    /REFERENCES sync_accounts\(account_id\) ON DELETE CASCADE/i.test(block),
+    `${table} must REFERENCES sync_accounts(account_id) ON DELETE CASCADE`
   );
-  assert(cascadeRe.test(migration), `${table} must REFERENCES sync_accounts(account_id) ON DELETE CASCADE`);
 }
 
 const syncTables = ['sync_accounts', 'sync_key_wraps', 'sync_dek_wraps', 'sync_records'];
@@ -102,22 +134,22 @@ for (const table of syncTables) {
     new RegExp(`ALTER TABLE ${table} FORCE ROW LEVEL SECURITY`, 'i').test(migration),
     `${table} must FORCE ROW LEVEL SECURITY`
   );
+  const policy = policyBlock(migration, table);
+  const usingExpr = parenExprAfter(policy, 'USING\\s*');
+  const checkExpr = parenExprAfter(policy, 'WITH CHECK\\s*');
   assert(
-    new RegExp(
-      `CREATE POLICY \\w+ ON ${table}[\\s\\S]*?account_id = NULLIF\\(current_setting\\('app\\.account_id', true\\), ''\\)::uuid`,
-      'i'
-    ).test(migration),
-    `${table} RLS policy must fail closed on app.account_id`
+    TENANT_PRED.test(usingExpr),
+    `${table} RLS USING must fail closed on app.account_id`
+  );
+  assert(
+    TENANT_PRED.test(checkExpr),
+    `${table} RLS WITH CHECK must fail closed on app.account_id`
   );
 }
 
 const tablesWithNonce = ['sync_key_wraps', 'sync_dek_wraps', 'sync_records'];
 for (const table of tablesWithNonce) {
-  const blockMatch = migration.match(
-    new RegExp(`CREATE TABLE IF NOT EXISTS ${table}\\s*\\(([\\s\\S]*?)\\);`, 'i')
-  );
-  assert(blockMatch, `could not parse CREATE TABLE for ${table}`);
-  const block = blockMatch[1];
+  const block = tableBlock(migration, table);
   assert(
     /nonce\s+BYTEA\s+NOT NULL\s+CHECK\s*\(\s*octet_length\s*\(\s*nonce\s*\)\s*=\s*12\s*\)/i.test(block),
     `${table} must CHECK octet_length(nonce) = 12`
@@ -128,11 +160,7 @@ for (const table of tablesWithNonce) {
   );
 }
 
-const dekBlockMatch = migration.match(
-  /CREATE TABLE IF NOT EXISTS sync_dek_wraps\s*\(([\s\S]*?)\);/i
-);
-assert(dekBlockMatch, 'could not parse sync_dek_wraps');
-const dekBlock = dekBlockMatch[1];
+const dekBlock = tableBlock(migration, 'sync_dek_wraps');
 assert(/umk_key_version\s+INTEGER\s+NOT NULL\s+CHECK\s*\(\s*umk_key_version\s*>=\s*1\s*\)/i.test(dekBlock),
   'sync_dek_wraps must split umk_key_version');
 assert(/dek_key_version\s+INTEGER\s+NOT NULL\s+CHECK\s*\(\s*dek_key_version\s*>=\s*1\s*\)/i.test(dekBlock),
@@ -142,11 +170,7 @@ assert(
   'sync_dek_wraps PK must include umk_key_version and dek_key_version'
 );
 
-const recordsBlockMatch = migration.match(
-  /CREATE TABLE IF NOT EXISTS sync_records\s*\(([\s\S]*?)\);/i
-);
-assert(recordsBlockMatch, 'could not parse sync_records');
-const recordsBlock = recordsBlockMatch[1];
+const recordsBlock = tableBlock(migration, 'sync_records');
 assert(
   /server_written_at\s+TIMESTAMPTZ\s+NOT NULL\s+DEFAULT\s+date_trunc\s*\(\s*'minute'\s*,\s*now\s*\(\s*\)\s*\)/i.test(
     recordsBlock
@@ -180,13 +204,24 @@ assert(
   !/PASSWORD\s+'[^']+'/i.test(migration),
   '003_sync.sql must not hardcode role passwords'
 );
+assert(
+  /\bBEGIN;/.test(migration) &&
+    /set_config\s*\(\s*'app\.account_id'/.test(migration) &&
+    /\bCOMMIT;/.test(migration),
+  '003_sync.sql must document BEGIN / set_config / COMMIT on the same connection'
+);
 
+const dryBody = stripSqlLineComments(dryRun);
 const dryTrimmed = dryRun.replace(/\s+$/u, '');
 assert(/ROLLBACK;\s*$/i.test(dryTrimmed), '003_sync.dry-run.sql must end with ROLLBACK;');
 assert(/^\s*BEGIN;/m.test(dryRun), '003_sync.dry-run.sql must start a transaction with BEGIN;');
 assert(
-  !/^\s*COMMIT;/m.test(dryRun),
+  !/\bCOMMIT\b/i.test(dryBody),
   '003_sync.dry-run.sql must not COMMIT (dry-run only)'
+);
+assert(
+  !/^\s*END\s*;/im.test(dryBody),
+  '003_sync.dry-run.sql must not END the transaction (END commits)'
 );
 
 console.log('smoke-sync-schema: OK');

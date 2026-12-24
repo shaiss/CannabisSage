@@ -37,9 +37,18 @@
 --   -- Intentionally omitted: any GRANT on licenses or other tables.
 --   -- Intentionally omitted: CREATE / ALTER / DROP / TRUNCATE.
 --
--- Application queries must also set the session GUC before touching sync_*:
+-- Application queries must also set the session GUC before touching sync_*.
+-- Use is_local = true so the value dies with the transaction and cannot leak
+-- onto a pooled connection. With is_local = true the setting applies only to
+-- the current transaction, so BEGIN, set_config, the sync queries, and COMMIT
+-- must run on the same connection:
+--   BEGIN;
 --   SELECT set_config('app.account_id', '<account-uuid>', true);
+--   -- sync_* queries for that account
+--   COMMIT;
 -- RLS below fails closed when that setting is missing or empty.
+-- Mapping auth_subject to account_id is an access-control concern for a later
+-- change; this file keeps every sync_* policy fail-closed on app.account_id.
 
 BEGIN;
 

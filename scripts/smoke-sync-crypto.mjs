@@ -400,6 +400,33 @@ async function main() {
   }, 'encryptRecord rejects inherited toJSON non-finite payload');
 
   await assertRejects(async () => {
+    let reads = 0;
+    const payload = { x: Number.POSITIVE_INFINITY };
+    Object.defineProperty(payload, 'toJSON', {
+      configurable: true,
+      enumerable: false,
+      get: function () {
+        reads += 1;
+        if (reads === 1) return undefined;
+        return function () {
+          return { x: null };
+        };
+      }
+    });
+    await sc.encryptRecord({
+      dek,
+      accountId: ACCOUNT,
+      recordId: RECORD_ID,
+      dekSlot: 0,
+      keyVersion: 1,
+      recordVersion: 1,
+      recordType: 'taste_profile',
+      schemaVersion: 2,
+      payload: payload
+    });
+  }, 'encryptRecord rejects accessor-backed toJSON hook');
+
+  await assertRejects(async () => {
     await sc.encryptRecord({
       dek,
       accountId: ACCOUNT,

@@ -155,6 +155,26 @@
     if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 0) throw SyncCryptoError();
   }
 
+  function hasToJsonHook(value) {
+    let cur = value;
+    while (cur) {
+      let desc;
+      try {
+        desc = Object.getOwnPropertyDescriptor(cur, 'toJSON');
+      } catch (e) {
+        return true;
+      }
+      if (desc) {
+        // Reject accessors without invoking them: a getter can change between
+        // validation and JSON.stringify.
+        if (typeof desc.get === 'function' || typeof desc.set === 'function') return true;
+        if (typeof desc.value === 'function') return true;
+      }
+      cur = Object.getPrototypeOf(cur);
+    }
+    return false;
+  }
+
   function assertJsonSafeValue(value) {
     if (value === null) return;
     const t = typeof value;
@@ -164,12 +184,12 @@
       return;
     }
     if (Array.isArray(value)) {
-      if (typeof value.toJSON === 'function') throw SyncCryptoError();
+      if (hasToJsonHook(value)) throw SyncCryptoError();
       for (let i = 0; i < value.length; i++) assertJsonSafeValue(value[i]);
       return;
     }
     if (isPlainObject(value)) {
-      if (typeof value.toJSON === 'function') throw SyncCryptoError();
+      if (hasToJsonHook(value)) throw SyncCryptoError();
       const keys = Object.keys(value);
       for (let i = 0; i < keys.length; i++) assertJsonSafeValue(value[keys[i]]);
       return;

@@ -277,7 +277,9 @@
         k === 'recoveryKey' ||
         k === 'umk_raw' ||
         k === 'dek_raw' ||
-        k === 'keyBytes'
+        k === 'keyBytes' ||
+        k === 'umk' ||
+        k === 'deks'
       ) {
         throw SyncVaultError();
       }
@@ -401,41 +403,57 @@
   }
 
   async function persistSessionKeys(state) {
-    const epoch = sessionEpoch;
-    const ok = await probeSessionCryptoKeySupport();
-    if (!ok) {
-      await clearSessionKeys();
-      return false;
-    }
-    if (epoch !== sessionEpoch || !ring || ring.isLocked()) {
-      await clearSessionKeys();
-      return false;
-    }
-    const session = storageArea('session');
-    const lockGen = await readLockGen();
-    const payload = {};
-    payload[SESSION_KEY] = {
-      account_id: state.accountId,
-      umk: state.umk,
-      deks: state.deks,
-      umk_key_version: state.umkKeyVersion,
-      dek_key_version: state.dekKeyVersion,
-      idle_timeout_ms: state.idleTimeoutMs,
-      last_touch: state.lastTouch != null ? state.lastTouch : nowFn(),
-      lock_gen: lockGen
-    };
     try {
-      await storageSet(session, payload);
+      const epoch = sessionEpoch;
+      const ok = await probeSessionCryptoKeySupport();
+      if (!ok) {
+        await clearSessionKeys();
+        return false;
+      }
+      if (epoch !== sessionEpoch || !ring || ring.isLocked()) {
+        await clearSessionKeys();
+        return false;
+      }
+      const session = storageArea('session');
+      let lockGen;
+      try {
+        lockGen = await readLockGen();
+      } catch (e) {
+        sessionKeysSupported = false;
+        await clearSessionKeys();
+        return false;
+      }
+      const payload = {};
+      payload[SESSION_KEY] = {
+        account_id: state.accountId,
+        umk: state.umk,
+        deks: state.deks,
+        umk_key_version: state.umkKeyVersion,
+        dek_key_version: state.dekKeyVersion,
+        idle_timeout_ms: state.idleTimeoutMs,
+        last_touch: state.lastTouch != null ? state.lastTouch : nowFn(),
+        lock_gen: lockGen
+      };
+      try {
+        await storageSet(session, payload);
+      } catch (e) {
+        sessionKeysSupported = false;
+        await clearSessionKeys();
+        return false;
+      }
+      if (epoch !== sessionEpoch || !ring || ring.isLocked()) {
+        await clearSessionKeys();
+        return false;
+      }
+      return true;
     } catch (e) {
-      sessionKeysSupported = false;
-      await clearSessionKeys();
+      try {
+        await clearSessionKeys();
+      } catch (e2) {
+        /* ignore */
+      }
       return false;
     }
-    if (epoch !== sessionEpoch || !ring || ring.isLocked()) {
-      await clearSessionKeys();
-      return false;
-    }
-    return true;
   }
 
   function idleTimeoutOrDefault(value) {
@@ -797,7 +815,9 @@
       opts = opts || {};
       const stored = await ensureMetaLoaded();
       if (!stored) throw SyncVaultError('not_configured');
-      await tryRestoreFromSession();
+      if (lockedReason !== 'manual' && lockedReason !== 'idle') {
+        await tryRestoreFromSession();
+      }
       if (!ring || ring.isLocked()) throw SyncVaultError('locked');
       const newPassphrase = sc.assertPassphrase(opts.newPassphrase);
       if (opts.recoveryKey == null) throw SyncVaultError('recovery_required');

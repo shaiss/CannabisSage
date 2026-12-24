@@ -35,6 +35,24 @@ async function assertRejects(fn, msg) {
   return err;
 }
 
+function assertWrapsHaveNoRawKeys(record, label) {
+  const wraps = []
+    .concat(record && record.umk_wraps ? record.umk_wraps : [])
+    .concat(record && record.dek_wraps ? record.dek_wraps : []);
+  for (let i = 0; i < wraps.length; i++) {
+    const wrap = wraps[i] || {};
+    assert(!('umk' in wrap) && !('deks' in wrap), label + ' wrap has no raw key fields');
+    const keys = Object.keys(wrap);
+    for (let j = 0; j < keys.length; j++) {
+      const v = wrap[keys[j]];
+      assert(
+        !(v instanceof Uint8Array) && !(Array.isArray(v) && v.length === 32),
+        label + ' wrap has no raw key bytes'
+      );
+    }
+  }
+}
+
 function assertAscii(filePath) {
   const buf = fs.readFileSync(filePath);
   for (let i = 0; i < buf.length; i++) {
@@ -84,7 +102,8 @@ function makeChromeMock(opts) {
   const localStore = opts.localStore || {};
   const sessionStore = opts.sessionStore || {};
   const syncStore = opts.syncStore || {};
-  const sessionMode = opts.sessionMode || 'support'; // support | fail-set | drop-key | fail-remove
+  const sessionMode = opts.sessionMode || 'support'; // support | fail-set | drop-key | drop-payload | fail-remove
+  const localMode = opts.localMode || 'support'; // support | fail-lock-gen-set
 
   function areaGet(store) {
     return function (keys, cb) {
@@ -126,6 +145,27 @@ function makeChromeMock(opts) {
         store.csi_sync_vault_session.umk
       ) {
         throw new Error('session overwrite failed');
+      }
+      if (
+        name === 'local' &&
+        localMode === 'fail-lock-gen-set' &&
+        Object.prototype.hasOwnProperty.call(obj, 'csi_sync_vault_lock_gen')
+      ) {
+        throw new Error('lock gen set failed');
+      }
+      if (name === 'session' && sessionMode === 'drop-payload') {
+        const keys = Object.keys(obj);
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i];
+          const v = obj[k];
+          if (k === 'csi_sync_vault_session' && v && typeof v === 'object' && v.umk) {
+            store[k] = { dropped: true };
+          } else {
+            store[k] = v;
+          }
+        }
+        cb && cb();
+        return;
       }
       if (name === 'session' && sessionMode === 'drop-key') {
         const keys = Object.keys(obj);
@@ -399,6 +439,7 @@ async function main() {
       'vault record has only wrap metadata keys'
     );
     assert(!('umk' in stored) && !('deks' in stored), 'vault record has no raw key fields');
+    assertWrapsHaveNoRawKeys(stored, 'setup vault');
     assert(
       !Object.keys(chrome.storage.sync._store).length,
       'sync storage unused'
@@ -439,6 +480,7 @@ async function main() {
     }, 'old passphrase rejected');
     st = await vault.unlockWithPassphrase(NEW_PASS);
     assert(st.unlocked === true, 'new passphrase works');
+    assertWrapsHaveNoRawKeys(chrome.storage.local._store.csi_sync_vault, 'rotated vault');
     await vault.lock();
     st = await vault.unlockWithRecovery(recoveryDisplay);
     assert(st.unlocked === true, 'recovery still works after passphrase change');
@@ -586,9 +628,14 @@ async function main() {
   // Failed session clone clears leftover keys and stays locked after restart
   // -----------------------------------------------------------------------
   {
-    const chrome = makeChromeMock({ sessionMode: 'drop-key' });
+    const chrome = makeChromeMock({ sessionMode: 'drop-payload' });
     const vault = loadVault(chrome);
     await setupUnlocked(vault);
+    assert(
+      chrome.storage.session._store[vault.SESSION_KEY] &&
+        chrome.storage.session._store[vault.SESSION_KEY].dropped === true,
+      'clone failure stores a non-CryptoKey session payload'
+    );
     const restarted = loadVault(chrome);
     restarted._testOnly.setEnabled(true);
     const st = await restarted.status();
@@ -599,6 +646,54 @@ async function main() {
         !chrome.storage.session._store[vault.SESSION_KEY].umk,
       'unusable session payload not treated as unlocked keys'
     );
+  }
+
+  // -----------------------------------------------------------------------
+  // Lock-generation read failure keeps unlock and rotation successful
+  // -----------------------------------------------------------------------
+  {
+    const chrome = makeChromeMock();
+    const vault = loadVault(chrome);
+    const prepared = await setupUnlocked(vault);
+    await vault.lock();
+    chrome.storage.local._store.csi_sync_vault_lock_gen = 'bad';
+    const unlocked = await vault.unlockWithPassphrase(PASSPHRASE);
+    assert(unlocked.unlocked === true, 'unlock succeeds if lock generation read fails');
+    const NEW_PASS = 'lockgen fallback horse battery!!';
+    const rotated = await vault.changePassphrase({
+      newPassphrase: NEW_PASS,
+      recoveryKey: prepared.recoveryDisplay
+    });
+    assert(rotated.unlocked === true, 'passphrase change succeeds if lock generation read fails');
+    await vault.lock();
+    chrome.storage.local._store.csi_sync_vault_lock_gen = 0;
+    const again = await vault.unlockWithPassphrase(NEW_PASS);
+    assert(again.unlocked === true, 'rotated passphrase works after lock generation fallback');
+  }
+
+  // -----------------------------------------------------------------------
+  // Passphrase change does not restore a session after a failed durable lock
+  // -----------------------------------------------------------------------
+  {
+    const chrome = makeChromeMock({
+      sessionMode: 'fail-remove',
+      localMode: 'fail-lock-gen-set'
+    });
+    const vault = loadVault(chrome);
+    const prepared = await setupUnlocked(vault);
+    await assertRejects(async () => {
+      await vault.lock();
+    }, 'lock fails if generation bump and session clear both fail');
+    let st = await vault.status();
+    assert(st.unlocked === false, 'status stays locked after failed durable lock');
+    await assertRejects(async () => {
+      await vault.changePassphrase({
+        newPassphrase: 'should not restore horse battery!!',
+        recoveryKey: prepared.recoveryDisplay
+      });
+    }, 'passphrase change does not restore leftover session after lock');
+    st = await vault.status();
+    assert(st.unlocked === false, 'vault remains locked after rejected passphrase change');
   }
 
   // -----------------------------------------------------------------------

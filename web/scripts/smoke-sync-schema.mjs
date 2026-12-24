@@ -24,9 +24,10 @@ function assertAscii(label, text) {
   }
 }
 
-/** Strip SQL line comments (-- ...) for DDL body checks. */
-function stripSqlLineComments(sql) {
-  return sql
+/** Strip SQL line (-- ...) and block comments before DDL/policy parsing. */
+function stripSqlComments(sql) {
+  const withoutBlocks = sql.replace(/\/\*[\s\S]*?\*\//g, '');
+  return withoutBlocks
     .split('\n')
     .map((line) => {
       const idx = line.indexOf('--');
@@ -84,7 +85,7 @@ function isExactTenantExpr(expr) {
 const migration = readWeb('db/migrations/003_sync.sql');
 const dryRun = readWeb('db/migrations/003_sync.dry-run.sql');
 const dbTs = readWeb('lib/db.ts');
-const migrationBody = stripSqlLineComments(migration);
+const migrationBody = stripSqlComments(migration);
 
 assertAscii('003_sync.sql', migration);
 assertAscii('003_sync.dry-run.sql', dryRun);
@@ -126,7 +127,7 @@ assert(
 
 const childTables = ['sync_key_wraps', 'sync_dek_wraps', 'sync_records'];
 for (const table of childTables) {
-  const block = tableBlock(migration, table);
+  const block = tableBlock(migrationBody, table);
   assert(
     /REFERENCES sync_accounts\(account_id\) ON DELETE CASCADE/i.test(block),
     `${table} must REFERENCES sync_accounts(account_id) ON DELETE CASCADE`
@@ -136,14 +137,14 @@ for (const table of childTables) {
 const syncTables = ['sync_accounts', 'sync_key_wraps', 'sync_dek_wraps', 'sync_records'];
 for (const table of syncTables) {
   assert(
-    new RegExp(`ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY`, 'i').test(migration),
+    new RegExp(`ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY`, 'i').test(migrationBody),
     `${table} must ENABLE ROW LEVEL SECURITY`
   );
   assert(
-    new RegExp(`ALTER TABLE ${table} FORCE ROW LEVEL SECURITY`, 'i').test(migration),
+    new RegExp(`ALTER TABLE ${table} FORCE ROW LEVEL SECURITY`, 'i').test(migrationBody),
     `${table} must FORCE ROW LEVEL SECURITY`
   );
-  const policy = policyBlock(migration, table);
+  const policy = policyBlock(migrationBody, table);
   const usingExpr = parenExprAfter(policy, 'USING\\s*');
   const checkExpr = parenExprAfter(policy, 'WITH CHECK\\s*');
   assert(
@@ -158,7 +159,7 @@ for (const table of syncTables) {
 
 const tablesWithNonce = ['sync_key_wraps', 'sync_dek_wraps', 'sync_records'];
 for (const table of tablesWithNonce) {
-  const block = tableBlock(migration, table);
+  const block = tableBlock(migrationBody, table);
   assert(
     /nonce\s+BYTEA\s+NOT NULL\s+CHECK\s*\(\s*octet_length\s*\(\s*nonce\s*\)\s*=\s*12\s*\)/i.test(block),
     `${table} must CHECK octet_length(nonce) = 12`
@@ -169,7 +170,7 @@ for (const table of tablesWithNonce) {
   );
 }
 
-const dekBlock = tableBlock(migration, 'sync_dek_wraps');
+const dekBlock = tableBlock(migrationBody, 'sync_dek_wraps');
 assert(/umk_key_version\s+INTEGER\s+NOT NULL\s+CHECK\s*\(\s*umk_key_version\s*>=\s*1\s*\)/i.test(dekBlock),
   'sync_dek_wraps must split umk_key_version');
 assert(/dek_key_version\s+INTEGER\s+NOT NULL\s+CHECK\s*\(\s*dek_key_version\s*>=\s*1\s*\)/i.test(dekBlock),
@@ -179,7 +180,7 @@ assert(
   'sync_dek_wraps PK must include umk_key_version and dek_key_version'
 );
 
-const recordsBlock = tableBlock(migration, 'sync_records');
+const recordsBlock = tableBlock(migrationBody, 'sync_records');
 assert(
   /server_written_at\s+TIMESTAMPTZ\s+NOT NULL\s+DEFAULT\s+date_trunc\s*\(\s*'minute'\s*,\s*now\s*\(\s*\)\s*\)/i.test(
     recordsBlock
@@ -213,14 +214,21 @@ assert(
   !/PASSWORD\s+'[^']+'/i.test(migration),
   '003_sync.sql must not hardcode role passwords'
 );
-assert(
-  /\bBEGIN;/.test(migration) &&
-    /set_config\s*\(\s*'app\.account_id'/.test(migration) &&
-    /\bCOMMIT;/.test(migration),
-  '003_sync.sql must document BEGIN / set_config / COMMIT on the same connection'
-);
+{
+  const beginIdx = migration.search(/\bBEGIN;/i);
+  const setConfigIdx = migration.search(/set_config\s*\(\s*'app\.account_id'/i);
+  const commitIdx = migration.search(/\bCOMMIT;/i);
+  assert(
+    beginIdx !== -1 &&
+      setConfigIdx !== -1 &&
+      commitIdx !== -1 &&
+      beginIdx < setConfigIdx &&
+      setConfigIdx < commitIdx,
+    '003_sync.sql must document BEGIN / set_config / COMMIT in that order on the same connection'
+  );
+}
 
-const dryBody = stripSqlLineComments(dryRun);
+const dryBody = stripSqlComments(dryRun);
 const dryTrimmed = dryRun.replace(/\s+$/u, '');
 assert(/ROLLBACK;\s*$/i.test(dryTrimmed), '003_sync.dry-run.sql must end with ROLLBACK;');
 assert(
@@ -228,12 +236,12 @@ assert(
   '003_sync.dry-run.sql must start its executable SQL with BEGIN;'
 );
 assert(
-  !/\bCOMMIT\b/i.test(dryBody),
-  '003_sync.dry-run.sql must not COMMIT (dry-run only)'
+  !/\bCOMMIT(?:\s+AND\s+(?:NO\s+)?CHAIN)?\b/i.test(dryBody),
+  '003_sync.dry-run.sql must not COMMIT (including AND CHAIN / AND NO CHAIN)'
 );
 assert(
-  !/(?:^|;)\s*END(?:\s+(?:WORK|TRANSACTION))?\s*;/i.test(dryBody),
-  '003_sync.dry-run.sql must not END the transaction (END commits)'
+  !/(?:^|;)\s*END(?:\s+(?:WORK|TRANSACTION))?(?:\s+AND\s+(?:NO\s+)?CHAIN)?\s*;/i.test(dryBody),
+  '003_sync.dry-run.sql must not END the transaction (END / END WORK / END TRANSACTION / AND CHAIN commit)'
 );
 
 console.log('smoke-sync-schema: OK');

@@ -421,6 +421,106 @@ async function main() {
   }
 
   // -----------------------------------------------------------------------
+  // Passphrase change rejects a recovery key that does not unwrap the vault
+  // -----------------------------------------------------------------------
+  {
+    const chrome = makeChromeMock();
+    const vault = loadVault(chrome);
+    const prepared = await setupUnlocked(vault);
+    const other = await (async function () {
+      // Load crypto from the same sandbox is not exported; generate via unwrap path.
+      // Use a second display with valid checksum by preparing a throwaway vault.
+      const chrome2 = makeChromeMock();
+      const vault2 = loadVault(chrome2);
+      vault2._testOnly.setEnabled(true);
+      return (await vault2.prepareSetup()).recoveryDisplay;
+    })();
+    await assertRejects(async () => {
+      await vault.changePassphrase({
+        newPassphrase: 'another correct horse battery!!',
+        recoveryKey: other
+      });
+    }, 'wrong recovery rejected on passphrase change');
+    await vault.lock();
+    const st = await vault.unlockWithRecovery(prepared.recoveryDisplay);
+    assert(st.unlocked === true, 'original recovery still works after rejected change');
+  }
+
+  // -----------------------------------------------------------------------
+  // Lock after simulated worker restart still reports configured
+  // -----------------------------------------------------------------------
+  {
+    const chrome = makeChromeMock();
+    const vault = loadVault(chrome);
+    await setupUnlocked(vault);
+    const restarted = loadVault(chrome);
+    restarted._testOnly.setEnabled(true);
+    const locked = await restarted.lock();
+    assert(locked.configured === true, 'lock after restart reports configured');
+    assert(locked.unlocked === false, 'lock after restart is locked');
+  }
+
+  // -----------------------------------------------------------------------
+  // Session restore across worker restart when CryptoKeys survive
+  // -----------------------------------------------------------------------
+  {
+    const chrome = makeChromeMock({ sessionMode: 'support' });
+    const vault = loadVault(chrome);
+    await setupUnlocked(vault);
+    assert(chrome.storage.session._store[vault.SESSION_KEY], 'session present before restart');
+    const restarted = loadVault(chrome);
+    restarted._testOnly.setEnabled(true);
+    const st = await restarted.status();
+    assert(st.unlocked === true, 'session restore unlocks after restart');
+  }
+
+  // -----------------------------------------------------------------------
+  // Failed session clone clears leftover keys and stays locked after restart
+  // -----------------------------------------------------------------------
+  {
+    const chrome = makeChromeMock({ sessionMode: 'drop-key' });
+    const vault = loadVault(chrome);
+    await setupUnlocked(vault);
+    const restarted = loadVault(chrome);
+    restarted._testOnly.setEnabled(true);
+    const st = await restarted.status();
+    assert(st.unlocked === false, 'dropped session keys do not restore');
+    assert(
+      chrome.storage.session._store[vault.SESSION_KEY] == null ||
+        chrome.storage.session._store[vault.SESSION_KEY].dropped === true ||
+        !chrome.storage.session._store[vault.SESSION_KEY].umk,
+      'unusable session payload not treated as unlocked keys'
+    );
+  }
+
+  // -----------------------------------------------------------------------
+  // Overlapping setup is serialized; completeSetup rejects already configured
+  // -----------------------------------------------------------------------
+  {
+    const chrome = makeChromeMock();
+    const vault = loadVault(chrome);
+    vault._testOnly.setEnabled(true);
+    const p1 = vault.prepareSetup();
+    const p2 = vault.prepareSetup();
+    const first = await p1;
+    const second = await p2;
+    assert(first.recoveryDisplay !== second.recoveryDisplay, 'serialized prepare replaces pending');
+    const done = await vault.completeSetup({
+      passphrase: PASSPHRASE,
+      recoveryKeySavedConfirmed: true,
+      recoveryConfirm: second.recoveryDisplay
+    });
+    assert(done.configured && done.unlocked, 'latest pending setup commits');
+    await assertRejects(async () => {
+      await vault.completeSetup({
+        passphrase: PASSPHRASE,
+        recoveryKeySavedConfirmed: true,
+        recoveryConfirm: second.recoveryDisplay
+      });
+    }, 'completeSetup rejects already configured vault');
+  }
+
+  // -----------------------------------------------------------------------
   // Session structured-clone support path
   // -----------------------------------------------------------------------
   {

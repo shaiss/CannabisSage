@@ -37,9 +37,20 @@
   let meta = null;
   let sessionKeysSupported = null;
   let lockedReason = 'never_configured';
+  let sessionEpoch = 0;
+  let opQueue = Promise.resolve();
   let nowFn = function () {
     return Date.now();
   };
+
+  function enqueueOp(fn) {
+    const run = opQueue.then(fn, fn);
+    opQueue = run.then(
+      function () {},
+      function () {}
+    );
+    return run;
+  }
 
   function SyncVaultError(message) {
     const err = new Error(message || 'sync vault error');
@@ -344,8 +355,13 @@
   }
 
   async function persistSessionKeys(state) {
+    const epoch = sessionEpoch;
     const ok = await probeSessionCryptoKeySupport();
     if (!ok) {
+      await clearSessionKeys();
+      return false;
+    }
+    if (epoch !== sessionEpoch || !ring || ring.isLocked()) {
       await clearSessionKeys();
       return false;
     }
@@ -361,10 +377,71 @@
       last_touch: nowFn()
     };
     await storageSet(session, payload);
+    if (epoch !== sessionEpoch || !ring || ring.isLocked()) {
+      await clearSessionKeys();
+      return false;
+    }
     return true;
   }
 
-  function dropRing(reason) {
+  async function tryRestoreFromSession() {
+    if (ring && !ring.isLocked()) return true;
+    const session = storageArea('session');
+    if (!session) return false;
+    let got;
+    try {
+      got = await storageGet(session, SESSION_KEY);
+    } catch (e) {
+      await clearSessionKeys();
+      return false;
+    }
+    const stored = got[SESSION_KEY];
+    if (!stored || typeof stored !== 'object') return false;
+    if (!isCryptoKey(stored.umk)) {
+      await clearSessionKeys();
+      return false;
+    }
+    if (!meta || stored.account_id !== meta.account_id) {
+      await clearSessionKeys();
+      lockedReason = meta ? 'locked' : 'never_configured';
+      return false;
+    }
+    const idleMs =
+      stored.idle_timeout_ms != null ? stored.idle_timeout_ms : DEFAULT_IDLE_LOCK_MS;
+    if (
+      typeof stored.last_touch !== 'number' ||
+      nowFn() - stored.last_touch >= idleMs
+    ) {
+      await clearSessionKeys();
+      lockedReason = 'idle';
+      return false;
+    }
+    const deks = {};
+    const incoming = stored.deks || {};
+    const keys = Object.keys(incoming);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (!isCryptoKey(incoming[k])) {
+        await clearSessionKeys();
+        return false;
+      }
+      deks[k] = incoming[k];
+    }
+    try {
+      ring = sc.createKeyRing({ idleMs: idleMs, now: nowFn });
+      ring.unlock({ umk: stored.umk, deks: deks });
+      lockedReason = null;
+      return true;
+    } catch (e) {
+      ring = null;
+      await clearSessionKeys();
+      lockedReason = 'locked';
+      return false;
+    }
+  }
+
+  async function dropRing(reason) {
+    sessionEpoch += 1;
     if (ring) {
       try {
         ring.lock();
@@ -374,7 +451,7 @@
     }
     ring = null;
     lockedReason = reason || 'locked';
-    void clearSessionKeys();
+    await clearSessionKeys();
   }
 
   function statusSnapshot() {
@@ -400,165 +477,181 @@
     return meta;
   }
 
-  async function prepareSetup(opts) {
-    assertEnabled();
-    opts = opts || {};
-    if (opts.now && typeof opts.now === 'function') nowFn = opts.now;
-    const existing = await loadStoredVault();
-    if (existing && existing.account_id) throw SyncVaultError('already_configured');
+  function prepareSetup(opts) {
+    return enqueueOp(async function () {
+      assertEnabled();
+      opts = opts || {};
+      if (opts.now && typeof opts.now === 'function') nowFn = opts.now;
+      const existing = await loadStoredVault();
+      if (existing && existing.account_id) throw SyncVaultError('already_configured');
 
-    const recovery = await sc.generateRecoveryKey();
-    const accountId = opts.accountId || randomUuid();
-    pendingSetup = {
-      accountId: accountId,
-      recoveryBytes: recovery.keyBytes,
-      recoveryDisplay: recovery.display,
-      createdAt: nowFn()
-    };
-    return {
-      accountId: accountId,
-      recoveryDisplay: recovery.display
-    };
+      if (pendingSetup && pendingSetup.recoveryBytes) {
+        pendingSetup.recoveryBytes.fill(0);
+      }
+      const recovery = await sc.generateRecoveryKey();
+      const accountId = opts.accountId || randomUuid();
+      pendingSetup = {
+        accountId: accountId,
+        recoveryBytes: recovery.keyBytes,
+        recoveryDisplay: recovery.display,
+        createdAt: nowFn()
+      };
+      return {
+        accountId: accountId,
+        recoveryDisplay: recovery.display
+      };
+    });
   }
 
-  async function completeSetup(opts) {
-    assertEnabled();
-    opts = opts || {};
-    if (!pendingSetup) throw SyncVaultError('no_pending_setup');
-    if (opts.recoveryKeySavedConfirmed !== true) {
-      throw SyncVaultError('recovery_save_unconfirmed');
-    }
-    if (
-      typeof opts.recoveryConfirm !== 'string' ||
-      opts.recoveryConfirm !== pendingSetup.recoveryDisplay
-    ) {
-      throw SyncVaultError('recovery_confirm_mismatch');
-    }
-
-    const passphrase = sc.assertPassphrase(opts.passphrase);
-    const accountId = pendingSetup.accountId;
-    const recoveryBytes = pendingSetup.recoveryBytes;
-    const idleTimeoutMs =
-      opts.idleTimeoutMs != null ? opts.idleTimeoutMs : DEFAULT_IDLE_LOCK_MS;
-    if (typeof idleTimeoutMs !== 'number' || idleTimeoutMs < 0) throw SyncVaultError();
-
-    const slotMap = opts.slotToRecordType || DEFAULT_SLOT_TO_RECORD_TYPE;
-    const slotKeys = Object.keys(slotMap);
-    if (!slotKeys.length) throw SyncVaultError();
-
-    const umkRaw = global.crypto.getRandomValues(new Uint8Array(sc.KEY_BYTES));
-    const dekRaws = [];
-    try {
-      const umk = await (async function () {
-        // Import via wrap path helpers: generate non-extractable keys from raw.
-        const subtle = global.crypto.subtle;
-        return subtle.importKey('raw', umkRaw, 'HKDF', false, ['deriveKey']);
-      })();
-
-      const passWrap = await sc.wrapUmkWithPassphrase({
-        umkRaw: umkRaw,
-        passphrase: passphrase,
-        accountId: accountId,
-        wrapId: randomUuid(),
-        keyVersion: 1
-      });
-      const recWrap = await sc.wrapUmkWithRecovery({
-        umkRaw: umkRaw,
-        recoveryBytes: recoveryBytes,
-        accountId: accountId,
-        wrapId: randomUuid(),
-        keyVersion: 1
-      });
-
-      const dekWraps = [];
-      const deks = {};
-      for (let i = 0; i < slotKeys.length; i++) {
-        const slot = Number(slotKeys[i]);
-        if (!Number.isSafeInteger(slot) || slot < 0) throw SyncVaultError();
-        const dekRaw = global.crypto.getRandomValues(new Uint8Array(sc.KEY_BYTES));
-        dekRaws.push(dekRaw);
-        const dek = await global.crypto.subtle.importKey(
-          'raw',
-          dekRaw,
-          { name: 'AES-GCM', length: 256 },
-          false,
-          ['encrypt', 'decrypt']
-        );
-        deks[slot] = dek;
-        dekWraps.push(
-          await sc.wrapDek({
-            dekRaw: dekRaw,
-            umk: umk,
-            accountId: accountId,
-            dekSlot: slot,
-            umkKeyVersion: 1,
-            dekKeyVersion: 1
-          })
-        );
+  function completeSetup(opts) {
+    return enqueueOp(async function () {
+      assertEnabled();
+      opts = opts || {};
+      if (!pendingSetup) throw SyncVaultError('no_pending_setup');
+      const existing = await loadStoredVault();
+      if (existing && existing.account_id) throw SyncVaultError('already_configured');
+      if (opts.recoveryKeySavedConfirmed !== true) {
+        throw SyncVaultError('recovery_save_unconfirmed');
+      }
+      if (
+        typeof opts.recoveryConfirm !== 'string' ||
+        opts.recoveryConfirm !== pendingSetup.recoveryDisplay
+      ) {
+        throw SyncVaultError('recovery_confirm_mismatch');
       }
 
-      const record = {
-        format_version: FORMAT_VERSION,
-        account_id: accountId,
-        umk_key_version: 1,
-        dek_key_version: 1,
-        idle_timeout_ms: idleTimeoutMs,
-        slot_to_record_type: slotMap,
-        umk_wraps: [serializeUmkWrap(passWrap), serializeUmkWrap(recWrap)],
-        dek_wraps: dekWraps.map(serializeDekWrap)
-      };
-      await saveStoredVault(record);
-      meta = record;
+      const passphrase = sc.assertPassphrase(opts.passphrase);
+      const accountId = pendingSetup.accountId;
+      const recoveryBytes = pendingSetup.recoveryBytes;
+      const idleTimeoutMs =
+        opts.idleTimeoutMs != null ? opts.idleTimeoutMs : DEFAULT_IDLE_LOCK_MS;
+      if (typeof idleTimeoutMs !== 'number' || idleTimeoutMs < 0) throw SyncVaultError();
 
-      ring = sc.createKeyRing({ idleMs: idleTimeoutMs, now: nowFn });
-      ring.unlock({ umk: umk, deks: deks });
-      lockedReason = null;
-      await persistSessionKeys({
-        accountId: accountId,
-        umk: umk,
-        deks: deks,
-        umkKeyVersion: 1,
-        dekKeyVersion: 1,
-        idleTimeoutMs: idleTimeoutMs
-      });
+      const slotMap = opts.slotToRecordType || DEFAULT_SLOT_TO_RECORD_TYPE;
+      const slotKeys = Object.keys(slotMap);
+      if (!slotKeys.length) throw SyncVaultError();
 
-      // Clear pending recovery material after successful commit.
-      if (pendingSetup.recoveryBytes) pendingSetup.recoveryBytes.fill(0);
-      pendingSetup = null;
+      const umkRaw = global.crypto.getRandomValues(new Uint8Array(sc.KEY_BYTES));
+      const dekRaws = [];
+      try {
+        const umk = await (async function () {
+          // Import via wrap path helpers: generate non-extractable keys from raw.
+          const subtle = global.crypto.subtle;
+          return subtle.importKey('raw', umkRaw, 'HKDF', false, ['deriveKey']);
+        })();
 
-      return statusSnapshot();
-    } finally {
-      umkRaw.fill(0);
-      for (let i = 0; i < dekRaws.length; i++) dekRaws[i].fill(0);
-    }
+        const passWrap = await sc.wrapUmkWithPassphrase({
+          umkRaw: umkRaw,
+          passphrase: passphrase,
+          accountId: accountId,
+          wrapId: randomUuid(),
+          keyVersion: 1
+        });
+        const recWrap = await sc.wrapUmkWithRecovery({
+          umkRaw: umkRaw,
+          recoveryBytes: recoveryBytes,
+          accountId: accountId,
+          wrapId: randomUuid(),
+          keyVersion: 1
+        });
+
+        const dekWraps = [];
+        const deks = {};
+        for (let i = 0; i < slotKeys.length; i++) {
+          const slot = Number(slotKeys[i]);
+          if (!Number.isSafeInteger(slot) || slot < 0) throw SyncVaultError();
+          const dekRaw = global.crypto.getRandomValues(new Uint8Array(sc.KEY_BYTES));
+          dekRaws.push(dekRaw);
+          const dek = await global.crypto.subtle.importKey(
+            'raw',
+            dekRaw,
+            { name: 'AES-GCM', length: 256 },
+            false,
+            ['encrypt', 'decrypt']
+          );
+          deks[slot] = dek;
+          dekWraps.push(
+            await sc.wrapDek({
+              dekRaw: dekRaw,
+              umk: umk,
+              accountId: accountId,
+              dekSlot: slot,
+              umkKeyVersion: 1,
+              dekKeyVersion: 1
+            })
+          );
+        }
+
+        const record = {
+          format_version: FORMAT_VERSION,
+          account_id: accountId,
+          umk_key_version: 1,
+          dek_key_version: 1,
+          idle_timeout_ms: idleTimeoutMs,
+          slot_to_record_type: slotMap,
+          umk_wraps: [serializeUmkWrap(passWrap), serializeUmkWrap(recWrap)],
+          dek_wraps: dekWraps.map(serializeDekWrap)
+        };
+
+        const nextRing = sc.createKeyRing({ idleMs: idleTimeoutMs, now: nowFn });
+        nextRing.unlock({ umk: umk, deks: deks });
+        await saveStoredVault(record);
+        meta = record;
+        ring = nextRing;
+        lockedReason = null;
+        if (pendingSetup && pendingSetup.recoveryBytes) pendingSetup.recoveryBytes.fill(0);
+        pendingSetup = null;
+        try {
+          await persistSessionKeys({
+            accountId: accountId,
+            umk: umk,
+            deks: deks,
+            umkKeyVersion: 1,
+            dekKeyVersion: 1,
+            idleTimeoutMs: idleTimeoutMs
+          });
+        } catch (e) {
+          await clearSessionKeys();
+        }
+
+        return statusSnapshot();
+      } finally {
+        umkRaw.fill(0);
+        for (let i = 0; i < dekRaws.length; i++) dekRaws[i].fill(0);
+      }
+    });
   }
 
-  async function unlockWithPassphrase(passphrase) {
-    assertEnabled();
-    const stored = await ensureMetaLoaded();
-    if (!stored) throw SyncVaultError('not_configured');
-    const wraps = (stored.umk_wraps || [])
-      .map(deserializeUmkWrap)
-      .filter(function (w) {
-        return w.wrap_kind === 'passphrase';
-      });
-    if (!wraps.length) throw SyncVaultError();
-    const umk = await sc.unwrapUmkWithPassphrase(wraps[0], passphrase);
-    return unlockWithUmk(umk, stored);
+  function unlockWithPassphrase(passphrase) {
+    return enqueueOp(async function () {
+      assertEnabled();
+      const stored = await ensureMetaLoaded();
+      if (!stored) throw SyncVaultError('not_configured');
+      const wraps = (stored.umk_wraps || [])
+        .map(deserializeUmkWrap)
+        .filter(function (w) {
+          return w.wrap_kind === 'passphrase';
+        });
+      if (!wraps.length) throw SyncVaultError();
+      const umk = await sc.unwrapUmkWithPassphrase(wraps[0], passphrase);
+      return unlockWithUmk(umk, stored);
+    });
   }
 
-  async function unlockWithRecovery(recoveryInput) {
-    assertEnabled();
-    const stored = await ensureMetaLoaded();
-    if (!stored) throw SyncVaultError('not_configured');
-    const wraps = (stored.umk_wraps || [])
-      .map(deserializeUmkWrap)
-      .filter(function (w) {
-        return w.wrap_kind === 'recovery';
-      });
-    if (!wraps.length) throw SyncVaultError();
-    const umk = await sc.unwrapUmkWithRecovery(wraps[0], recoveryInput);
-    return unlockWithUmk(umk, stored);
+  function unlockWithRecovery(recoveryInput) {
+    return enqueueOp(async function () {
+      assertEnabled();
+      const stored = await ensureMetaLoaded();
+      if (!stored) throw SyncVaultError('not_configured');
+      const wraps = (stored.umk_wraps || [])
+        .map(deserializeUmkWrap)
+        .filter(function (w) {
+          return w.wrap_kind === 'recovery';
+        });
+      if (!wraps.length) throw SyncVaultError();
+      const umk = await sc.unwrapUmkWithRecovery(wraps[0], recoveryInput);
+      return unlockWithUmk(umk, stored);
+    });
   }
 
   async function unlockWithUmk(umk, stored) {
@@ -584,105 +677,133 @@
     return statusSnapshot();
   }
 
-  async function lock() {
-    assertEnabled();
-    dropRing('manual');
-    return statusSnapshot();
-  }
-
-  async function changePassphrase(opts) {
-    assertEnabled();
-    opts = opts || {};
-    if (!ring || ring.isLocked()) throw SyncVaultError('locked');
-    const stored = await ensureMetaLoaded();
-    if (!stored) throw SyncVaultError('not_configured');
-    const newPassphrase = sc.assertPassphrase(opts.newPassphrase);
-    if (opts.recoveryKey == null) throw SyncVaultError('recovery_required');
-
-    let recoveryBytes;
-    if (typeof opts.recoveryKey === 'string') {
-      recoveryBytes = await sc.decodeRecoveryKey(opts.recoveryKey);
-    } else {
-      recoveryBytes = new Uint8Array(opts.recoveryKey);
-      if (recoveryBytes.length !== sc.KEY_BYTES) throw SyncVaultError();
-    }
-
-    try {
-      const dekWraps = (stored.dek_wraps || []).map(deserializeDekWrap);
-      const newKeyVersion = stored.umk_key_version + 1;
-      const rotated = await sc.routineRotateUmk({
-        accountId: stored.account_id,
-        newKeyVersion: newKeyVersion,
-        currentUmk: ring.getUmk(),
-        umkWraps: [
-          {
-            wrapKind: 'passphrase',
-            passphrase: newPassphrase,
-            wrapId: randomUuid()
-          },
-          {
-            wrapKind: 'recovery',
-            recoveryBytes: recoveryBytes,
-            wrapId: randomUuid()
-          }
-        ],
-        dekWraps: dekWraps
-      });
-
-      const record = {
-        format_version: FORMAT_VERSION,
-        account_id: stored.account_id,
-        umk_key_version: newKeyVersion,
-        dek_key_version: stored.dek_key_version,
-        idle_timeout_ms: stored.idle_timeout_ms || DEFAULT_IDLE_LOCK_MS,
-        slot_to_record_type: stored.slot_to_record_type || DEFAULT_SLOT_TO_RECORD_TYPE,
-        umk_wraps: rotated.umkWraps.map(serializeUmkWrap),
-        dek_wraps: rotated.dekWraps.map(serializeDekWrap)
-      };
-      await saveStoredVault(record);
-      meta = record;
-
-      const deks = {};
-      for (let i = 0; i < rotated.dekWraps.length; i++) {
-        const w = rotated.dekWraps[i];
-        deks[w.dek_slot] = await sc.unwrapDek(w, rotated.umk);
-      }
-      ring = sc.createKeyRing({
-        idleMs: record.idle_timeout_ms,
-        now: nowFn
-      });
-      ring.unlock({ umk: rotated.umk, deks: deks });
-      lockedReason = null;
-      await persistSessionKeys({
-        accountId: record.account_id,
-        umk: rotated.umk,
-        deks: deks,
-        umkKeyVersion: record.umk_key_version,
-        dekKeyVersion: record.dek_key_version,
-        idleTimeoutMs: record.idle_timeout_ms
-      });
+  function lock() {
+    return enqueueOp(async function () {
+      assertEnabled();
+      await ensureMetaLoaded();
+      await dropRing('manual');
       return statusSnapshot();
-    } finally {
-      if (recoveryBytes && recoveryBytes.fill) recoveryBytes.fill(0);
-    }
+    });
   }
 
-  async function status() {
-    // Status is readable even when disabled (reports enabled:false).
-    if (!isEnabled()) {
-      return {
-        enabled: false,
-        configured: false,
-        unlocked: false,
-        lockedReason: 'disabled',
-        idleTimeoutMs: DEFAULT_IDLE_LOCK_MS
-      };
-    }
-    await ensureMetaLoaded();
-    if (ring && ring.isLocked()) {
-      dropRing('idle');
-    }
-    return statusSnapshot();
+  function changePassphrase(opts) {
+    return enqueueOp(async function () {
+      assertEnabled();
+      opts = opts || {};
+      await tryRestoreFromSession();
+      if (!ring || ring.isLocked()) throw SyncVaultError('locked');
+      const stored = await ensureMetaLoaded();
+      if (!stored) throw SyncVaultError('not_configured');
+      const newPassphrase = sc.assertPassphrase(opts.newPassphrase);
+      if (opts.recoveryKey == null) throw SyncVaultError('recovery_required');
+
+      let recoveryBytes;
+      if (typeof opts.recoveryKey === 'string') {
+        recoveryBytes = await sc.decodeRecoveryKey(opts.recoveryKey);
+      } else {
+        recoveryBytes = new Uint8Array(opts.recoveryKey);
+        if (recoveryBytes.length !== sc.KEY_BYTES) throw SyncVaultError();
+      }
+
+      const recWraps = (stored.umk_wraps || [])
+        .map(deserializeUmkWrap)
+        .filter(function (w) {
+          return w.wrap_kind === 'recovery';
+        });
+      if (!recWraps.length) throw SyncVaultError();
+      try {
+        await sc.unwrapUmkWithRecovery(recWraps[0], recoveryBytes);
+      } catch (e) {
+        if (recoveryBytes && recoveryBytes.fill) recoveryBytes.fill(0);
+        throw SyncVaultError('recovery_mismatch');
+      }
+
+      try {
+        const dekWraps = (stored.dek_wraps || []).map(deserializeDekWrap);
+        const newKeyVersion = stored.umk_key_version + 1;
+        const rotated = await sc.routineRotateUmk({
+          accountId: stored.account_id,
+          newKeyVersion: newKeyVersion,
+          currentUmk: ring.getUmk(),
+          umkWraps: [
+            {
+              wrapKind: 'passphrase',
+              passphrase: newPassphrase,
+              wrapId: randomUuid()
+            },
+            {
+              wrapKind: 'recovery',
+              recoveryBytes: recoveryBytes,
+              wrapId: randomUuid()
+            }
+          ],
+          dekWraps: dekWraps
+        });
+
+        const record = {
+          format_version: FORMAT_VERSION,
+          account_id: stored.account_id,
+          umk_key_version: newKeyVersion,
+          dek_key_version: stored.dek_key_version,
+          idle_timeout_ms: stored.idle_timeout_ms || DEFAULT_IDLE_LOCK_MS,
+          slot_to_record_type: stored.slot_to_record_type || DEFAULT_SLOT_TO_RECORD_TYPE,
+          umk_wraps: rotated.umkWraps.map(serializeUmkWrap),
+          dek_wraps: rotated.dekWraps.map(serializeDekWrap)
+        };
+        await saveStoredVault(record);
+        meta = record;
+
+        const deks = {};
+        for (let i = 0; i < rotated.dekWraps.length; i++) {
+          const w = rotated.dekWraps[i];
+          deks[w.dek_slot] = await sc.unwrapDek(w, rotated.umk);
+        }
+        ring = sc.createKeyRing({
+          idleMs: record.idle_timeout_ms,
+          now: nowFn
+        });
+        ring.unlock({ umk: rotated.umk, deks: deks });
+        lockedReason = null;
+        await persistSessionKeys({
+          accountId: record.account_id,
+          umk: rotated.umk,
+          deks: deks,
+          umkKeyVersion: record.umk_key_version,
+          dekKeyVersion: record.dek_key_version,
+          idleTimeoutMs: record.idle_timeout_ms
+        });
+        return statusSnapshot();
+      } finally {
+        if (recoveryBytes && recoveryBytes.fill) recoveryBytes.fill(0);
+      }
+    });
+  }
+
+  function status() {
+    return enqueueOp(async function () {
+      // Status is readable even when disabled (reports enabled:false).
+      if (!isEnabled()) {
+        return {
+          enabled: false,
+          configured: false,
+          unlocked: false,
+          lockedReason: 'disabled',
+          idleTimeoutMs: DEFAULT_IDLE_LOCK_MS
+        };
+      }
+      await ensureMetaLoaded();
+      if (!ring || (ring && ring.isLocked())) {
+        if (ring && ring.isLocked()) {
+          await dropRing('idle');
+        } else {
+          await tryRestoreFromSession();
+        }
+      }
+      if (ring && ring.isLocked()) {
+        await dropRing('idle');
+      }
+      return statusSnapshot();
+    });
   }
 
   function isExtensionInternalSender(sender) {
@@ -744,6 +865,7 @@
         not_configured: 1,
         locked: 1,
         recovery_required: 1,
+        recovery_mismatch: 1,
         unauthorized: 1,
         unknown_op: 1
       };
@@ -863,6 +985,8 @@
         sessionKeysSupported = null;
         lockedReason = 'never_configured';
         enabledOverride = null;
+        sessionEpoch = 0;
+        opQueue = Promise.resolve();
         nowFn = function () {
           return Date.now();
         };

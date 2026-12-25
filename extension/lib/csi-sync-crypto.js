@@ -152,7 +152,110 @@
   }
 
   function assertNonNegInt(n) {
-    if (typeof n !== 'number' || !Number.isInteger(n) || n < 0) throw SyncCryptoError();
+    if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 0) throw SyncCryptoError();
+  }
+
+  function hasToJsonHook(value) {
+    const seen = [];
+    let cur = value;
+    let depth = 0;
+    while (cur) {
+      if (depth > 32) return true;
+      for (let i = 0; i < seen.length; i++) {
+        if (seen[i] === cur) return true;
+      }
+      seen.push(cur);
+      depth += 1;
+      let desc;
+      try {
+        desc = Object.getOwnPropertyDescriptor(cur, 'toJSON');
+      } catch (e) {
+        return true;
+      }
+      if (desc) {
+        // Reject accessors without invoking them: a getter can change between
+        // validation and JSON.stringify.
+        if (typeof desc.get === 'function' || typeof desc.set === 'function') return true;
+        if (typeof desc.value === 'function') return true;
+      }
+      let next;
+      try {
+        next = Object.getPrototypeOf(cur);
+      } catch (e) {
+        return true;
+      }
+      if (next === cur) return true;
+      cur = next;
+    }
+    // JSON.stringify uses Get, which a Proxy can answer differently from the
+    // descriptor scan. Observe that value only after accessors are rejected.
+    try {
+      if (typeof value.toJSON === 'function') return true;
+    } catch (e) {
+      return true;
+    }
+    return false;
+  }
+
+  function assertJsonSafeValue(value) {
+    if (value === null) return;
+    const t = typeof value;
+    if (t === 'string' || t === 'boolean') return;
+    if (t === 'number') {
+      if (!Number.isFinite(value)) throw SyncCryptoError();
+      return;
+    }
+    if (Array.isArray(value)) {
+      if (hasToJsonHook(value)) throw SyncCryptoError();
+      for (let i = 0; i < value.length; i++) assertJsonSafeValue(value[i]);
+      return;
+    }
+    if (isPlainObject(value)) {
+      if (hasToJsonHook(value)) throw SyncCryptoError();
+      const keys = Object.keys(value);
+      for (let i = 0; i < keys.length; i++) assertJsonSafeValue(value[keys[i]]);
+      return;
+    }
+    throw SyncCryptoError();
+  }
+
+  function assertExactKeys(obj, expectedKeys) {
+    if (!isPlainObject(obj)) throw SyncCryptoError();
+    const keys = Object.keys(obj).sort();
+    if (keys.length !== expectedKeys.length) throw SyncCryptoError();
+    for (let i = 0; i < expectedKeys.length; i++) {
+      if (keys[i] !== expectedKeys[i]) throw SyncCryptoError();
+    }
+  }
+
+  function assertPassphraseKdfParams(kdf) {
+    assertExactKeys(kdf, ['alg', 'iterations', 'salt']);
+    if (kdf.alg !== 'PBKDF2-SHA-256') throw SyncCryptoError();
+    assertPbkdf2Iterations(kdf.iterations);
+    if (typeof kdf.salt !== 'string' || !kdf.salt) throw SyncCryptoError();
+  }
+
+  function assertSaltOnlyKdfParams(kdf) {
+    assertExactKeys(kdf, ['salt']);
+    if (typeof kdf.salt !== 'string' || !kdf.salt) throw SyncCryptoError();
+  }
+
+  function resolveFreshSalt(opts) {
+    opts = opts || {};
+    if (Object.prototype.hasOwnProperty.call(opts, 'salt')) {
+      throw SyncCryptoError();
+    }
+    return randomBytes(SALT_BYTES);
+  }
+
+  function resolveSaltForTest(opts) {
+    opts = opts || {};
+    if (Object.prototype.hasOwnProperty.call(opts, 'salt') && opts.salt != null) {
+      const salt = toU8(opts.salt);
+      if (salt.length !== SALT_BYTES) throw SyncCryptoError();
+      return salt;
+    }
+    return randomBytes(SALT_BYTES);
   }
 
   function assertPbkdf2Iterations(iterations) {
@@ -489,7 +592,7 @@
     ].join('|');
   }
 
-  async function wrapUmkWithPassphrase(opts) {
+  async function wrapUmkWithPassphraseInternal(opts, saltResolver) {
     opts = opts || {};
     const passphrase = assertPassphrase(opts.passphrase);
     const umkRaw = toU8(opts.umkRaw);
@@ -501,7 +604,7 @@
     const iterations =
       opts.iterations != null ? opts.iterations : PBKDF2_MIN_ITERATIONS;
     assertPbkdf2Iterations(iterations);
-    const salt = opts.salt ? toU8(opts.salt) : randomBytes(SALT_BYTES);
+    const salt = saltResolver(opts);
     if (salt.length !== SALT_BYTES) throw SyncCryptoError();
 
     const kdfParams = {
@@ -533,7 +636,11 @@
     };
   }
 
-  async function wrapUmkWithRecovery(opts) {
+  async function wrapUmkWithPassphrase(opts) {
+    return wrapUmkWithPassphraseInternal(opts, resolveFreshSalt);
+  }
+
+  async function wrapUmkWithRecoveryInternal(opts, saltResolver) {
     opts = opts || {};
     const umkRaw = toU8(opts.umkRaw);
     if (umkRaw.length !== KEY_BYTES) throw SyncCryptoError();
@@ -543,7 +650,7 @@
     assertUuid(opts.wrapId);
     assertNonNegInt(opts.keyVersion);
 
-    const salt = opts.salt ? toU8(opts.salt) : randomBytes(SALT_BYTES);
+    const salt = saltResolver(opts);
     if (salt.length !== SALT_BYTES) throw SyncCryptoError();
 
     const kdfParams = { salt: bytesToBase64Url(salt) };
@@ -571,17 +678,21 @@
     };
   }
 
+  async function wrapUmkWithRecovery(opts) {
+    return wrapUmkWithRecoveryInternal(opts, resolveFreshSalt);
+  }
+
   async function unwrapUmkWithPassphrase(row, passphrase) {
+    let raw = null;
     try {
       const p = assertPassphrase(passphrase);
       if (!row || row.wrap_kind !== WRAP_KINDS.passphrase) throw SyncCryptoError();
       assertFormatVersion(row.format_version);
       const nonce = assertNonce(row.nonce);
       const wrapped = assertCipherOrTag(row.wrapped_umk);
-      const kdf = row.kdf_params || {};
-      if (kdf.alg !== 'PBKDF2-SHA-256') throw SyncCryptoError();
+      const kdf = row.kdf_params;
+      assertPassphraseKdfParams(kdf);
       const iterations = kdf.iterations;
-      assertPbkdf2Iterations(iterations);
       const salt = base64UrlToBytes(kdf.salt);
       if (salt.length !== SALT_BYTES) throw SyncCryptoError();
       const aad = aadKeywrap(
@@ -597,16 +708,19 @@
         }
       );
       const wrapKey = await derivePassphraseWrapKey(p, salt, iterations);
-      const raw = await aesGcmDecrypt(wrapKey, nonce, wrapped, aad);
+      raw = await aesGcmDecrypt(wrapKey, nonce, wrapped, aad);
       if (raw.length !== KEY_BYTES) throw SyncCryptoError();
       return await importHkdfKey(raw);
     } catch (e) {
       if (e && e.name === 'SyncCryptoError') throw e;
       throw SyncCryptoError();
+    } finally {
+      if (raw) raw.fill(0);
     }
   }
 
   async function unwrapUmkWithRecovery(row, recoveryInput) {
+    let raw = null;
     try {
       if (!row || row.wrap_kind !== WRAP_KINDS.recovery) throw SyncCryptoError();
       assertFormatVersion(row.format_version);
@@ -619,7 +733,8 @@
         recoveryBytes = toU8(recoveryInput);
         if (recoveryBytes.length !== KEY_BYTES) throw SyncCryptoError();
       }
-      const kdf = row.kdf_params || {};
+      const kdf = row.kdf_params;
+      assertSaltOnlyKdfParams(kdf);
       const salt = base64UrlToBytes(kdf.salt);
       if (salt.length !== SALT_BYTES) throw SyncCryptoError();
       const aad = aadKeywrap(
@@ -631,16 +746,18 @@
         { salt: kdf.salt }
       );
       const wrapKey = await deriveHkdfWrapKey(recoveryBytes, salt, HKDF_INFO.recovery);
-      const raw = await aesGcmDecrypt(wrapKey, nonce, wrapped, aad);
+      raw = await aesGcmDecrypt(wrapKey, nonce, wrapped, aad);
       if (raw.length !== KEY_BYTES) throw SyncCryptoError();
       return await importHkdfKey(raw);
     } catch (e) {
       if (e && e.name === 'SyncCryptoError') throw e;
       throw SyncCryptoError();
+    } finally {
+      if (raw) raw.fill(0);
     }
   }
 
-  async function wrapDek(opts) {
+  async function wrapDekInternal(opts, saltResolver) {
     opts = opts || {};
     const dekRaw = toU8(opts.dekRaw);
     if (dekRaw.length !== KEY_BYTES) throw SyncCryptoError();
@@ -650,7 +767,7 @@
     assertNonNegInt(opts.umkKeyVersion);
     assertNonNegInt(opts.dekKeyVersion);
 
-    const salt = opts.salt ? toU8(opts.salt) : randomBytes(SALT_BYTES);
+    const salt = saltResolver(opts);
     if (salt.length !== SALT_BYTES) throw SyncCryptoError();
     const kdfParams = { salt: bytesToBase64Url(salt) };
     const aad = aadDekwrap(
@@ -677,12 +794,17 @@
     };
   }
 
+  async function wrapDek(opts) {
+    return wrapDekInternal(opts, resolveFreshSalt);
+  }
+
   async function unwrapDekRaw(row, umk) {
     if (!row || !isCryptoKey(umk)) throw SyncCryptoError();
     assertFormatVersion(row.format_version);
     const nonce = assertNonce(row.nonce);
     const wrapped = assertCipherOrTag(row.wrapped_dek);
-    const kdf = row.kdf_params || {};
+    const kdf = row.kdf_params;
+    assertSaltOnlyKdfParams(kdf);
     const salt = base64UrlToBytes(kdf.salt);
     if (salt.length !== SALT_BYTES) throw SyncCryptoError();
     const aad = aadDekwrap(
@@ -760,6 +882,7 @@
       schema_version: opts.schemaVersion,
       payload: opts.payload === undefined ? null : opts.payload
     };
+    assertJsonSafeValue(envelope);
     let jsonStr;
     try {
       jsonStr = JSON.stringify(envelope);
@@ -816,9 +939,15 @@
         throw SyncCryptoError();
       }
       if (!envelope || typeof envelope.record_type !== 'string') throw SyncCryptoError();
-      const slotMap = opts.slotToRecordType || {};
-      const expected = slotMap[row.dek_slot];
-      if (expected !== undefined && expected !== envelope.record_type) {
+      const slotMap = opts.slotToRecordType;
+      if (!isPlainObject(slotMap) || Object.keys(slotMap).length === 0) {
+        throw SyncCryptoError();
+      }
+      const slotKey = String(row.dek_slot);
+      if (!Object.prototype.hasOwnProperty.call(slotMap, slotKey)) {
+        throw SyncCryptoError();
+      }
+      if (slotMap[slotKey] !== envelope.record_type) {
         throw SyncCryptoError();
       }
       return {
@@ -1079,11 +1208,24 @@
         if (!isCryptoKey(incoming[keys[i]])) throw SyncCryptoError();
         nextDeks[slot] = incoming[keys[i]];
       }
+      // Optional lastTouch restores a prior idle window (session restore).
+      // Omit it for a fresh unlock, which starts idle from now.
+      let nextTouch = nowFn();
+      if (state.lastTouch != null) {
+        if (
+          typeof state.lastTouch !== 'number' ||
+          !Number.isFinite(state.lastTouch) ||
+          state.lastTouch > nextTouch
+        ) {
+          throw SyncCryptoError();
+        }
+        nextTouch = state.lastTouch;
+      }
       umk = state.umk;
       deks = nextDeks;
       locked = false;
       lockEventFired = false;
-      lastTouch = nowFn();
+      lastTouch = nextTouch;
     }
 
     function getUmk() {
@@ -1182,6 +1324,19 @@
       keywrap: buildKeywrapAad,
       dekwrap: buildDekwrapAad,
       record: buildRecordAad
+    },
+    // Test-only wrap helpers that may accept a caller-supplied salt.
+    // Production wrap/rotation entry points always generate a fresh CSPRNG salt.
+    _testOnly: {
+      wrapUmkWithPassphrase: function (opts) {
+        return wrapUmkWithPassphraseInternal(opts, resolveSaltForTest);
+      },
+      wrapUmkWithRecovery: function (opts) {
+        return wrapUmkWithRecoveryInternal(opts, resolveSaltForTest);
+      },
+      wrapDek: function (opts) {
+        return wrapDekInternal(opts, resolveSaltForTest);
+      }
     }
   };
 })(typeof globalThis !== 'undefined' ? globalThis : this);

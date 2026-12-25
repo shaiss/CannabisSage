@@ -1,0 +1,1160 @@
+/**
+ * Offline MV3 sync vault lifecycle (local wraps + in-memory key ring).
+ * Attaches CSI.syncVault. Requires CSI.syncCrypto. Makes no network calls.
+ * Gated behind SYNC_VAULT_ENABLED (default false).
+ */
+(function (global) {
+  'use strict';
+
+  const CSI = (global.CSI = global.CSI || {});
+  if (!CSI.syncCrypto) {
+    throw new Error('CSI syncCrypto missing');
+  }
+
+  const sc = CSI.syncCrypto;
+
+  // Off by default: zero visible UI or behavior change until explicitly enabled.
+  const SYNC_VAULT_ENABLED = false;
+
+  const STORAGE_KEY = 'csi_sync_vault';
+  const SESSION_KEY = 'csi_sync_vault_session';
+  const LOCK_GEN_KEY = 'csi_sync_vault_lock_gen';
+  const DEFAULT_IDLE_LOCK_MS = sc.DEFAULT_IDLE_LOCK_MS;
+  const FORMAT_VERSION = 1;
+
+  const DEFAULT_SLOT_TO_RECORD_TYPE = {
+    '0': 'taste_profile',
+    '1': 'taste_map',
+    '2': 'listing_filters',
+    '3': 'compare',
+    '4': 'saved_watch'
+  };
+
+  const HEX = '0123456789abcdef';
+
+  let enabledOverride = null;
+  let pendingSetup = null;
+  let ring = null;
+  let meta = null;
+  let sessionKeysSupported = null;
+  let lockedReason = 'never_configured';
+  let sessionEpoch = 0;
+  let lockEpoch = 0;
+  let opQueue = Promise.resolve();
+  let nowFn = function () {
+    return Date.now();
+  };
+
+  function enqueueOp(fn) {
+    const run = opQueue.then(fn, fn);
+    opQueue = run.then(
+      function () {},
+      function () {}
+    );
+    return run;
+  }
+
+  function SyncVaultError(message) {
+    const err = new Error(message || 'sync vault error');
+    err.name = 'SyncVaultError';
+    return err;
+  }
+
+  function isEnabled() {
+    if (enabledOverride !== null) return !!enabledOverride;
+    return SYNC_VAULT_ENABLED === true;
+  }
+
+  function assertEnabled() {
+    if (!isEnabled()) throw SyncVaultError('disabled');
+  }
+
+  function getChrome() {
+    return global.chrome;
+  }
+
+  function bytesToBase64Url(bytes) {
+    const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    let bin = '';
+    for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
+    const b64 =
+      typeof global.btoa === 'function'
+        ? global.btoa(bin)
+        : Buffer.from(u8).toString('base64');
+    return b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+  }
+
+  function base64UrlToBytes(str) {
+    if (typeof str !== 'string' || !str) throw SyncVaultError();
+    const b64 = str.replace(/-/g, '+').replace(/_/g, '/');
+    const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4));
+    const padded = b64 + pad;
+    let bin;
+    if (typeof global.atob === 'function') {
+      try {
+        bin = global.atob(padded);
+      } catch (e) {
+        throw SyncVaultError();
+      }
+    } else {
+      bin = Buffer.from(padded, 'base64').toString('binary');
+    }
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function byteToHex(n) {
+    return HEX[(n >>> 4) & 15] + HEX[n & 15];
+  }
+
+  function randomUuid() {
+    const c = global.crypto;
+    if (!c || typeof c.getRandomValues !== 'function') throw SyncVaultError();
+    const b = new Uint8Array(16);
+    c.getRandomValues(b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    return (
+      byteToHex(b[0]) +
+      byteToHex(b[1]) +
+      byteToHex(b[2]) +
+      byteToHex(b[3]) +
+      '-' +
+      byteToHex(b[4]) +
+      byteToHex(b[5]) +
+      '-' +
+      byteToHex(b[6]) +
+      byteToHex(b[7]) +
+      '-' +
+      byteToHex(b[8]) +
+      byteToHex(b[9]) +
+      '-' +
+      byteToHex(b[10]) +
+      byteToHex(b[11]) +
+      byteToHex(b[12]) +
+      byteToHex(b[13]) +
+      byteToHex(b[14]) +
+      byteToHex(b[15])
+    );
+  }
+
+  function storageArea(name) {
+    const chrome = getChrome();
+    if (!chrome || !chrome.storage || !chrome.storage[name]) return null;
+    return chrome.storage[name];
+  }
+
+  function storageGet(area, keys) {
+    return new Promise(function (resolve, reject) {
+      try {
+        area.get(keys, function (result) {
+          const chrome = getChrome();
+          if (chrome && chrome.runtime && chrome.runtime.lastError) {
+            reject(SyncVaultError());
+            return;
+          }
+          resolve(result || {});
+        });
+      } catch (e) {
+        reject(SyncVaultError());
+      }
+    });
+  }
+
+  function storageSet(area, obj) {
+    return new Promise(function (resolve, reject) {
+      try {
+        area.set(obj, function () {
+          const chrome = getChrome();
+          if (chrome && chrome.runtime && chrome.runtime.lastError) {
+            reject(SyncVaultError());
+            return;
+          }
+          resolve();
+        });
+      } catch (e) {
+        reject(SyncVaultError());
+      }
+    });
+  }
+
+  function storageRemove(area, keys) {
+    return new Promise(function (resolve, reject) {
+      try {
+        area.remove(keys, function () {
+          const chrome = getChrome();
+          if (chrome && chrome.runtime && chrome.runtime.lastError) {
+            reject(SyncVaultError());
+            return;
+          }
+          resolve();
+        });
+      } catch (e) {
+        reject(SyncVaultError());
+      }
+    });
+  }
+
+  function serializeUmkWrap(wrap) {
+    return {
+      account_id: wrap.account_id,
+      wrap_id: wrap.wrap_id,
+      wrap_kind: wrap.wrap_kind,
+      kdf_params: wrap.kdf_params,
+      format_version: wrap.format_version,
+      key_version: wrap.key_version,
+      nonce: bytesToBase64Url(wrap.nonce),
+      wrapped_umk: bytesToBase64Url(wrap.wrapped_umk)
+    };
+  }
+
+  function serializeDekWrap(wrap) {
+    return {
+      account_id: wrap.account_id,
+      dek_slot: wrap.dek_slot,
+      umk_key_version: wrap.umk_key_version,
+      dek_key_version: wrap.dek_key_version,
+      format_version: wrap.format_version,
+      kdf_params: wrap.kdf_params,
+      nonce: bytesToBase64Url(wrap.nonce),
+      wrapped_dek: bytesToBase64Url(wrap.wrapped_dek)
+    };
+  }
+
+  function deserializeUmkWrap(row) {
+    return {
+      account_id: row.account_id,
+      wrap_id: row.wrap_id,
+      wrap_kind: row.wrap_kind,
+      kdf_params: row.kdf_params,
+      format_version: row.format_version,
+      key_version: row.key_version,
+      nonce: base64UrlToBytes(row.nonce),
+      wrapped_umk: base64UrlToBytes(row.wrapped_umk)
+    };
+  }
+
+  function deserializeDekWrap(row) {
+    return {
+      account_id: row.account_id,
+      dek_slot: row.dek_slot,
+      umk_key_version: row.umk_key_version,
+      dek_key_version: row.dek_key_version,
+      format_version: row.format_version,
+      kdf_params: row.kdf_params,
+      nonce: base64UrlToBytes(row.nonce),
+      wrapped_dek: base64UrlToBytes(row.wrapped_dek)
+    };
+  }
+
+  function assertNoPlaintextInValue(value, path) {
+    if (value == null) return;
+    if (typeof value === 'string') {
+      if (
+        path.indexOf('passphrase') !== -1 ||
+        path.indexOf('recovery_key') !== -1 ||
+        path.indexOf('umk_raw') !== -1 ||
+        path.indexOf('dek_raw') !== -1
+      ) {
+        throw SyncVaultError();
+      }
+      return;
+    }
+    if (typeof value !== 'object') return;
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i++) {
+        assertNoPlaintextInValue(value[i], path + '[' + i + ']');
+      }
+      return;
+    }
+    const keys = Object.keys(value);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (
+        k === 'passphrase' ||
+        k === 'recovery_key' ||
+        k === 'recoveryKey' ||
+        k === 'umk_raw' ||
+        k === 'dek_raw' ||
+        k === 'keyBytes' ||
+        k === 'umk' ||
+        k === 'deks'
+      ) {
+        throw SyncVaultError();
+      }
+      assertNoPlaintextInValue(value[k], path + '.' + k);
+    }
+  }
+
+  async function loadStoredVault() {
+    const local = storageArea('local');
+    if (!local) throw SyncVaultError();
+    const result = await storageGet(local, STORAGE_KEY);
+    return result[STORAGE_KEY] || null;
+  }
+
+  async function saveStoredVault(record) {
+    assertNoPlaintextInValue(record, STORAGE_KEY);
+    const local = storageArea('local');
+    if (!local) throw SyncVaultError();
+    const sync = storageArea('sync');
+    // Never write vault material to chrome.storage.sync.
+    if (sync) {
+      const syncHit = await storageGet(sync, STORAGE_KEY);
+      if (syncHit && syncHit[STORAGE_KEY] != null) throw SyncVaultError();
+    }
+    const payload = {};
+    payload[STORAGE_KEY] = record;
+    await storageSet(local, payload);
+  }
+
+  function isCryptoKey(k) {
+    const Ctor = global.CryptoKey;
+    if (typeof Ctor === 'function') {
+      try {
+        if (k instanceof Ctor) return true;
+      } catch (e) {
+        /* cross-realm */
+      }
+    }
+    return !!(k && typeof k === 'object' && k.type && k.algorithm && k.algorithm.name);
+  }
+
+  async function probeSessionCryptoKeySupport() {
+    if (sessionKeysSupported !== null) return sessionKeysSupported;
+    const session = storageArea('session');
+    if (!session) {
+      sessionKeysSupported = false;
+      return false;
+    }
+    const probeKey = '__csi_vault_ck_probe__';
+    try {
+      const dek = await sc.generateDek();
+      const obj = {};
+      obj[probeKey] = dek;
+      await storageSet(session, obj);
+      const got = await storageGet(session, probeKey);
+      await storageRemove(session, probeKey);
+      sessionKeysSupported = isCryptoKey(got[probeKey]);
+    } catch (e) {
+      sessionKeysSupported = false;
+      try {
+        await storageRemove(session, probeKey);
+      } catch (e2) {
+        /* ignore */
+      }
+    }
+    return sessionKeysSupported;
+  }
+
+  async function readLockGen() {
+    const local = storageArea('local');
+    if (!local) throw SyncVaultError();
+    const result = await storageGet(local, LOCK_GEN_KEY);
+    const n = result[LOCK_GEN_KEY];
+    if (n == null) return 0;
+    if (!Number.isSafeInteger(n) || n < 0) throw SyncVaultError();
+    return n;
+  }
+
+  async function bumpLockGen() {
+    const next = (await readLockGen()) + 1;
+    if (!Number.isSafeInteger(next) || next < 1) throw SyncVaultError();
+    const local = storageArea('local');
+    if (!local) throw SyncVaultError();
+    const payload = {};
+    payload[LOCK_GEN_KEY] = next;
+    await storageSet(local, payload);
+    return next;
+  }
+
+  async function sessionPayloadPresent() {
+    const session = storageArea('session');
+    if (!session) return false;
+    const got = await storageGet(session, SESSION_KEY);
+    const stored = got[SESSION_KEY];
+    if (stored == null) return false;
+    if (stored && typeof stored === 'object' && stored.locked === true && !stored.umk) {
+      return false;
+    }
+    return true;
+  }
+
+  async function clearSessionKeys() {
+    const session = storageArea('session');
+    if (!session) return true;
+    try {
+      await storageRemove(session, SESSION_KEY);
+    } catch (e) {
+      try {
+        const tomb = {};
+        tomb[SESSION_KEY] = { locked: true };
+        await storageSet(session, tomb);
+      } catch (e2) {
+        /* fall through to presence check */
+      }
+    }
+    try {
+      return !(await sessionPayloadPresent());
+    } catch (e) {
+      return false;
+    }
+  }
+
+  async function persistSessionKeys(state) {
+    try {
+      const epoch = sessionEpoch;
+      const ok = await probeSessionCryptoKeySupport();
+      if (!ok) {
+        await clearSessionKeys();
+        return false;
+      }
+      if (epoch !== sessionEpoch || !ring || ring.isLocked()) {
+        await clearSessionKeys();
+        return false;
+      }
+      const session = storageArea('session');
+      let lockGen;
+      try {
+        lockGen = await readLockGen();
+      } catch (e) {
+        // A lock-generation read failure is not a CryptoKey probe failure.
+        // Skip this persist, but leave session support cached so a later
+        // unlock can persist again once the generation is readable.
+        await clearSessionKeys();
+        return false;
+      }
+      const payload = {};
+      payload[SESSION_KEY] = {
+        account_id: state.accountId,
+        umk: state.umk,
+        deks: state.deks,
+        umk_key_version: state.umkKeyVersion,
+        dek_key_version: state.dekKeyVersion,
+        idle_timeout_ms: state.idleTimeoutMs,
+        last_touch: state.lastTouch != null ? state.lastTouch : nowFn(),
+        lock_gen: lockGen
+      };
+      try {
+        await storageSet(session, payload);
+      } catch (e) {
+        sessionKeysSupported = false;
+        await clearSessionKeys();
+        return false;
+      }
+      if (epoch !== sessionEpoch || !ring || ring.isLocked()) {
+        await clearSessionKeys();
+        return false;
+      }
+      return true;
+    } catch (e) {
+      try {
+        await clearSessionKeys();
+      } catch (e2) {
+        /* ignore */
+      }
+      return false;
+    }
+  }
+
+  function idleTimeoutOrDefault(value) {
+    return value != null ? value : DEFAULT_IDLE_LOCK_MS;
+  }
+
+  async function tryRestoreFromSession() {
+    if (ring && !ring.isLocked()) return true;
+    const session = storageArea('session');
+    if (!session) return false;
+    let got;
+    try {
+      got = await storageGet(session, SESSION_KEY);
+    } catch (e) {
+      await clearSessionKeys();
+      return false;
+    }
+    const stored = got[SESSION_KEY];
+    if (!stored || typeof stored !== 'object') return false;
+    if (!isCryptoKey(stored.umk)) {
+      await clearSessionKeys();
+      return false;
+    }
+    if (!meta || stored.account_id !== meta.account_id) {
+      await clearSessionKeys();
+      lockedReason = meta ? 'locked' : 'never_configured';
+      return false;
+    }
+    let lockGen;
+    try {
+      lockGen = await readLockGen();
+    } catch (e) {
+      await clearSessionKeys();
+      lockedReason = 'locked';
+      return false;
+    }
+    if (
+      !Number.isSafeInteger(stored.lock_gen) ||
+      stored.lock_gen !== lockGen ||
+      !Number.isSafeInteger(stored.umk_key_version) ||
+      stored.umk_key_version !== meta.umk_key_version ||
+      !Number.isSafeInteger(stored.dek_key_version) ||
+      stored.dek_key_version !== meta.dek_key_version
+    ) {
+      await clearSessionKeys();
+      lockedReason = 'locked';
+      return false;
+    }
+    const idleMs =
+      stored.idle_timeout_ms != null ? stored.idle_timeout_ms : DEFAULT_IDLE_LOCK_MS;
+    const now = nowFn();
+    if (
+      typeof stored.last_touch !== 'number' ||
+      !Number.isFinite(stored.last_touch) ||
+      stored.last_touch > now ||
+      now - stored.last_touch >= idleMs
+    ) {
+      await clearSessionKeys();
+      lockedReason = 'idle';
+      return false;
+    }
+    const deks = {};
+    const incoming = stored.deks || {};
+    const keys = Object.keys(incoming);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (!isCryptoKey(incoming[k])) {
+        await clearSessionKeys();
+        return false;
+      }
+      deks[k] = incoming[k];
+    }
+    try {
+      ring = sc.createKeyRing({ idleMs: idleMs, now: nowFn });
+      ring.unlock({ umk: stored.umk, deks: deks, lastTouch: stored.last_touch });
+      if (ring.isLocked()) {
+        ring = null;
+        await clearSessionKeys();
+        lockedReason = 'idle';
+        return false;
+      }
+      lockedReason = null;
+      return true;
+    } catch (e) {
+      ring = null;
+      await clearSessionKeys();
+      lockedReason = 'locked';
+      return false;
+    }
+  }
+
+  async function dropRing(reason) {
+    sessionEpoch += 1;
+    lockEpoch += 1;
+    if (ring) {
+      try {
+        ring.lock();
+      } catch (e) {
+        /* ignore */
+      }
+    }
+    ring = null;
+    lockedReason = reason || 'locked';
+    // Bump the durable generation before clearing session keys so a failed
+    // remove cannot restore leftover keys on the next status call.
+    let bumped = false;
+    try {
+      await bumpLockGen();
+      bumped = true;
+    } catch (e) {
+      /* clear is the remaining backstop */
+    }
+    const cleared = await clearSessionKeys();
+    if (!bumped && !cleared) throw SyncVaultError();
+  }
+
+  function statusSnapshot() {
+    const unlocked = !!(ring && !ring.isLocked());
+    return {
+      enabled: isEnabled(),
+      configured: !!(meta && meta.account_id),
+      unlocked: unlocked,
+      lockedReason: unlocked ? null : lockedReason,
+      idleTimeoutMs: idleTimeoutOrDefault(meta && meta.idle_timeout_ms)
+    };
+  }
+
+  async function ensureMetaLoaded() {
+    if (meta) return meta;
+    const stored = await loadStoredVault();
+    if (stored) {
+      meta = stored;
+      if (!ring) lockedReason = 'locked';
+    } else {
+      lockedReason = 'never_configured';
+    }
+    return meta;
+  }
+
+  function prepareSetup(opts) {
+    return enqueueOp(async function () {
+      assertEnabled();
+      opts = opts || {};
+      if (opts.now && typeof opts.now === 'function') nowFn = opts.now;
+      const existing = await loadStoredVault();
+      if (existing && existing.account_id) throw SyncVaultError('already_configured');
+
+      if (pendingSetup && pendingSetup.recoveryBytes) {
+        pendingSetup.recoveryBytes.fill(0);
+      }
+      // Drop pending immediately so a failed regenerate cannot leave a
+      // recovery display paired with zeroed key bytes.
+      pendingSetup = null;
+      const recovery = await sc.generateRecoveryKey();
+      const accountId = opts.accountId || randomUuid();
+      pendingSetup = {
+        accountId: accountId,
+        recoveryBytes: recovery.keyBytes,
+        recoveryDisplay: recovery.display,
+        createdAt: nowFn()
+      };
+      return {
+        accountId: accountId,
+        recoveryDisplay: recovery.display
+      };
+    });
+  }
+
+  function completeSetup(opts) {
+    return enqueueOp(async function () {
+      assertEnabled();
+      opts = opts || {};
+      if (!pendingSetup) throw SyncVaultError('no_pending_setup');
+      const existing = await loadStoredVault();
+      if (existing && existing.account_id) throw SyncVaultError('already_configured');
+      if (opts.recoveryKeySavedConfirmed !== true) {
+        throw SyncVaultError('recovery_save_unconfirmed');
+      }
+      if (
+        typeof opts.recoveryConfirm !== 'string' ||
+        opts.recoveryConfirm !== pendingSetup.recoveryDisplay
+      ) {
+        throw SyncVaultError('recovery_confirm_mismatch');
+      }
+
+      const passphrase = sc.assertPassphrase(opts.passphrase);
+      const accountId = pendingSetup.accountId;
+      const recoveryBytes = pendingSetup.recoveryBytes;
+      const idleTimeoutMs =
+        opts.idleTimeoutMs != null ? opts.idleTimeoutMs : DEFAULT_IDLE_LOCK_MS;
+      if (typeof idleTimeoutMs !== 'number' || idleTimeoutMs < 0) throw SyncVaultError();
+
+      const slotMap = opts.slotToRecordType || DEFAULT_SLOT_TO_RECORD_TYPE;
+      const slotKeys = Object.keys(slotMap);
+      if (!slotKeys.length) throw SyncVaultError();
+
+      const umkRaw = global.crypto.getRandomValues(new Uint8Array(sc.KEY_BYTES));
+      const dekRaws = [];
+      try {
+        const umk = await (async function () {
+          // Import via wrap path helpers: generate non-extractable keys from raw.
+          const subtle = global.crypto.subtle;
+          return subtle.importKey('raw', umkRaw, 'HKDF', false, ['deriveKey']);
+        })();
+
+        const passWrap = await sc.wrapUmkWithPassphrase({
+          umkRaw: umkRaw,
+          passphrase: passphrase,
+          accountId: accountId,
+          wrapId: randomUuid(),
+          keyVersion: 1
+        });
+        const recWrap = await sc.wrapUmkWithRecovery({
+          umkRaw: umkRaw,
+          recoveryBytes: recoveryBytes,
+          accountId: accountId,
+          wrapId: randomUuid(),
+          keyVersion: 1
+        });
+
+        const dekWraps = [];
+        const deks = {};
+        const seenSlots = new Set();
+        for (let i = 0; i < slotKeys.length; i++) {
+          const slot = Number(slotKeys[i]);
+          if (!Number.isSafeInteger(slot) || slot < 0) throw SyncVaultError();
+          if (seenSlots.has(slot)) throw SyncVaultError();
+          seenSlots.add(slot);
+          const dekRaw = global.crypto.getRandomValues(new Uint8Array(sc.KEY_BYTES));
+          dekRaws.push(dekRaw);
+          const dek = await global.crypto.subtle.importKey(
+            'raw',
+            dekRaw,
+            { name: 'AES-GCM', length: 256 },
+            false,
+            ['encrypt', 'decrypt']
+          );
+          deks[slot] = dek;
+          dekWraps.push(
+            await sc.wrapDek({
+              dekRaw: dekRaw,
+              umk: umk,
+              accountId: accountId,
+              dekSlot: slot,
+              umkKeyVersion: 1,
+              dekKeyVersion: 1
+            })
+          );
+        }
+
+        const record = {
+          format_version: FORMAT_VERSION,
+          account_id: accountId,
+          umk_key_version: 1,
+          dek_key_version: 1,
+          idle_timeout_ms: idleTimeoutMs,
+          slot_to_record_type: slotMap,
+          umk_wraps: [serializeUmkWrap(passWrap), serializeUmkWrap(recWrap)],
+          dek_wraps: dekWraps.map(serializeDekWrap)
+        };
+
+        const startedLockEpoch = lockEpoch;
+        const lastTouch = nowFn();
+        const nextRing = sc.createKeyRing({ idleMs: idleTimeoutMs, now: nowFn });
+        nextRing.unlock({ umk: umk, deks: deks, lastTouch: lastTouch });
+        await saveStoredVault(record);
+        if (startedLockEpoch !== lockEpoch) {
+          throw SyncVaultError('locked');
+        }
+        meta = record;
+        ring = nextRing;
+        lockedReason = null;
+        if (pendingSetup && pendingSetup.recoveryBytes) pendingSetup.recoveryBytes.fill(0);
+        pendingSetup = null;
+        try {
+          await persistSessionKeys({
+            accountId: accountId,
+            umk: umk,
+            deks: deks,
+            umkKeyVersion: 1,
+            dekKeyVersion: 1,
+            idleTimeoutMs: idleTimeoutMs,
+            lastTouch: lastTouch
+          });
+        } catch (e) {
+          await clearSessionKeys();
+        }
+
+        return statusSnapshot();
+      } finally {
+        umkRaw.fill(0);
+        for (let i = 0; i < dekRaws.length; i++) dekRaws[i].fill(0);
+      }
+    });
+  }
+
+  function unlockWithPassphrase(passphrase) {
+    return enqueueOp(async function () {
+      assertEnabled();
+      const stored = await ensureMetaLoaded();
+      if (!stored) throw SyncVaultError('not_configured');
+      const wraps = (stored.umk_wraps || [])
+        .map(deserializeUmkWrap)
+        .filter(function (w) {
+          return w.wrap_kind === 'passphrase';
+        });
+      if (!wraps.length) throw SyncVaultError();
+      const startedLockEpoch = lockEpoch;
+      const umk = await sc.unwrapUmkWithPassphrase(wraps[0], passphrase);
+      return unlockWithUmk(umk, stored, startedLockEpoch);
+    });
+  }
+
+  function unlockWithRecovery(recoveryInput) {
+    return enqueueOp(async function () {
+      assertEnabled();
+      const stored = await ensureMetaLoaded();
+      if (!stored) throw SyncVaultError('not_configured');
+      const wraps = (stored.umk_wraps || [])
+        .map(deserializeUmkWrap)
+        .filter(function (w) {
+          return w.wrap_kind === 'recovery';
+        });
+      if (!wraps.length) throw SyncVaultError();
+      const startedLockEpoch = lockEpoch;
+      const umk = await sc.unwrapUmkWithRecovery(wraps[0], recoveryInput);
+      return unlockWithUmk(umk, stored, startedLockEpoch);
+    });
+  }
+
+  async function unlockWithUmk(umk, stored, startedLockEpoch) {
+    const dekWraps = (stored.dek_wraps || []).map(deserializeDekWrap);
+    const deks = {};
+    for (let i = 0; i < dekWraps.length; i++) {
+      const w = dekWraps[i];
+      deks[w.dek_slot] = await sc.unwrapDek(w, umk);
+    }
+    if (startedLockEpoch !== lockEpoch) throw SyncVaultError('locked');
+    const idleTimeoutMs = idleTimeoutOrDefault(stored.idle_timeout_ms);
+    const lastTouch = nowFn();
+    ring = sc.createKeyRing({ idleMs: idleTimeoutMs, now: nowFn });
+    ring.unlock({ umk: umk, deks: deks, lastTouch: lastTouch });
+    lockedReason = null;
+    meta = stored;
+    await persistSessionKeys({
+      accountId: stored.account_id,
+      umk: umk,
+      deks: deks,
+      umkKeyVersion: stored.umk_key_version,
+      dekKeyVersion: stored.dek_key_version,
+      idleTimeoutMs: idleTimeoutMs,
+      lastTouch: lastTouch
+    });
+    return statusSnapshot();
+  }
+
+  function lock() {
+    return enqueueOp(async function () {
+      assertEnabled();
+      await ensureMetaLoaded();
+      await dropRing('manual');
+      return statusSnapshot();
+    });
+  }
+
+  function changePassphrase(opts) {
+    return enqueueOp(async function () {
+      assertEnabled();
+      opts = opts || {};
+      const stored = await ensureMetaLoaded();
+      if (!stored) throw SyncVaultError('not_configured');
+      if (lockedReason !== 'manual' && lockedReason !== 'idle') {
+        await tryRestoreFromSession();
+      }
+      if (!ring || ring.isLocked()) throw SyncVaultError('locked');
+      const newPassphrase = sc.assertPassphrase(opts.newPassphrase);
+      if (opts.recoveryKey == null) throw SyncVaultError('recovery_required');
+
+      let recoveryBytes;
+      if (typeof opts.recoveryKey === 'string') {
+        recoveryBytes = await sc.decodeRecoveryKey(opts.recoveryKey);
+      } else {
+        recoveryBytes = new Uint8Array(opts.recoveryKey);
+        if (recoveryBytes.length !== sc.KEY_BYTES) throw SyncVaultError();
+      }
+
+      const recWraps = (stored.umk_wraps || [])
+        .map(deserializeUmkWrap)
+        .filter(function (w) {
+          return w.wrap_kind === 'recovery';
+        });
+      if (!recWraps.length) throw SyncVaultError();
+      try {
+        await sc.unwrapUmkWithRecovery(recWraps[0], recoveryBytes);
+      } catch (e) {
+        if (recoveryBytes && recoveryBytes.fill) recoveryBytes.fill(0);
+        throw SyncVaultError('recovery_mismatch');
+      }
+
+      try {
+        const startedLockEpoch = lockEpoch;
+        const dekWraps = (stored.dek_wraps || []).map(deserializeDekWrap);
+        const newKeyVersion = stored.umk_key_version + 1;
+        const rotated = await sc.routineRotateUmk({
+          accountId: stored.account_id,
+          newKeyVersion: newKeyVersion,
+          currentUmk: ring.getUmk(),
+          umkWraps: [
+            {
+              wrapKind: 'passphrase',
+              passphrase: newPassphrase,
+              wrapId: randomUuid()
+            },
+            {
+              wrapKind: 'recovery',
+              recoveryBytes: recoveryBytes,
+              wrapId: randomUuid()
+            }
+          ],
+          dekWraps: dekWraps
+        });
+
+        const record = {
+          format_version: FORMAT_VERSION,
+          account_id: stored.account_id,
+          umk_key_version: newKeyVersion,
+          dek_key_version: stored.dek_key_version,
+          idle_timeout_ms: idleTimeoutOrDefault(stored.idle_timeout_ms),
+          slot_to_record_type: stored.slot_to_record_type || DEFAULT_SLOT_TO_RECORD_TYPE,
+          umk_wraps: rotated.umkWraps.map(serializeUmkWrap),
+          dek_wraps: rotated.dekWraps.map(serializeDekWrap)
+        };
+        await saveStoredVault(record);
+        meta = record;
+
+        const deks = {};
+        for (let i = 0; i < rotated.dekWraps.length; i++) {
+          const w = rotated.dekWraps[i];
+          deks[w.dek_slot] = await sc.unwrapDek(w, rotated.umk);
+        }
+        ring = sc.createKeyRing({
+          idleMs: record.idle_timeout_ms,
+          now: nowFn
+        });
+        if (startedLockEpoch !== lockEpoch) {
+          await dropRing('manual');
+          throw SyncVaultError('locked');
+        }
+        const lastTouch = nowFn();
+        ring.unlock({ umk: rotated.umk, deks: deks, lastTouch: lastTouch });
+        lockedReason = null;
+        await persistSessionKeys({
+          accountId: record.account_id,
+          umk: rotated.umk,
+          deks: deks,
+          umkKeyVersion: record.umk_key_version,
+          dekKeyVersion: record.dek_key_version,
+          idleTimeoutMs: record.idle_timeout_ms,
+          lastTouch: lastTouch
+        });
+        return statusSnapshot();
+      } finally {
+        if (recoveryBytes && recoveryBytes.fill) recoveryBytes.fill(0);
+      }
+    });
+  }
+
+  function status() {
+    return enqueueOp(async function () {
+      // Status is readable even when disabled (reports enabled:false).
+      if (!isEnabled()) {
+        return {
+          enabled: false,
+          configured: false,
+          unlocked: false,
+          lockedReason: 'disabled',
+          idleTimeoutMs: DEFAULT_IDLE_LOCK_MS
+        };
+      }
+      await ensureMetaLoaded();
+      if (!ring || (ring && ring.isLocked())) {
+        if (ring && ring.isLocked()) {
+          try {
+            await dropRing('idle');
+          } catch (e) {
+            ring = null;
+            lockedReason = 'idle';
+          }
+        } else if (lockedReason !== 'manual' && lockedReason !== 'idle') {
+          // An explicit lock in this worker must not be undone by leftover
+          // session keys if session removal failed.
+          await tryRestoreFromSession();
+        }
+      }
+      if (ring && ring.isLocked()) {
+        try {
+          await dropRing('idle');
+        } catch (e) {
+          ring = null;
+          lockedReason = 'idle';
+        }
+      }
+      return statusSnapshot();
+    });
+  }
+
+  function isExtensionInternalSender(sender) {
+    const chrome = getChrome();
+    if (!chrome || !chrome.runtime) return false;
+    if (!sender || sender.id !== chrome.runtime.id) return false;
+    if (sender.tab) return false;
+    return true;
+  }
+
+  async function handleRuntimeMessage(message, sender) {
+    if (!message || message.type !== 'CSI_SYNC_VAULT') {
+      return null;
+    }
+    if (!isExtensionInternalSender(sender)) {
+      return { ok: false, error: 'unauthorized' };
+    }
+    if (!isEnabled()) {
+      return { ok: false, error: 'disabled' };
+    }
+
+    const op = message.op;
+    const payload = message.payload || {};
+    try {
+      if (op === 'status') return { ok: true, status: await status() };
+      if (op === 'prepareSetup') {
+        return { ok: true, setup: await prepareSetup(payload) };
+      }
+      if (op === 'completeSetup') {
+        return { ok: true, status: await completeSetup(payload) };
+      }
+      if (op === 'unlockPassphrase') {
+        return {
+          ok: true,
+          status: await unlockWithPassphrase(payload.passphrase)
+        };
+      }
+      if (op === 'unlockRecovery') {
+        return {
+          ok: true,
+          status: await unlockWithRecovery(payload.recoveryKey)
+        };
+      }
+      if (op === 'lock') return { ok: true, status: await lock() };
+      if (op === 'changePassphrase') {
+        return { ok: true, status: await changePassphrase(payload) };
+      }
+      return { ok: false, error: 'unknown_op' };
+    } catch (e) {
+      const code =
+        e && e.message && typeof e.message === 'string' ? e.message : 'error';
+      // Never return key material; allow a small closed set of safe codes.
+      const safe = {
+        disabled: 1,
+        already_configured: 1,
+        no_pending_setup: 1,
+        recovery_save_unconfirmed: 1,
+        recovery_confirm_mismatch: 1,
+        not_configured: 1,
+        locked: 1,
+        recovery_required: 1,
+        recovery_mismatch: 1,
+        unauthorized: 1,
+        unknown_op: 1
+      };
+      return { ok: false, error: safe[code] ? code : 'error' };
+    }
+  }
+
+  /**
+   * Optional popup mount. When disabled, performs no DOM changes.
+   */
+  function mountPopupUi(doc) {
+    if (!isEnabled()) return false;
+    if (!doc || !doc.body) return false;
+    if (doc.getElementById('csi-sync-vault-section')) return true;
+
+    const section = doc.createElement('section');
+    section.id = 'csi-sync-vault-section';
+    section.setAttribute('data-csi-sync-vault', '1');
+
+    const h2 = doc.createElement('h2');
+    h2.textContent = 'Local vault';
+    section.appendChild(h2);
+
+    const hint = doc.createElement('p');
+    hint.className = 'hint';
+    hint.textContent =
+      'Offline encrypted vault for this device. If you lose both your passphrase and recovery key, data is unrecoverable by design.';
+    section.appendChild(hint);
+
+    const statusEl = doc.createElement('p');
+    statusEl.id = 'csi-vault-status';
+    statusEl.className = 'hint';
+    statusEl.textContent = 'Vault: checking...';
+    section.appendChild(statusEl);
+
+    const lockBtn = doc.createElement('button');
+    lockBtn.type = 'button';
+    lockBtn.id = 'csi-vault-lock';
+    lockBtn.textContent = 'Lock vault';
+    section.appendChild(lockBtn);
+
+    const actions = doc.querySelector('.actions');
+    if (actions && actions.parentNode) {
+      actions.parentNode.insertBefore(section, actions);
+    } else {
+      doc.body.appendChild(section);
+    }
+
+    lockBtn.addEventListener('click', function () {
+      const chrome = getChrome();
+      if (!chrome || !chrome.runtime || !chrome.runtime.sendMessage) return;
+      chrome.runtime.sendMessage(
+        { type: 'CSI_SYNC_VAULT', op: 'lock' },
+        function () {
+          void (chrome.runtime && chrome.runtime.lastError);
+          refreshPopupStatus(statusEl);
+        }
+      );
+    });
+    refreshPopupStatus(statusEl);
+    return true;
+  }
+
+  function refreshPopupStatus(statusEl) {
+    if (!statusEl) return;
+    const chrome = getChrome();
+    if (!chrome || !chrome.runtime || !chrome.runtime.sendMessage) {
+      statusEl.textContent = 'Vault: unavailable';
+      return;
+    }
+    chrome.runtime.sendMessage(
+      { type: 'CSI_SYNC_VAULT', op: 'status' },
+      function (resp) {
+        void (chrome.runtime && chrome.runtime.lastError);
+        if (!resp || !resp.ok || !resp.status) {
+          statusEl.textContent = 'Vault: unavailable';
+          return;
+        }
+        const s = resp.status;
+        if (!s.configured) statusEl.textContent = 'Vault: not configured';
+        else if (s.unlocked) statusEl.textContent = 'Vault: unlocked';
+        else statusEl.textContent = 'Vault: locked';
+      }
+    );
+  }
+
+  CSI.syncVault = {
+    ENABLED: SYNC_VAULT_ENABLED,
+    STORAGE_KEY: STORAGE_KEY,
+    SESSION_KEY: SESSION_KEY,
+    LOCK_GEN_KEY: LOCK_GEN_KEY,
+    DEFAULT_IDLE_LOCK_MS: DEFAULT_IDLE_LOCK_MS,
+    isEnabled: isEnabled,
+    status: status,
+    prepareSetup: prepareSetup,
+    completeSetup: completeSetup,
+    unlockWithPassphrase: unlockWithPassphrase,
+    unlockWithRecovery: unlockWithRecovery,
+    lock: lock,
+    changePassphrase: changePassphrase,
+    handleRuntimeMessage: handleRuntimeMessage,
+    isExtensionInternalSender: isExtensionInternalSender,
+    mountPopupUi: mountPopupUi,
+    probeSessionCryptoKeySupport: probeSessionCryptoKeySupport,
+    _testOnly: {
+      setEnabled: function (v) {
+        enabledOverride = v === null ? null : !!v;
+      },
+      setNow: function (fn) {
+        nowFn = typeof fn === 'function' ? fn : function () {
+          return Date.now();
+        };
+      },
+      resetState: function () {
+        pendingSetup = null;
+        ring = null;
+        meta = null;
+        sessionKeysSupported = null;
+        lockedReason = 'never_configured';
+        enabledOverride = null;
+        sessionEpoch = 0;
+        lockEpoch = 0;
+        opQueue = Promise.resolve();
+        nowFn = function () {
+          return Date.now();
+        };
+      },
+      getRing: function () {
+        return ring;
+      },
+      getMeta: function () {
+        return meta;
+      }
+    }
+  };
+})(typeof globalThis !== 'undefined' ? globalThis : this);

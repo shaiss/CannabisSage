@@ -845,4 +845,10 @@
   await loadTaste();
   await loadProfileUi();
   await refreshLicenseUi();
+
+  // Offline vault UI is gated off by default (CSI.syncVault.ENABLED === false).
+  // When disabled, mountPopupUi performs no DOM changes.
+  if (CSI.syncVault && typeof CSI.syncVault.mountPopupUi === 'function') {
+    CSI.syncVault.mountPopupUi(document);
+  }
 })();

@@ -22,7 +22,9 @@ importScripts(
   'lib/csi-entitlement.js',
   'lib/csi-features.js',
   'lib/csi-digest.js',
-  'lib/csi-storage.js'
+  'lib/csi-storage.js',
+  'lib/csi-sync-crypto.js',
+  'lib/csi-sync-vault.js'
 );
 
 /**
@@ -654,6 +656,23 @@ chrome.runtime.onMessage.addListener(
           ok: false,
           error: err && err.message ? err.message : 'profile update failed'
         });
+      }
+    })();
+    return true;
+  }
+
+  if (message.type === 'CSI_SYNC_VAULT') {
+    // Extension-internal pages only (popup/options). Never content scripts or host pages.
+    (async () => {
+      try {
+        if (!self.CSI?.syncVault?.handleRuntimeMessage) {
+          sendResponse({ ok: false, error: 'disabled' });
+          return;
+        }
+        const result = await self.CSI.syncVault.handleRuntimeMessage(message, sender);
+        sendResponse(result || { ok: false, error: 'error' });
+      } catch (err) {
+        sendResponse({ ok: false, error: 'error' });
       }
     })();
     return true;

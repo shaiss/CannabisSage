@@ -1093,6 +1093,52 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
   );
   eq(secondLogout.status, 429, 'second logout IP-limited');
 
+  // Global logout budget: distinct IPs, max 1; anonymous requests must not consume it.
+  const globalLogoutStore = makeMemoryStore();
+  const globalSetup = loadAuthRoutes(globalLogoutStore, {
+    ip: makeLimiter({ max: 100 }),
+    subject,
+    global: makeLimiter({ max: 100 })
+  });
+  await globalSetup.register.POST(
+    jsonReq({ auth_subject: sub, auth_proof: proof }, { 'x-forwarded-for': '198.51.100.10' })
+  );
+  const gLoginA = await globalSetup.login.POST(
+    jsonReq({ auth_subject: sub, auth_proof: proof }, { 'x-forwarded-for': '198.51.100.10' })
+  );
+  const gLoginB = await globalSetup.login.POST(
+    jsonReq({ auth_subject: sub, auth_proof: proof }, { 'x-forwarded-for': '198.51.100.10' })
+  );
+  eq(gLoginA.status, 200, 'global logout setup session A');
+  eq(gLoginB.status, 200, 'global logout setup session B');
+  const globalLogoutRoutes = loadAuthRoutes(globalLogoutStore, {
+    ip: makeLimiter({ max: 100 }),
+    subject,
+    global: makeLimiter({ max: 1 })
+  });
+  const anonLogout = await globalLogoutRoutes.logout.POST(
+    makeRequest({ headers: { 'x-forwarded-for': '198.51.100.11' } })
+  );
+  eq(anonLogout.status, 401, 'anonymous logout -> 401');
+  const gFirst = await globalLogoutRoutes.logout.POST(
+    makeRequest({
+      headers: {
+        authorization: `Bearer ${gLoginA.body.token}`,
+        'x-forwarded-for': '198.51.100.12'
+      }
+    })
+  );
+  eq(gFirst.status, 200, 'first authenticated logout allowed under global max 1');
+  const gSecond = await globalLogoutRoutes.logout.POST(
+    makeRequest({
+      headers: {
+        authorization: `Bearer ${gLoginB.body.token}`,
+        'x-forwarded-for': '198.51.100.13'
+      }
+    })
+  );
+  eq(gSecond.status, 429, 'second logout from distinct IP global-limited');
+
   const again = await setup.login.POST(
     jsonReq({ auth_subject: sub, auth_proof: proof }, { 'x-forwarded-for': '198.51.100.3' })
   );

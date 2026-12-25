@@ -110,13 +110,21 @@ export async function DELETE(req: NextRequest) {
     if (!body.ok) return body.response;
 
     const recordId = body.value.record_id;
-    if (!isCanonicalUuid(recordId)) {
+    const expectedRecordVersion = parsePositiveInt(body.value.expected_record_version);
+    if (!isCanonicalUuid(recordId) || expectedRecordVersion === null) {
       return noStoreJson(SyncAuthErrors.badRequest, 400);
     }
 
     const store = getSyncDataStore();
-    const deleted = await store.deleteRecord(auth.session.accountId, recordId);
-    if (!deleted) {
+    const result = await store.deleteRecord(
+      auth.session.accountId,
+      recordId,
+      expectedRecordVersion
+    );
+    if (!result.ok && 'conflict' in result && result.conflict) {
+      return conflictResponse();
+    }
+    if (!result.ok) {
       return noStoreJson(SyncAuthErrors.notFound, 404);
     }
     return noStoreJson({ ok: true });

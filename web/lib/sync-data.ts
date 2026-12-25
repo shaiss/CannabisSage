@@ -80,7 +80,15 @@ export type SyncDataStore = {
       ciphertext: Buffer;
     }
   ): Promise<{ ok: true; row: SyncRecordRow } | { ok: false; conflict: true }>;
-  deleteRecord(accountId: string, recordId: string): Promise<boolean>;
+  /**
+   * Delete only when the current record_version matches expectedRecordVersion.
+   * Returns not_found when the row is absent, conflict when the version differs.
+   */
+  deleteRecord(
+    accountId: string,
+    recordId: string,
+    expectedRecordVersion: number
+  ): Promise<{ ok: true } | { ok: false; notFound: true } | { ok: false; conflict: true }>;
   /** Hard-delete the account row; child sync_* (and auth) rows cascade. */
   hardDeleteAccount(accountId: string): Promise<boolean>;
 };
@@ -502,17 +510,27 @@ function createDbSyncDataStore(): SyncDataStore {
       };
     },
 
-    async deleteRecord(accountId, recordId) {
+    async deleteRecord(accountId, recordId, expectedRecordVersion) {
       const results = await tenantTransaction(accountId, (sql) => [
+        sql`
+          SELECT record_version
+          FROM sync_records
+          WHERE account_id = ${accountId}::uuid
+            AND record_id = ${recordId}::uuid
+        `,
         sql`
           DELETE FROM sync_records
           WHERE account_id = ${accountId}::uuid
             AND record_id = ${recordId}::uuid
+            AND record_version = ${expectedRecordVersion}
           RETURNING record_id
         `
       ]);
-      const rows = results[0] as Array<{ record_id: string }>;
-      return Boolean(rows?.length);
+      const found = results[0] as Array<{ record_version: number }>;
+      const deleted = results[1] as Array<{ record_id: string }>;
+      if (deleted?.length) return { ok: true as const };
+      if (!found?.length) return { ok: false as const, notFound: true as const };
+      return { ok: false as const, conflict: true as const };
     },
 
     async hardDeleteAccount(accountId) {

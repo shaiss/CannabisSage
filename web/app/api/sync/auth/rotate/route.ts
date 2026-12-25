@@ -38,12 +38,13 @@ export async function POST(req: NextRequest) {
     if (!getIpRateLimiter().check(`rotate:ip:${ip}`)) {
       return noStoreJson(SyncAuthErrors.tooMany, 429);
     }
-    if (!getGlobalRateLimiter().check('rotate:global')) {
-      return noStoreJson(SyncAuthErrors.tooMany, 429);
-    }
 
     const auth = await requireActiveSession(req);
     if (!auth.ok) return auth.response;
+
+    if (!getGlobalRateLimiter().check('rotate:global')) {
+      return noStoreJson(SyncAuthErrors.tooMany, 429);
+    }
 
     if (!getSubjectRateLimiter().check(`rotate:account:${auth.session.accountId}`)) {
       return noStoreJson(SyncAuthErrors.tooMany, 429);

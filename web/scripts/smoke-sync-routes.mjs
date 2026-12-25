@@ -240,11 +240,15 @@ function makeMemoryDataStore() {
       m.set(input.recordId, row);
       return { ok: true, row: { ...row } };
     },
-    async deleteRecord(accountId, recordId) {
+    async deleteRecord(accountId, recordId, expectedRecordVersion) {
       const m = records.get(accountId);
-      if (!m || !m.has(recordId)) return false;
+      const row = m?.get(recordId);
+      if (!row) return { ok: false, notFound: true };
+      if (row.recordVersion !== expectedRecordVersion) {
+        return { ok: false, conflict: true };
+      }
       m.delete(recordId);
-      return true;
+      return { ok: true };
     },
     async hardDeleteAccount(accountId) {
       if (!accounts.has(accountId) && !keyWraps.has(accountId) && !records.has(accountId)) {
@@ -397,7 +401,15 @@ const routeFiles = [
         return idx < 0 ? null : { m, idx };
       })
       .filter(Boolean);
-    ok(handlers.length >= 1, `${rel} exports handlers`);
+    const expected =
+      rel.endsWith('account/route.ts') ? ['DELETE'] : ['GET', 'PUT', 'DELETE'];
+    for (const m of expected) {
+      ok(
+        src.includes(`export async function ${m}(`),
+        `${rel} exports ${m}`
+      );
+    }
+    ok(handlers.length >= expected.length, `${rel} exports required handlers`);
     for (const { m, idx } of handlers) {
       const body = src.slice(idx);
       const gate = body.indexOf('isSyncApiEnabled');
@@ -416,6 +428,10 @@ const routeFiles = [
   ok(dataSrc.includes('account_id = ${accountId}'), 'sync-data scopes by account_id');
   ok(dataSrc.includes('expectedRecordVersion'), 'optimistic concurrency field present');
   ok(/record_version\s*=\s*\$\{input\.expectedRecordVersion\}/.test(dataSrc), 'update checks expected version');
+  ok(
+    /record_version\s*=\s*\$\{expectedRecordVersion\}/.test(dataSrc),
+    'delete checks expected version'
+  );
 
   // Auth helpers used by follow-ups stay ASCII in the three named files.
   for (const rel of ['lib/sync-auth.ts', 'lib/sync-db.ts', 'scripts/smoke-sync-auth.mjs']) {
@@ -613,13 +629,54 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
   eq(listed.body.records.length, 1, 'one record listed');
   eq(listed.body.records[0].record_version, 2, 'listed version is 2');
 
-  const delRec = await routes.records.DELETE(
+  const staleDelete = await routes.records.DELETE(
+    bearerReq(token, { record_id: recordId, expected_record_version: 1 })
+  );
+  eq(staleDelete.status, 409, 'stale delete expected_record_version -> 409');
+  eq(staleDelete.body, { error: 'conflict' }, 'stale delete generic conflict');
+
+  const missingVersion = await routes.records.DELETE(
     bearerReq(token, { record_id: recordId })
+  );
+  eq(missingVersion.status, 400, 'delete without expected_record_version -> 400');
+
+  const delRec = await routes.records.DELETE(
+    bearerReq(token, { record_id: recordId, expected_record_version: 2 })
   );
   eq(delRec.status, 200, 'delete record 200');
   eq((await routes.records.GET(bearerReq(token))).body.records.length, 0, 'records empty');
 
+  const gone = await routes.records.DELETE(
+    bearerReq(token, { record_id: recordId, expected_record_version: 2 })
+  );
+  eq(gone.status, 404, 'delete missing record -> 404');
+
+  const delWrap = await routes.keyWraps.DELETE(bearerReq(token, { wrap_id: wrapId }));
+  eq(delWrap.status, 200, 'delete key wrap 200');
+  eq((await routes.keyWraps.GET(bearerReq(token))).body.wraps.length, 0, 'key wraps empty');
+
+  const delDek = await routes.dekWraps.DELETE(
+    bearerReq(token, {
+      dek_slot: 0,
+      umk_key_version: 1,
+      dek_key_version: 1
+    })
+  );
+  eq(delDek.status, 200, 'delete dek wrap 200');
+  eq((await routes.dekWraps.GET(bearerReq(token))).body.wraps.length, 0, 'dek wraps empty');
+
   // Re-create for hard-delete coverage
+  await routes.keyWraps.PUT(
+    bearerReq(token, {
+      wrap_id: crypto.randomUUID(),
+      wrap_kind: 'recovery',
+      key_version: 1,
+      format_version: 1,
+      kdf_params: { salt: 'hard-delete' },
+      nonce: b64url(opaqueNonce()),
+      wrapped_umk: b64url(opaqueWrap())
+    })
+  );
   await routes.records.PUT(
     bearerReq(token, {
       record_id: crypto.randomUUID(),

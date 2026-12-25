@@ -25,12 +25,15 @@ export async function POST(req: NextRequest) {
     if (!getIpRateLimiter().check(`logout:ip:${ip}`)) {
       return noStoreJson(SyncAuthErrors.tooMany, 429);
     }
-    if (!getGlobalRateLimiter().check('logout:global')) {
-      return noStoreJson(SyncAuthErrors.tooMany, 429);
-    }
 
     const auth = await requireActiveSession(req);
     if (!auth.ok) return auth.response;
+
+    // Charge the shared logout budget only after a valid session is confirmed,
+    // so anonymous traffic cannot exhaust logout for everyone.
+    if (!getGlobalRateLimiter().check('logout:global')) {
+      return noStoreJson(SyncAuthErrors.tooMany, 429);
+    }
 
     const store = getAuthStore();
     const revoked = await store.revokeSession(

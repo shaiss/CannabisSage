@@ -7,7 +7,9 @@
   if (!CSI) throw new Error('CSI core missing');
 
   function formatPotencyAmount(pot) {
-    if (!pot || !(pot.value > 0)) return '';
+    if (!pot) return '';
+    if (pot.rangeText) return String(pot.rangeText);
+    if (!(pot.value > 0)) return '';
     if (pot.unit === 'mg') return `${pot.value.toFixed(2)}mg`;
     return `${pot.value.toFixed(2)}%`;
   }
@@ -22,6 +24,10 @@
       if (value == null) return;
       const pot = CSI.parsePotency ? CSI.parsePotency(value) : null;
       if (pot) {
+        if (pot.rangeText) {
+          entries.push(`${CSI.escapeHtml(label)}: ${CSI.escapeHtml(pot.rangeText)}`);
+          return;
+        }
         if (!(pot.value > 0)) return;
         entries.push(`${CSI.escapeHtml(label)}: ${formatPotencyAmount(pot)}`);
         return;
@@ -112,6 +118,7 @@
       ? CSI.readListedThcDisplay(cannabinoids)
       : null;
     if (!listed) return '';
+    if (listed.rangeText) return `${listed.label} ${listed.rangeText}`;
     if (listed.unit === 'mg' && listed.mg != null && listed.mg > 0) {
       return `${listed.label} ${listed.mg.toFixed(1)}mg`;
     }
@@ -123,6 +130,8 @@
     if (!cannabinoids) return null;
     for (const raw of [cannabinoids.THC, cannabinoids.thc]) {
       const pot = CSI.parsePotency ? CSI.parsePotency(raw) : null;
+      // Ranges keep rangeText with value:null — still displayable in compare/CSV.
+      if (pot && pot.rangeText) return pot;
       if (pot && pot.value > 0) return pot;
       const n = CSI.parsePercent(raw);
       if (n != null && n > 0) return { value: n, unit: 'percent' };
@@ -390,12 +399,14 @@
       ? CSI.parsePotency(product?.cannabinoids?.CBD ?? product?.cannabinoids?.cbd)
       : null;
     const cbd =
-      cbdPot && cbdPot.value > 0
+      cbdPot && cbdPot.rangeText
         ? cbdPot
-        : (() => {
-            const n = CSI.parsePercent(product?.cannabinoids?.CBD ?? product?.cannabinoids?.cbd);
-            return n != null && n > 0 ? { value: n, unit: 'percent' } : null;
-          })();
+        : cbdPot && cbdPot.value > 0
+          ? cbdPot
+          : (() => {
+              const n = CSI.parsePercent(product?.cannabinoids?.CBD ?? product?.cannabinoids?.cbd);
+              return n != null && n > 0 ? { value: n, unit: 'percent' } : null;
+            })();
     const top = CSI.topTerpene(product?.terpenes);
     const suppressCann = shouldSuppressListingCannabinoidBadges(adapter, cardEl);
     const match = product?.matchScore;
@@ -407,8 +418,10 @@
         `<span class="csi-badge csi-badge-error" title="${CSI.escapeHtml(product?.error || 'Fetch failed')}">Chem unavailable</span>`
       );
     } else {
+      // When retail already shows potency, suppress duplicate THC/CBD chips — do not
+      // treat that as "No chem data" (the host label is the chem).
       const hasVisibleChem = !!top || (!suppressCann && (thcLead || cbd));
-      if (status === 'empty' || !hasVisibleChem) {
+      if (status === 'empty' || (!hasVisibleChem && !suppressCann)) {
         chips.push(`<span class="csi-badge csi-badge-empty">No chem data</span>`);
       } else {
         if (!suppressCann) {
@@ -416,8 +429,11 @@
             chips.push(`<span class="csi-badge csi-badge-thc">${CSI.escapeHtml(thcLead)}</span>`);
           }
           if (cbd) {
-            const cbdLabel =
-              cbd.unit === 'mg' ? `CBD ${cbd.value.toFixed(1)}mg` : `CBD ${cbd.value.toFixed(1)}%`;
+            const cbdLabel = cbd.rangeText
+              ? `CBD ${cbd.rangeText}`
+              : cbd.unit === 'mg'
+                ? `CBD ${cbd.value.toFixed(1)}mg`
+                : `CBD ${cbd.value.toFixed(1)}%`;
             chips.push(`<span class="csi-badge csi-badge-thc">${cbdLabel}</span>`);
           }
         }
@@ -934,7 +950,9 @@
   }
 
   function formatExportPotency(pot) {
-    if (!pot || !(pot.value > 0)) return '';
+    if (!pot) return '';
+    if (pot.rangeText) return String(pot.rangeText);
+    if (!(pot.value > 0)) return '';
     return pot.unit === 'mg' ? `${pot.value}mg` : String(pot.value);
   }
 
@@ -1353,7 +1371,9 @@
                 pot = n != null && n > 0 ? { value: n, unit: 'percent' } : null;
               }
             }
-            if (!pot || !(pot.value > 0)) return '—';
+            if (!pot) return '—';
+            if (pot.rangeText) return pot.rangeText;
+            if (!(pot.value > 0)) return '—';
             return pot.unit === 'mg' ? `${pot.value}mg` : `${pot.value}%`;
           })
         );

@@ -159,6 +159,21 @@
     }
     const s = String(value).trim();
     if (!s) return null;
+    // Labeled ranges stay labeled (no midpoint). Used by Sunnyside host strings.
+    // Optional % on the first endpoint covers "20%–25%" as well as "20–25%".
+    // Reject mixed units (e.g. "20%–25mg") — unsure → omit.
+    const range = s.match(
+      /^([0-9]+(?:\.[0-9]+)?)\s*(%?)\s*(?:-|–|to)\s*([0-9]+(?:\.[0-9]+)?)\s*(%|mg)\s*$/i
+    );
+    if (range) {
+      const firstPct = range[2] === '%';
+      const unitTok = String(range[4] || '').toLowerCase();
+      if (firstPct && unitTok !== '%') return null;
+      const unit = unitTok === 'mg' ? 'mg' : 'percent';
+      const dash = /–/.test(s) ? '–' : '-';
+      const rangeText = `${range[1]}${dash}${range[3]}${unit === 'mg' ? 'mg' : '%'}`;
+      return { value: null, unit, rangeText };
+    }
     // Prefer the first explicit unit. `%` is not a word char so `\b` after it
     // fails (e.g. "22.5% 100mg" would otherwise skip % and pick mg).
     const withUnit = s.match(/([0-9]+(?:\.[0-9]+)?)\s*(%|mg\b)/i);
@@ -359,7 +374,17 @@
     ];
     for (const [label, raw] of candidates) {
       const pot = parsePotency(raw);
-      if (!pot || !(pot.value > 0)) continue;
+      if (!pot) continue;
+      if (pot.rangeText) {
+        return {
+          label,
+          unit: pot.unit,
+          rangeText: pot.rangeText,
+          percent: null,
+          mg: null
+        };
+      }
+      if (!(pot.value > 0)) continue;
       if (pot.unit === 'mg') {
         return { label, unit: 'mg', mg: pot.value, percent: null };
       }
@@ -381,19 +406,42 @@
   /** Total-mg THC when the listing published milligrams (not percent-of-weight). */
   function readThcMg(cannabinoids) {
     if (!cannabinoids) return null;
-    const candidates = [
+    const preferred = [
       cannabinoids.THC,
       cannabinoids.thc,
       cannabinoids.totalTHC,
-      cannabinoids.total_thc,
-      cannabinoids.THCA,
-      cannabinoids.thca
+      cannabinoids.total_thc
     ];
-    for (const c of candidates) {
+    for (const c of preferred) {
       const pot = parsePotency(c);
-      if (pot && pot.unit === 'mg' && pot.value > 0) return pot.value;
+      if (!pot || pot.unit !== 'mg') continue;
+      // Preferred THC is an mg range — do not fall through to THCA scalar mg.
+      if (pot.rangeText) return null;
+      if (pot.value > 0) return pot.value;
+    }
+    for (const c of [cannabinoids.THCA, cannabinoids.thca]) {
+      const pot = parsePotency(c);
+      if (pot && pot.unit === 'mg' && !pot.rangeText && pot.value > 0) return pot.value;
     }
     return null;
+  }
+
+  /**
+   * True when the preferred listed THC family value is milligrams (scalar or range).
+   * Used so $/mg never falls back to a percent (e.g. THCA) for an mg-labeled product.
+   */
+  function listedThcIsMgFamily(cannabinoids) {
+    if (!cannabinoids) return false;
+    for (const c of [
+      cannabinoids.THC,
+      cannabinoids.thc,
+      cannabinoids.totalTHC,
+      cannabinoids.total_thc
+    ]) {
+      const pot = parsePotency(c);
+      if (pot && pot.unit === 'mg') return true;
+    }
+    return false;
   }
 
   function activeAdapter() {
@@ -830,29 +878,69 @@
     return k.toUpperCase();
   }
 
+  /** Compare percent range labels by endpoints, not dash character / formatting. */
+  function percentRangesEqual(leftText, rightText) {
+    const parseEnds = (text) => {
+      const m = String(text || '').match(
+        /^([0-9]+(?:\.[0-9]+)?)\s*(?:-|–|to)\s*([0-9]+(?:\.[0-9]+)?)\s*%?\s*$/i
+      );
+      if (!m) return null;
+      const lo = parseFloat(m[1]);
+      const hi = parseFloat(m[2]);
+      if (Number.isNaN(lo) || Number.isNaN(hi)) return null;
+      return [lo, hi];
+    };
+    const a = parseEnds(leftText);
+    const b = parseEnds(rightText);
+    if (!a || !b) return false;
+    return a[0] === b[0] && a[1] === b[1];
+  }
+
   /**
    * Every cannabinoid both rows list must agree within tolPts.
    * Valid numeric 0 is listed (null/undefined/NaN/empty/non-numeric are not).
    * Keys present on only one side are ignored — absent is not treated as 0.
+   * Labeled percent ranges: both sides must share equal endpoints (dash style
+   * ignored), or a range vs scalar on the same key fails (cannot omit the range).
    * Empty overlap → true.
    */
   function listedCannabinoidsAgree(left, right, tolPts) {
     const tol = Number.isFinite(tolPts) ? tolPts : CROSS_STORE_IDENTICAL_CANNABINOID_PTS;
-    const a = {};
-    const b = {};
-    Object.entries(left && typeof left === 'object' ? left : {}).forEach(([raw, val]) => {
-      const key = normalizeCannabinoidKey(raw);
-      const n = parsePercent(val);
-      if (key && n != null && a[key] == null) a[key] = n;
-    });
-    Object.entries(right && typeof right === 'object' ? right : {}).forEach(([raw, val]) => {
-      const key = normalizeCannabinoidKey(raw);
-      const n = parsePercent(val);
-      if (key && n != null && b[key] == null) b[key] = n;
-    });
-    const shared = Object.keys(a).filter((k) => b[k] != null);
-    if (!shared.length) return true;
-    return shared.every((k) => Math.abs(a[k] - b[k]) <= tol);
+    const collect = (src) => {
+      const scalars = {};
+      const ranges = {};
+      Object.entries(src && typeof src === 'object' ? src : {}).forEach(([raw, val]) => {
+        const key = normalizeCannabinoidKey(raw);
+        if (!key) return;
+        const pot = parsePotency(val);
+        if (!pot || pot.unit !== 'percent') return;
+        if (pot.rangeText) {
+          if (ranges[key] == null) ranges[key] = pot.rangeText;
+          return;
+        }
+        if (pot.value != null && scalars[key] == null) scalars[key] = pot.value;
+      });
+      return { scalars, ranges };
+    };
+    const a = collect(left);
+    const b = collect(right);
+    const rangeKeys = new Set([...Object.keys(a.ranges), ...Object.keys(b.ranges)]);
+    for (const key of rangeKeys) {
+      const ar = a.ranges[key];
+      const br = b.ranges[key];
+      if (ar && br) {
+        if (!percentRangesEqual(ar, br)) return false;
+        continue;
+      }
+      // Range on one side, scalar on the other for the same key → not comparable.
+      if ((ar && b.scalars[key] != null) || (br && a.scalars[key] != null)) return false;
+    }
+    const shared = Object.keys(a.scalars).filter((k) => b.scalars[k] != null);
+    if (!shared.length) {
+      // Only range-only shared keys (already checked equal) or empty overlap.
+      return true;
+    }
+    return shared.every((k) => Math.abs(a.scalars[k] - b.scalars[k]) <= tol);
   }
 
   function listedDollarsPerMg(product) {
@@ -1036,13 +1124,35 @@
     return result;
   }
 
+  function preferredThcIsPercentRange(cannabinoids) {
+    if (!cannabinoids) return false;
+    for (const c of [
+      cannabinoids.THC,
+      cannabinoids.thc,
+      cannabinoids.totalTHC,
+      cannabinoids.total_thc
+    ]) {
+      const pot = parsePotency(c);
+      if (!pot) continue;
+      // First usable preferred field wins — only block when that field is a % range.
+      if (pot.unit === 'percent' && pot.rangeText) return true;
+      return false;
+    }
+    return false;
+  }
+
   function dollarsPerMgThc(price, cannabinoids, weightGrams) {
     if (price == null || price <= 0) return null;
+    // Preferred THC is a percent range — never derive $/mg from another field
+    // (THCA %, or a lower-priority totalTHC/THCA milligram value).
+    if (preferredThcIsPercentRange(cannabinoids)) return null;
     // Genuine total-mg THC (edibles / troches / vapes) — price ÷ listed mg.
     const thcMgListed = readThcMg(cannabinoids);
     if (thcMgListed != null && thcMgListed > 0) {
       return price / thcMgListed;
     }
+    // Mg-labeled product (including mg ranges) — never convert via percent/THCA.
+    if (listedThcIsMgFamily(cannabinoids)) return null;
     // Percent-of-weight × package grams (flower / concentrate semantics).
     const thcPct = readThcPercent(cannabinoids);
     if (thcPct == null || thcPct <= 0) return null;

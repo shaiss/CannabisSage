@@ -141,6 +141,12 @@
     return Object.keys(raw).length ? raw : undefined;
   }
 
+  /**
+   * Sunnyside bridge summary (#115): identity, price, weight, sale, terpenes, provenance.
+   * Does NOT supply cannabinoids — no fiber potency.thc / usable_thc, no raw potency
+   * object (extractProductData would turn it into a display value), and no host-text
+   * potency parse. Potency comes only from adapters/sunnyside.js primary-node reads.
+   */
   function summarizeSunnyside(product, hostEl) {
     if (!product || typeof product !== 'object') return null;
     const id = product.id || product.productId || product.sku?.product?.id || product.sku?.id;
@@ -152,19 +158,6 @@
       product.productName ||
       product.displayName ||
       product.sku?.product?.name;
-    const potency = product.potency || product.sku?.product?.potency || {};
-    const cannabinoids = {};
-    const fields = {
-      THC: product.thc ?? potency.thc ?? product.potency_thc ?? product.usable_thc,
-      THCA: product.thca ?? potency.thca ?? product.potency_thca,
-      CBD: product.cbd ?? potency.cbd ?? product.potency_cbd ?? product.usable_cbd,
-      CBDA: product.cbda ?? potency.cbda,
-      CBN: product.cbn ?? potency.cbn ?? product.usable_cbn,
-      CBG: product.cbg ?? potency.cbg ?? product.usable_cbg
-    };
-    Object.entries(fields).forEach(([k, v]) => {
-      if (v !== undefined && v !== null && v !== '' && !Number.isNaN(v)) cannabinoids[k] = v;
-    });
 
     const host = hostEl || null;
     const hostText = host ? host.textContent || '' : '';
@@ -185,13 +178,28 @@
       !!(host && host.querySelector && host.querySelector('s, del, [class*="special" i]')) ||
       !!(product.special || product.on_sale || product.is_special);
 
+    // Terpenes only — never forward potency (would reintroduce cannabinoids).
+    const potency = product.potency || product.sku?.product?.potency;
+    let terpenes = product.terpenes;
+    if (terpenes == null && potency && typeof potency === 'object') {
+      if (potency.terpenes != null) terpenes = potency.terpenes;
+      else if (potency.terpeneProfile != null) terpenes = potency.terpeneProfile;
+      else if (potency.terpene_profile != null) terpenes = potency.terpene_profile;
+      else {
+        const total =
+          potency.terps ?? potency.total_terpenes ?? potency.totalTerpenes ?? potency.potency_terps;
+        if (total != null && String(total).trim() !== '') {
+          const n = Number(total);
+          if (!Number.isNaN(n)) terpenes = { 'Total Terpenes': n };
+        }
+      }
+    }
+
     const summary = {
       id: id != null ? String(id) : undefined,
       slug: slug != null ? String(slug) : undefined,
       name: name != null ? String(name) : undefined,
-      cannabinoids: Object.keys(cannabinoids).length ? cannabinoids : undefined,
-      potency,
-      terpenes: product.terpenes,
+      terpenes,
       price: price || undefined,
       weightText: weightText ? String(weightText) : undefined,
       onSale: !!onSale,

@@ -42,11 +42,11 @@ export async function POST(req: NextRequest) {
     const auth = await requireActiveSession(req);
     if (!auth.ok) return auth.response;
 
-    if (!getGlobalRateLimiter().check('rotate:global')) {
+    if (!getSubjectRateLimiter().check(`rotate:account:${auth.session.accountId}`)) {
       return noStoreJson(SyncAuthErrors.tooMany, 429);
     }
 
-    if (!getSubjectRateLimiter().check(`rotate:account:${auth.session.accountId}`)) {
+    if (!getGlobalRateLimiter().check('rotate:global')) {
       return noStoreJson(SyncAuthErrors.tooMany, 429);
     }
 

@@ -1191,6 +1191,70 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
     'utf8'
   );
   ok(rotateSrc.includes('getGlobalRateLimiter'), 'rotate uses global rate limiter');
+  ok(
+    rotateSrc.indexOf('getSubjectRateLimiter') < rotateSrc.indexOf("'rotate:global'"),
+    'rotate checks the account limit before the global budget'
+  );
+
+  // Account-limited rotate must not consume the shared global budget.
+  const orderStore = makeMemoryStore();
+  const orderSetup = loadAuthRoutes(orderStore, {
+    ip: makeLimiter({ max: 100 }),
+    subject: makeLimiter({ max: 100 }),
+    global: makeLimiter({ max: 100 })
+  });
+  const subA = subjectHex();
+  const proofA = b64url(proofBytes());
+  const subB = subjectHex();
+  const proofB = b64url(proofBytes());
+  await orderSetup.register.POST(
+    jsonReq({ auth_subject: subA, auth_proof: proofA }, { 'x-forwarded-for': '198.51.100.20' })
+  );
+  await orderSetup.register.POST(
+    jsonReq({ auth_subject: subB, auth_proof: proofB }, { 'x-forwarded-for': '198.51.100.21' })
+  );
+  const loginA = await orderSetup.login.POST(
+    jsonReq({ auth_subject: subA, auth_proof: proofA }, { 'x-forwarded-for': '198.51.100.20' })
+  );
+  const loginB = await orderSetup.login.POST(
+    jsonReq({ auth_subject: subB, auth_proof: proofB }, { 'x-forwarded-for': '198.51.100.21' })
+  );
+  eq(loginA.status, 200, 'rotate order setup login A');
+  eq(loginB.status, 200, 'rotate order setup login B');
+  const orderGlobal = makeLimiter({ max: 1 });
+  const orderRoutes = loadAuthRoutes(orderStore, {
+    ip: makeLimiter({ max: 100 }),
+    subject: makeLimiter({ max: 1 }),
+    global: orderGlobal
+  });
+  const rotateBody = (subject, current, next) => ({
+    auth_subject: subject,
+    auth_proof: current,
+    new_auth_proof: next
+  });
+  const firstA = await orderRoutes.rotate.POST(
+    jsonReq(rotateBody(subA, proofA, b64url(proofBytes())), {
+      authorization: `Bearer ${loginA.body.token}`,
+      'x-forwarded-for': '198.51.100.22'
+    })
+  );
+  ok(firstA.status !== 429, 'first rotate allowed under account max 1');
+  eq(orderGlobal.size(), 1, 'allowed rotate consumes global budget');
+  const secondA = await orderRoutes.rotate.POST(
+    jsonReq(rotateBody(subA, proofA, b64url(proofBytes())), {
+      authorization: `Bearer ${loginA.body.token}`,
+      'x-forwarded-for': '198.51.100.23'
+    })
+  );
+  eq(secondA.status, 429, 'second rotate from same account rejected');
+  eq(orderGlobal.size(), 1, 'account-limited rotate does not consume global budget');
+  const firstB = await orderRoutes.rotate.POST(
+    jsonReq(rotateBody(subB, proofB, b64url(proofBytes())), {
+      authorization: `Bearer ${loginB.body.token}`,
+      'x-forwarded-for': '198.51.100.24'
+    })
+  );
+  eq(firstB.status, 429, 'other account hits global limit after one allowed rotate');
 });
 
 // ---------------------------------------------------------------------------

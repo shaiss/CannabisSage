@@ -16,7 +16,7 @@ import {
   isCanonicalUuid,
   parseByteField,
   parseKdfParams,
-  parsePositiveInt,
+  parsePgInt,
   parseWrapKind
 } from '@/lib/sync-data';
 
@@ -53,8 +53,8 @@ export async function PUT(req: NextRequest) {
 
     const wrapId = body.value.wrap_id;
     const wrapKind = parseWrapKind(body.value.wrap_kind);
-    const keyVersion = parsePositiveInt(body.value.key_version);
-    const formatVersion = parsePositiveInt(body.value.format_version);
+    const keyVersion = parsePgInt(body.value.key_version);
+    const formatVersion = parsePgInt(body.value.format_version);
     const kdfParams = parseKdfParams(body.value.kdf_params);
     const nonce = parseByteField(body.value.nonce, NONCE_BYTES);
     const wrappedUmk = parseByteField(body.value.wrapped_umk);

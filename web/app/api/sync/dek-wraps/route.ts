@@ -16,7 +16,7 @@ import {
   parseByteField,
   parseDekSlot,
   parseKdfParams,
-  parsePositiveInt
+  parsePgInt
 } from '@/lib/sync-data';
 
 export const dynamic = 'force-dynamic';
@@ -51,9 +51,9 @@ export async function PUT(req: NextRequest) {
     if (!body.ok) return body.response;
 
     const dekSlot = parseDekSlot(body.value.dek_slot);
-    const umkKeyVersion = parsePositiveInt(body.value.umk_key_version);
-    const dekKeyVersion = parsePositiveInt(body.value.dek_key_version);
-    const formatVersion = parsePositiveInt(body.value.format_version);
+    const umkKeyVersion = parsePgInt(body.value.umk_key_version);
+    const dekKeyVersion = parsePgInt(body.value.dek_key_version);
+    const formatVersion = parsePgInt(body.value.format_version);
     const kdfParams = parseKdfParams(body.value.kdf_params);
     const nonce = parseByteField(body.value.nonce, NONCE_BYTES);
     const wrappedDek = parseByteField(body.value.wrapped_dek);
@@ -101,8 +101,8 @@ export async function DELETE(req: NextRequest) {
     if (!body.ok) return body.response;
 
     const dekSlot = parseDekSlot(body.value.dek_slot);
-    const umkKeyVersion = parsePositiveInt(body.value.umk_key_version);
-    const dekKeyVersion = parsePositiveInt(body.value.dek_key_version);
+    const umkKeyVersion = parsePgInt(body.value.umk_key_version);
+    const dekKeyVersion = parsePgInt(body.value.dek_key_version);
 
     if (dekSlot === null || umkKeyVersion === null || dekKeyVersion === null) {
       return noStoreJson(SyncAuthErrors.badRequest, 400);

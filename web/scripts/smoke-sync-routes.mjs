@@ -428,11 +428,21 @@ const routeFiles = [
   ok(dataSrc.includes('account_id = ${accountId}'), 'sync-data scopes by account_id');
   ok(dataSrc.includes('expectedRecordVersion'), 'optimistic concurrency field present');
   ok(/record_version\s*=\s*\$\{input\.expectedRecordVersion\}/.test(dataSrc), 'update checks expected version');
+  const deleteFn = dataSrc.slice(dataSrc.indexOf('async deleteRecord'));
   ok(
-    /record_version\s*=\s*\$\{expectedRecordVersion\}/.test(dataSrc),
-    'delete checks expected version'
+    /DELETE FROM sync_records[\s\S]*record_version\s*=\s*\$\{expectedRecordVersion\}/.test(
+      deleteFn
+    ),
+    'delete SQL checks expected version'
   );
-  ok(/FOR UPDATE/.test(dataSrc), 'delete locks the row before classifying conflict');
+  ok(/FOR UPDATE/.test(deleteFn), 'delete locks the row before classifying conflict');
+  ok(
+    dataSrc.includes('pg_advisory_xact_lock') &&
+      /recordLock\(/.test(deleteFn) &&
+      /recordLock\(/.test(dataSrc.slice(dataSrc.indexOf('async putRecord'))),
+    'record writes and deletes take a transaction advisory lock'
+  );
+  ok(dataSrc.includes('parsePgInt'), 'INTEGER version columns use a bounded parser');
 
   // Auth helpers used by follow-ups stay ASCII in the three named files.
   for (const rel of ['lib/sync-auth.ts', 'lib/sync-db.ts', 'scripts/smoke-sync-auth.mjs']) {
@@ -536,6 +546,31 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
       wrapped_umk: b64url(wrapped)
     })
   );
+  const oversizedWrap = await routes.keyWraps.PUT(
+    bearerReq(token, {
+      wrap_id: wrapId,
+      wrap_kind: 'passphrase',
+      key_version: 2147483648,
+      format_version: 1,
+      kdf_params: { alg: 'PBKDF2-SHA-256', iterations: 600000, salt: 'abc' },
+      nonce: b64url(nonce),
+      wrapped_umk: b64url(wrapped)
+    })
+  );
+  eq(oversizedWrap.status, 400, 'key_version above INTEGER max -> 400');
+  const unsafeWrap = await routes.keyWraps.PUT(
+    bearerReq(token, {
+      wrap_id: wrapId,
+      wrap_kind: 'passphrase',
+      key_version: 1e100,
+      format_version: 1,
+      kdf_params: { alg: 'PBKDF2-SHA-256', iterations: 600000, salt: 'abc' },
+      nonce: b64url(nonce),
+      wrapped_umk: b64url(wrapped)
+    })
+  );
+  eq(unsafeWrap.status, 400, 'non-safe key_version -> 400');
+
   eq(putWrap.status, 200, 'put key wrap 200');
   eq(headerCache(putWrap), 'no-store', 'put key wrap Cache-Control');
   eq(putWrap.body.wrap.wrap_id, wrapId, 'key wrap id echoed');
@@ -575,6 +610,20 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
       ciphertext: b64url(ct1)
     })
   );
+  const unsafeRecord = await routes.records.PUT(
+    bearerReq(token, {
+      record_id: recordId,
+      dek_slot: 0,
+      key_version: 1,
+      format_version: 1,
+      record_version: 1e100,
+      expected_record_version: 0,
+      nonce: b64url(opaqueNonce()),
+      ciphertext: b64url(ct1)
+    })
+  );
+  eq(unsafeRecord.status, 400, 'non-safe record_version -> 400');
+
   eq(create.status, 200, 'create record 200');
   eq(create.body.record.record_version, 1, 'new row starts at version 1');
   eq(create.body.record.ciphertext, b64url(ct1), 'record ciphertext opaque');

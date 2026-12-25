@@ -18,6 +18,7 @@ import {
   parseByteField,
   parseDekSlot,
   parseNonNegativeInt,
+  parsePgInt,
   parsePositiveInt
 } from '@/lib/sync-data';
 
@@ -54,8 +55,8 @@ export async function PUT(req: NextRequest) {
 
     const recordId = body.value.record_id;
     const dekSlot = parseDekSlot(body.value.dek_slot);
-    const keyVersion = parsePositiveInt(body.value.key_version);
-    const formatVersion = parsePositiveInt(body.value.format_version);
+    const keyVersion = parsePgInt(body.value.key_version);
+    const formatVersion = parsePgInt(body.value.format_version);
     const recordVersion = parsePositiveInt(body.value.record_version);
     const expectedRecordVersion = parseNonNegativeInt(
       body.value.expected_record_version

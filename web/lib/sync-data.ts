@@ -107,18 +107,39 @@ export function isCanonicalUuid(value: unknown): value is string {
   return typeof value === 'string' && UUID_RE.test(value);
 }
 
+/** PostgreSQL INTEGER upper bound for key/format/DEK version columns. */
+export const PG_INT4_MAX = 2147483647;
+
 export function parsePositiveInt(value: unknown): number | null {
-  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
     return null;
   }
   return value;
 }
 
+/** Positive integers that fit a PostgreSQL INTEGER column. */
+export function parsePgInt(value: unknown): number | null {
+  const n = parsePositiveInt(value);
+  if (n === null || n > PG_INT4_MAX) return null;
+  return n;
+}
+
 export function parseNonNegativeInt(value: unknown): number | null {
-  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
     return null;
   }
   return value;
+}
+
+function recordLock(
+  sql: SyncSql,
+  accountId: string,
+  recordId: string
+): ReturnType<SyncSql> {
+  // Serialize create/update/delete for one record id. A missing-row SELECT
+  // takes no row lock, so without this a concurrent insert can land between
+  // the read and the versioned delete.
+  return sql`SELECT pg_advisory_xact_lock(hashtext(${accountId}), hashtext(${recordId}))`;
 }
 
 export function parseDekSlot(value: unknown): number | null {
@@ -418,6 +439,7 @@ function createDbSyncDataStore(): SyncDataStore {
         }
         try {
           const results = await tenantTransaction(accountId, (sql) => [
+            recordLock(sql, accountId, input.recordId),
             sql`
               INSERT INTO sync_records (
                 account_id, record_id, dek_slot, key_version, record_version,
@@ -437,7 +459,7 @@ function createDbSyncDataStore(): SyncDataStore {
                         format_version, nonce, ciphertext, server_written_at
             `
           ]);
-          const rows = results[0] as Array<Record<string, unknown>>;
+          const rows = results[1] as Array<Record<string, unknown>>;
           const out = rows?.[0];
           if (!out) return { ok: false as const, conflict: true as const };
           return {
@@ -475,6 +497,7 @@ function createDbSyncDataStore(): SyncDataStore {
       }
 
       const results = await tenantTransaction(accountId, (sql) => [
+        recordLock(sql, accountId, input.recordId),
         sql`
           UPDATE sync_records
           SET dek_slot = ${input.dekSlot},
@@ -491,7 +514,7 @@ function createDbSyncDataStore(): SyncDataStore {
                     format_version, nonce, ciphertext, server_written_at
         `
       ]);
-      const rows = results[0] as Array<Record<string, unknown>>;
+      const rows = results[1] as Array<Record<string, unknown>>;
       const out = rows?.[0];
       if (!out) return { ok: false as const, conflict: true as const };
       return {
@@ -511,9 +534,10 @@ function createDbSyncDataStore(): SyncDataStore {
     },
 
     async deleteRecord(accountId, recordId, expectedRecordVersion) {
-      // Lock the row first so a concurrent delete cannot turn a missing row
-      // into a version conflict under read-committed isolation.
+      // Advisory lock covers the missing-row case. FOR UPDATE then holds an
+      // existing row so a concurrent delete cannot turn absence into 409.
       const results = await tenantTransaction(accountId, (sql) => [
+        recordLock(sql, accountId, recordId),
         sql`
           SELECT record_version
           FROM sync_records
@@ -529,8 +553,8 @@ function createDbSyncDataStore(): SyncDataStore {
           RETURNING record_id
         `
       ]);
-      const found = results[0] as Array<{ record_version: number }>;
-      const deleted = results[1] as Array<{ record_id: string }>;
+      const found = results[1] as Array<{ record_version: number }>;
+      const deleted = results[2] as Array<{ record_id: string }>;
       if (deleted?.length) return { ok: true as const };
       if (!found?.length) return { ok: false as const, notFound: true as const };
       return { ok: false as const, conflict: true as const };

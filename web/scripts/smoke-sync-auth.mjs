@@ -1,0 +1,835 @@
+#!/usr/bin/env node
+/**
+ * Smoke suite for gated sync auth (PR 4). Mock DB only — zero Neon, zero network.
+ *
+ * Covers:
+ *   - Fail-closed 404 unless SYNC_API_ENABLED === 'true'
+ *   - Cache-Control: no-store, Content-Type enforcement, >4 KiB -> 413
+ *   - Register -> Login -> Bearer verify -> Logout -> revoked rejected
+ *   - Constant-shape 401 (unknown subject vs bad proof)
+ *   - Strict 32-byte auth_proof length
+ *   - Active session cap (<= 20) and TTL bound (<= 7 days)
+ *   - /rotate single-transaction verifier update + revoke other sessions
+ *   - Rate limiter 429 on /register and /login
+ *   - Static SQL checks on 004_sync_auth.sql + dry-run companion
+ *
+ * Run: node web/scripts/smoke-sync-auth.mjs
+ */
+import assert from 'assert';
+import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import {
+  createHarness,
+  nextServerMock,
+  makeRequest,
+  withEnv,
+  webRoot
+} from './lib/ts-harness.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+let checks = 0;
+const ok = (cond, msg) => {
+  assert.ok(cond, msg);
+  checks += 1;
+};
+const eq = (a, b, msg) => {
+  assert.deepStrictEqual(a, b, msg);
+  checks += 1;
+};
+
+function assertAscii(label, text) {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    assert(code < 128, `${label} must be 100% ASCII (non-ASCII at index ${i})`);
+  }
+  checks += 1;
+}
+
+function stripSqlComments(sql) {
+  let out = '';
+  let i = 0;
+  let inLine = false;
+  let blockDepth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  while (i < sql.length) {
+    const c = sql[i];
+    const n = sql[i + 1];
+    if (inLine) {
+      if (c === '\n') {
+        inLine = false;
+        out += '\n';
+      } else {
+        out += ' ';
+      }
+      i++;
+      continue;
+    }
+    if (blockDepth > 0) {
+      if (c === '/' && n === '*') {
+        blockDepth++;
+        out += '  ';
+        i += 2;
+        continue;
+      }
+      if (c === '*' && n === '/') {
+        blockDepth--;
+        out += '  ';
+        i += 2;
+        continue;
+      }
+      out += c === '\n' ? '\n' : ' ';
+      i++;
+      continue;
+    }
+    if (inSingle) {
+      out += c;
+      if (c === "'" && n === "'") {
+        out += n;
+        i += 2;
+        continue;
+      }
+      if (c === "'") inSingle = false;
+      i++;
+      continue;
+    }
+    if (inDouble) {
+      out += c;
+      if (c === '"') inDouble = false;
+      i++;
+      continue;
+    }
+    if (c === '-' && n === '-') {
+      inLine = true;
+      out += '  ';
+      i += 2;
+      continue;
+    }
+    if (c === '/' && n === '*') {
+      blockDepth = 1;
+      out += '  ';
+      i += 2;
+      continue;
+    }
+    if (c === "'") {
+      inSingle = true;
+      out += c;
+      i++;
+      continue;
+    }
+    if (c === '"') {
+      inDouble = true;
+      out += c;
+      i++;
+      continue;
+    }
+    out += c;
+    i++;
+  }
+  return out;
+}
+
+function headerCache(res) {
+  const h = res.headers || {};
+  return h['Cache-Control'] || h['cache-control'] || null;
+}
+
+function b64url(buf) {
+  return Buffer.from(buf).toString('base64url');
+}
+
+function proofBytes() {
+  return crypto.randomBytes(32);
+}
+
+function subjectHex() {
+  return crypto.randomBytes(16).toString('hex');
+}
+
+function makeMemoryStore() {
+  const verifiers = new Map(); // authSubject -> row
+  const sessions = new Map(); // sessionId -> row
+  const byTokenHash = new Map(); // hex(tokenHash) -> sessionId
+  let rotateCalls = [];
+
+  return {
+    rotateCalls,
+    verifiers,
+    sessions,
+    async lookupSubject(authSubject) {
+      return verifiers.get(authSubject) || null;
+    },
+    async registerAccount({ authSubject, verifierSalt, verifierHash }) {
+      if (verifiers.has(authSubject)) {
+        const err = new Error('conflict');
+        throw err;
+      }
+      const accountId = crypto.randomUUID();
+      verifiers.set(authSubject, {
+        accountId,
+        authSubject,
+        verifierSalt: Buffer.from(verifierSalt),
+        verifierHash: Buffer.from(verifierHash)
+      });
+      return { accountId };
+    },
+    async createSession({ accountId, tokenHash, expiresAt }) {
+      const sessionId = crypto.randomUUID();
+      const row = {
+        sessionId,
+        accountId,
+        tokenHash: Buffer.from(tokenHash),
+        createdAt: new Date(),
+        expiresAt: new Date(expiresAt),
+        revokedAt: null,
+        lastUsedAt: null
+      };
+      sessions.set(sessionId, row);
+      byTokenHash.set(Buffer.from(tokenHash).toString('hex'), sessionId);
+      return { sessionId };
+    },
+    async lookupSession(tokenHash) {
+      const id = byTokenHash.get(Buffer.from(tokenHash).toString('hex'));
+      if (!id) return null;
+      const row = sessions.get(id);
+      return row ? { ...row, tokenHash: Buffer.from(row.tokenHash) } : null;
+    },
+    async revokeSession(sessionId) {
+      const row = sessions.get(sessionId);
+      if (row && !row.revokedAt) row.revokedAt = new Date();
+    },
+    async countActiveSessions(accountId) {
+      let n = 0;
+      const now = Date.now();
+      for (const row of sessions.values()) {
+        if (
+          row.accountId === accountId &&
+          !row.revokedAt &&
+          row.expiresAt.getTime() > now
+        ) {
+          n++;
+        }
+      }
+      return n;
+    },
+    async pruneOldestSessions(accountId, keepNewest) {
+      const active = [...sessions.values()]
+        .filter(
+          (r) =>
+            r.accountId === accountId &&
+            !r.revokedAt &&
+            r.expiresAt.getTime() > Date.now()
+        )
+        .sort((a, b) => b.createdAt - a.createdAt || b.sessionId.localeCompare(a.sessionId));
+      let pruned = 0;
+      for (let i = keepNewest; i < active.length; i++) {
+        active[i].revokedAt = new Date();
+        pruned++;
+      }
+      return pruned;
+    },
+    async touchSession(sessionId) {
+      const row = sessions.get(sessionId);
+      if (row) row.lastUsedAt = new Date();
+    },
+    async rotateVerifier({ accountId, keepSessionId, verifierSalt, verifierHash }) {
+      // Single logical transaction.
+      rotateCalls.push({ accountId, keepSessionId });
+      let found = null;
+      for (const [subj, row] of verifiers.entries()) {
+        if (row.accountId === accountId) {
+          found = subj;
+          break;
+        }
+      }
+      if (!found) throw new Error('missing verifier');
+      const row = verifiers.get(found);
+      row.verifierSalt = Buffer.from(verifierSalt);
+      row.verifierHash = Buffer.from(verifierHash);
+      for (const sess of sessions.values()) {
+        if (
+          sess.accountId === accountId &&
+          sess.sessionId !== keepSessionId &&
+          !sess.revokedAt
+        ) {
+          sess.revokedAt = new Date();
+        }
+      }
+    }
+  };
+}
+
+function makeLimiter({ windowMs = 60_000, max = 3 } = {}) {
+  const hits = new Map();
+  return {
+    check(key) {
+      const now = Date.now();
+      const cur = hits.get(key);
+      if (!cur || now >= cur.resetAt) {
+        hits.set(key, { count: 1, resetAt: now + windowMs });
+        return true;
+      }
+      if (cur.count >= max) return false;
+      cur.count += 1;
+      return true;
+    },
+    reset() {
+      hits.clear();
+    }
+  };
+}
+
+function loadAuthRoutes(store, limiters) {
+  const harness = createHarness({
+    mocks: {
+      'next/server': nextServerMock,
+      '@neondatabase/serverless': {
+        neon() {
+          throw new Error('smoke-sync-auth: unexpected Neon connection');
+        }
+      }
+    }
+  });
+
+  const syncAuth = harness.load('lib/sync-auth.ts');
+  syncAuth.setAuthStoreForTests(store);
+  syncAuth.setRateLimitersForTests({
+    ip: limiters.ip,
+    subject: limiters.subject
+  });
+
+  // Ensure sync-db never hits network if accidentally loaded.
+  const syncDb = harness.load('lib/sync-db.ts');
+  syncDb.setSyncDbForTests({
+    sql() {
+      throw new Error('smoke-sync-auth: unexpected sync SQL');
+    },
+    async transaction() {
+      throw new Error('smoke-sync-auth: unexpected sync transaction');
+    }
+  });
+
+  return {
+    syncAuth,
+    register: harness.load('app/api/sync/auth/register/route.ts'),
+    login: harness.load('app/api/sync/auth/login/route.ts'),
+    logout: harness.load('app/api/sync/auth/logout/route.ts'),
+    rotate: harness.load('app/api/sync/auth/rotate/route.ts')
+  };
+}
+
+function jsonReq(body, headers = {}) {
+  const text = typeof body === 'string' ? body : JSON.stringify(body);
+  return makeRequest({
+    text,
+    json: typeof body === 'string' ? undefined : body,
+    headers: {
+      'content-type': 'application/json',
+      'content-length': String(Buffer.byteLength(text, 'utf8')),
+      ...headers
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 1. Static SQL checks
+// ---------------------------------------------------------------------------
+{
+  const migration = fs.readFileSync(
+    path.join(webRoot, 'db/migrations/004_sync_auth.sql'),
+    'utf8'
+  );
+  const dryRun = fs.readFileSync(
+    path.join(webRoot, 'db/migrations/004_sync_auth.dry-run.sql'),
+    'utf8'
+  );
+  const dbTs = fs.readFileSync(path.join(webRoot, 'lib/db.ts'), 'utf8');
+  const body = stripSqlComments(migration);
+  const dryBody = stripSqlComments(dryRun);
+
+  assertAscii('004_sync_auth.sql', migration);
+  assertAscii('004_sync_auth.dry-run.sql', dryRun);
+
+  ok(/NOT APPLIED AUTOMATICALLY/.test(migration), 'manual-apply marker on 004');
+  ok(/NOT APPLIED AUTOMATICALLY/.test(dryRun), 'manual-apply marker on dry-run');
+  ok(!/004_sync_auth/.test(dbTs), 'db.ts must not reference 004_sync_auth');
+  ok(
+    !/sync_auth_verifiers|sync_sessions/.test(dbTs),
+    'db.ts must not reference sync auth tables'
+  );
+
+  // Zero licenses / email / device_label / ip / user_agent in DDL body.
+  for (const [label, sql] of [
+    ['004', body],
+    ['dry-run', dryBody]
+  ]) {
+    ok(!/\blicenses\b/i.test(sql), `${label}: no licenses in DDL body`);
+    ok(!/\bemail\b/i.test(sql), `${label}: no email in DDL body`);
+    ok(!/\bdevice_label\b/i.test(sql), `${label}: no device_label`);
+    ok(!/\buser_agent\b/i.test(sql), `${label}: no user_agent`);
+    // IP as a column name (not substring of other words): word-boundary ip
+    ok(
+      !/\bip\b/i.test(sql),
+      `${label}: no ip column/metadata`
+    );
+  }
+
+  for (const table of ['sync_auth_verifiers', 'sync_sessions']) {
+    ok(
+      new RegExp(`ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY`, 'i').test(body),
+      `${table} ENABLE RLS`
+    );
+    ok(
+      new RegExp(`ALTER TABLE ${table} FORCE ROW LEVEL SECURITY`, 'i').test(body),
+      `${table} FORCE RLS`
+    );
+  }
+
+  for (const fn of [
+    'sync_auth_lookup_subject',
+    'sync_auth_lookup_session',
+    'sync_auth_register_account'
+  ]) {
+    ok(
+      new RegExp(
+        `CREATE OR REPLACE FUNCTION public\\.${fn}[\\s\\S]*?SECURITY DEFINER[\\s\\S]*?SET search_path = pg_catalog`,
+        'i'
+      ).test(migration),
+      `${fn} SECURITY DEFINER + search_path`
+    );
+    ok(
+      new RegExp(`REVOKE ALL ON FUNCTION public\\.${fn}\\([^)]*\\) FROM PUBLIC`, 'i').test(
+        migration
+      ),
+      `${fn} REVOKE FROM PUBLIC`
+    );
+  }
+
+  const dryTrimmed = dryRun.replace(/\s+$/, '');
+  ok(/^\s*BEGIN;/im.test(dryBody), 'dry-run starts with BEGIN;');
+  ok(/ROLLBACK;\s*$/i.test(dryTrimmed), 'dry-run ends with ROLLBACK;');
+  ok(
+    !/\bCOMMIT(?:\s+AND\s+(?:NO\s+)?CHAIN)?\b/i.test(dryBody),
+    'dry-run has no COMMIT'
+  );
+  // Allow plpgsql function END; reject transaction-ending END / END WORK / END TRANSACTION.
+  ok(
+    !/(?:^|;)\s*END(?:\s+(?:WORK|TRANSACTION))?(?:\s+AND\s+(?:NO\s+)?CHAIN)?\s*;/i.test(
+      dryBody
+    ),
+    'dry-run must not END the transaction'
+  );
+
+  ok(
+    /CREATE TABLE IF NOT EXISTS sync_auth_verifiers/.test(migration),
+    'sync_auth_verifiers table'
+  );
+  ok(/CREATE TABLE IF NOT EXISTS sync_sessions/.test(migration), 'sync_sessions table');
+  ok(
+    /octet_length\(verifier_salt\) = 16/.test(migration),
+    'verifier_salt length check'
+  );
+  ok(
+    /octet_length\(verifier_hash\) = 32/.test(migration),
+    'verifier_hash length check'
+  );
+  ok(/octet_length\(token_hash\) = 32/.test(migration), 'token_hash length check');
+}
+
+// ---------------------------------------------------------------------------
+// 2. Fail-closed gate + hardening + auth flows (mock store)
+// ---------------------------------------------------------------------------
+await withEnv(
+  {
+    SYNC_API_ENABLED: undefined,
+    SYNC_DATABASE_URL: undefined,
+    DATABASE_URL: 'postgres://must-not-use.invalid/db'
+  },
+  async () => {
+    const store = makeMemoryStore();
+    const limiters = { ip: makeLimiter({ max: 100 }), subject: makeLimiter({ max: 100 }) };
+    const routes = loadAuthRoutes(store, limiters);
+    const {
+      syncAuth,
+      register,
+      login,
+      logout,
+      rotate
+    } = routes;
+
+    // --- Fail closed ---
+    {
+      const res = await register.POST(
+        jsonReq({ auth_subject: subjectHex(), auth_proof: b64url(proofBytes()) })
+      );
+      eq(res.status, 404, 'register disabled -> 404');
+      eq(headerCache(res), 'no-store', 'disabled register Cache-Control');
+    }
+    {
+      const res = await login.POST(
+        jsonReq({ auth_subject: subjectHex(), auth_proof: b64url(proofBytes()) })
+      );
+      eq(res.status, 404, 'login disabled -> 404');
+      eq(headerCache(res), 'no-store', 'disabled login Cache-Control');
+    }
+    {
+      const res = await logout.POST(makeRequest({ headers: {} }));
+      eq(res.status, 404, 'logout disabled -> 404');
+      eq(headerCache(res), 'no-store', 'disabled logout Cache-Control');
+    }
+    {
+      const res = await rotate.POST(
+        jsonReq({
+          auth_subject: subjectHex(),
+          auth_proof: b64url(proofBytes()),
+          new_auth_proof: b64url(proofBytes())
+        })
+      );
+      eq(res.status, 404, 'rotate disabled -> 404');
+      eq(headerCache(res), 'no-store', 'disabled rotate Cache-Control');
+    }
+
+    // Enable for remaining tests.
+    process.env.SYNC_API_ENABLED = 'true';
+
+    // --- Content-Type + body cap ---
+    {
+      const res = await register.POST(
+        makeRequest({
+          text: '{"a":1}',
+          headers: { 'content-type': 'text/plain', 'content-length': '6' }
+        })
+      );
+      eq(res.status, 400, 'non-json content-type rejected');
+      eq(headerCache(res), 'no-store', 'bad content-type still no-store');
+    }
+    {
+      const big = 'x'.repeat(4097);
+      const payload = `{"pad":"${big}"}`;
+      ok(Buffer.byteLength(payload, 'utf8') > 4096, 'payload over 4 KiB');
+      const res = await register.POST(
+        makeRequest({
+          text: payload,
+          headers: {
+            'content-type': 'application/json',
+            'content-length': String(Buffer.byteLength(payload, 'utf8'))
+          }
+        })
+      );
+      eq(res.status, 413, 'oversized body -> 413');
+      eq(headerCache(res), 'no-store', '413 Cache-Control');
+    }
+
+    // --- auth_proof length enforcement ---
+    {
+      const subject = subjectHex();
+      const short = b64url(crypto.randomBytes(16)); // not 32 bytes
+      const res = await register.POST(
+        jsonReq({ auth_subject: subject, auth_proof: short })
+      );
+      eq(res.status, 400, 'short auth_proof rejected');
+    }
+    {
+      const subject = subjectHex();
+      const long = b64url(crypto.randomBytes(48));
+      const res = await register.POST(
+        jsonReq({ auth_subject: subject, auth_proof: long })
+      );
+      eq(res.status, 400, 'long auth_proof rejected');
+    }
+    {
+      // 32 bytes but wrong string length (padded base64)
+      const padded = Buffer.from(crypto.randomBytes(32)).toString('base64');
+      ok(padded.length !== 43, 'padded differs from unpadded length');
+      const res = await register.POST(
+        jsonReq({ auth_subject: subjectHex(), auth_proof: padded })
+      );
+      eq(res.status, 400, 'padded/non-base64url auth_proof rejected');
+    }
+
+    // --- Register -> Login -> Logout -> revoked ---
+    const subject = subjectHex();
+    const proof = proofBytes();
+    const proofB64 = b64url(proof);
+
+    {
+      const res = await register.POST(
+        jsonReq({ auth_subject: subject, auth_proof: proofB64 })
+      );
+      eq(res.status, 201, 'register 201');
+      eq(headerCache(res), 'no-store', 'register Cache-Control');
+      ok(typeof res.body.account_id === 'string', 'register returns account_id');
+      eq(res.body.auth_subject, subject, 'register echoes auth_subject');
+    }
+
+    let token;
+    let sessionId;
+    let accountId;
+    {
+      const res = await login.POST(
+        jsonReq({ auth_subject: subject, auth_proof: proofB64 })
+      );
+      eq(res.status, 200, 'login 200');
+      eq(headerCache(res), 'no-store', 'login Cache-Control');
+      ok(typeof res.body.token === 'string', 'login returns token');
+      ok(res.body.token_type === 'Bearer', 'token_type Bearer');
+      token = res.body.token;
+      sessionId = res.body.session_id;
+      accountId = res.body.account_id;
+
+      // TTL bound <= 7 days
+      const expires = new Date(res.body.expires_at).getTime();
+      const maxTtl = syncAuth.SESSION_TTL_SECONDS * 1000;
+      ok(expires - Date.now() <= maxTtl + 5000, 'expires_at within 7 days');
+      ok(expires > Date.now(), 'expires_at in the future');
+      eq(syncAuth.SESSION_TTL_SECONDS, 7 * 24 * 60 * 60, 'TTL constant is 7 days');
+      eq(syncAuth.MAX_ACTIVE_SESSIONS, 20, 'session cap constant is 20');
+    }
+
+    // Bearer verify via logout (requires active session)
+    {
+      const res = await logout.POST(
+        makeRequest({
+          headers: { authorization: `Bearer ${token}` }
+        })
+      );
+      eq(res.status, 200, 'logout 200');
+      eq(headerCache(res), 'no-store', 'logout Cache-Control');
+      eq(res.body.ok, true, 'logout ok');
+    }
+
+    // Revoked token rejected
+    {
+      const res = await logout.POST(
+        makeRequest({
+          headers: { authorization: `Bearer ${token}` }
+        })
+      );
+      eq(res.status, 401, 'revoked token -> 401');
+      eq(res.body, { error: 'unauthorized' }, 'revoked generic error');
+      eq(headerCache(res), 'no-store', 'revoked Cache-Control');
+    }
+
+    // --- Constant-shape 401 ---
+    {
+      const unknown = subjectHex();
+      const wrongProof = b64url(proofBytes());
+      // Re-register subject with known proof for bad-proof path
+      const sub2 = subjectHex();
+      const good = proofBytes();
+      await register.POST(jsonReq({ auth_subject: sub2, auth_proof: b64url(good) }));
+
+      const t0 = Date.now();
+      const unknownRes = await login.POST(
+        jsonReq({ auth_subject: unknown, auth_proof: wrongProof })
+      );
+      const t1 = Date.now();
+      const badRes = await login.POST(
+        jsonReq({ auth_subject: sub2, auth_proof: wrongProof })
+      );
+      const t2 = Date.now();
+
+      eq(unknownRes.status, 401, 'unknown subject 401');
+      eq(badRes.status, 401, 'bad proof 401');
+      eq(unknownRes.body, badRes.body, '401 body shape identical');
+      eq(unknownRes.body, { error: 'unauthorized' }, 'generic unauthorized body');
+      eq(headerCache(unknownRes), 'no-store', 'unknown 401 no-store');
+      eq(headerCache(badRes), 'no-store', 'bad proof 401 no-store');
+
+      // Timing should both include a scrypt; allow generous bound but both > 0 work.
+      ok(t1 - t0 >= 0 && t2 - t1 >= 0, 'both paths completed');
+      void sessionId;
+      void accountId;
+    }
+
+    // --- Session cap <= 20 ---
+    {
+      const capSubject = subjectHex();
+      const capProof = proofBytes();
+      await register.POST(
+        jsonReq({ auth_subject: capSubject, auth_proof: b64url(capProof) })
+      );
+      const tokens = [];
+      for (let i = 0; i < 22; i++) {
+        const res = await login.POST(
+          jsonReq({ auth_subject: capSubject, auth_proof: b64url(capProof) })
+        );
+        eq(res.status, 200, `login ${i} under cap prune`);
+        tokens.push(res.body.token);
+      }
+      const active = await store.countActiveSessions(
+        (await store.lookupSubject(capSubject)).accountId
+      );
+      ok(active <= 20, `active sessions capped at 20 (got ${active})`);
+      eq(active, 20, 'exactly 20 active after pruning');
+    }
+
+    // --- Rotate: verifier update + revoke other sessions, keep current ---
+    {
+      const rotSubject = subjectHex();
+      const oldProof = proofBytes();
+      const newProof = proofBytes();
+      await register.POST(
+        jsonReq({ auth_subject: rotSubject, auth_proof: b64url(oldProof) })
+      );
+      const a = await login.POST(
+        jsonReq({ auth_subject: rotSubject, auth_proof: b64url(oldProof) })
+      );
+      const b = await login.POST(
+        jsonReq({ auth_subject: rotSubject, auth_proof: b64url(oldProof) })
+      );
+      eq(a.status, 200, 'rotate setup session A');
+      eq(b.status, 200, 'rotate setup session B');
+
+      const beforeCalls = store.rotateCalls.length;
+      const rot = await rotate.POST(
+        jsonReq(
+          {
+            auth_subject: rotSubject,
+            auth_proof: b64url(oldProof),
+            new_auth_proof: b64url(newProof)
+          },
+          { authorization: `Bearer ${a.body.token}` }
+        )
+      );
+      eq(rot.status, 200, 'rotate success');
+      eq(headerCache(rot), 'no-store', 'rotate Cache-Control');
+      ok(store.rotateCalls.length === beforeCalls + 1, 'rotate called once (tx)');
+
+      const bOut = await logout.POST(
+        makeRequest({ headers: { authorization: `Bearer ${b.body.token}` } })
+      );
+      eq(bOut.status, 401, 'other session revoked after rotate');
+
+      const aOut = await logout.POST(
+        makeRequest({ headers: { authorization: `Bearer ${a.body.token}` } })
+      );
+      eq(aOut.status, 200, 'current session kept after rotate');
+
+      const oldLogin = await login.POST(
+        jsonReq({ auth_subject: rotSubject, auth_proof: b64url(oldProof) })
+      );
+      eq(oldLogin.status, 401, 'old auth_proof rejected after rotate');
+      const newLogin = await login.POST(
+        jsonReq({ auth_subject: rotSubject, auth_proof: b64url(newProof) })
+      );
+      eq(newLogin.status, 200, 'new auth_proof accepted after rotate');
+    }
+
+    // crypto unit: parseAuthProof + timingSafeEqual path
+    {
+      const p = proofBytes();
+      const parsed = syncAuth.parseAuthProof(b64url(p));
+      ok(parsed && parsed.equals(p), 'parseAuthProof round-trip');
+      ok(syncAuth.parseAuthProof(b64url(crypto.randomBytes(31))) === null, '31-byte reject');
+      ok(syncAuth.parseAuthProof(b64url(crypto.randomBytes(33))) === null, '33-byte reject');
+    }
+  }
+);
+
+// ---------------------------------------------------------------------------
+// 3. Rate limiter bursts
+// ---------------------------------------------------------------------------
+await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
+  const store = makeMemoryStore();
+  const ip = makeLimiter({ max: 3 });
+  const subject = makeLimiter({ max: 3 });
+  const { register, login } = loadAuthRoutes(store, { ip, subject });
+
+  const sub = subjectHex();
+  const proof = b64url(proofBytes());
+
+  // First register succeeds; subsequent register attempts for new subjects still
+  // share IP limiter.
+  let saw429 = false;
+  for (let i = 0; i < 6; i++) {
+    const res = await register.POST(
+      jsonReq(
+        { auth_subject: subjectHex(), auth_proof: proof },
+        { 'x-forwarded-for': '203.0.113.50' }
+      )
+    );
+    if (res.status === 429) {
+      saw429 = true;
+      eq(headerCache(res), 'no-store', '429 register no-store');
+      eq(res.body, { error: 'too_many_requests' }, '429 generic body');
+      break;
+    }
+  }
+  ok(saw429, 'register IP rate limit triggers 429');
+
+  // Login subject limiter
+  ip.reset();
+  subject.reset();
+  await register.POST(
+    jsonReq({ auth_subject: sub, auth_proof: proof }, { 'x-forwarded-for': '203.0.113.51' })
+  );
+  saw429 = false;
+  for (let i = 0; i < 6; i++) {
+    const res = await login.POST(
+      jsonReq(
+        { auth_subject: sub, auth_proof: b64url(proofBytes()) },
+        { 'x-forwarded-for': '203.0.113.51' }
+      )
+    );
+    // May be 401 (bad proof) or 429 — we need 429 eventually from subject limiter
+    if (res.status === 429) {
+      saw429 = true;
+      eq(headerCache(res), 'no-store', '429 login no-store');
+      break;
+    }
+  }
+  ok(saw429, 'login subject rate limit triggers 429');
+});
+
+// ---------------------------------------------------------------------------
+// 4. Source guards: no logging of secrets; gate before body; no DATABASE_URL
+// ---------------------------------------------------------------------------
+{
+  const files = [
+    'lib/sync-auth.ts',
+    'lib/sync-db.ts',
+    'app/api/sync/auth/register/route.ts',
+    'app/api/sync/auth/login/route.ts',
+    'app/api/sync/auth/logout/route.ts',
+    'app/api/sync/auth/rotate/route.ts'
+  ];
+  for (const rel of files) {
+    const src = fs.readFileSync(path.join(webRoot, rel), 'utf8');
+    ok(!/console\.(log|info|debug|warn|error)\(/.test(src), `${rel}: no console logging`);
+    ok(!/DATABASE_URL/.test(src) || rel === 'lib/sync-db.ts', `${rel}: no DATABASE_URL reuse`);
+  }
+  const syncDb = fs.readFileSync(path.join(webRoot, 'lib/sync-db.ts'), 'utf8');
+  ok(/SYNC_DATABASE_URL/.test(syncDb), 'sync-db uses SYNC_DATABASE_URL');
+  ok(
+    /never DATABASE_URL/i.test(syncDb) || !/\bprocess\.env\.DATABASE_URL\b/.test(syncDb),
+    'sync-db never reads DATABASE_URL'
+  );
+  ok(!/\bprocess\.env\.DATABASE_URL\b/.test(syncDb), 'sync-db no process.env.DATABASE_URL');
+
+  for (const rel of [
+    'app/api/sync/auth/register/route.ts',
+    'app/api/sync/auth/login/route.ts',
+    'app/api/sync/auth/logout/route.ts',
+    'app/api/sync/auth/rotate/route.ts'
+  ]) {
+    const src = fs.readFileSync(path.join(webRoot, rel), 'utf8');
+    const gateIdx = src.indexOf('isSyncApiEnabled');
+    const bodyIdx = src.search(/readJsonBody|req\.json|req\.text/);
+    ok(gateIdx !== -1, `${rel}: has enable gate`);
+    if (bodyIdx !== -1) {
+      ok(gateIdx < bodyIdx, `${rel}: gate before body parse`);
+    }
+  }
+
+  // Extension / privacy / old migrations / workflows untouched (files must exist unchanged on disk; we only assert we did not create forbidden refs)
+  ok(
+    !fs.existsSync(path.join(webRoot, '../extension/lib/csi-sync-auth.js')),
+    'no extension auth module added'
+  );
+}
+
+console.log(`smoke-sync-auth: OK (${checks} checks)`);

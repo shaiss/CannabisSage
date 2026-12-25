@@ -1,6 +1,20 @@
-import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'crypto';
+import { createHash, randomBytes, scrypt, timingSafeEqual } from 'crypto';
 import { NextResponse } from 'next/server';
 import { getSyncDb, type SyncSql } from './sync-db';
+
+function scryptAsync(
+  password: Buffer,
+  salt: Buffer,
+  keylen: number,
+  options: { N: number; r: number; p: number; maxmem: number }
+): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    scrypt(password, salt, keylen, options, (err, derived) => {
+      if (err) reject(err);
+      else resolve(Buffer.from(derived));
+    });
+  });
+}
 
 /** auth_proof is exactly 32 bytes (256-bit) base64url-unpadded (43 chars). */
 export const AUTH_PROOF_BYTES = 32;
@@ -134,7 +148,7 @@ export function syncDisabledResponse(): NextResponse {
   return noStoreJson(GENERIC_NOT_FOUND, 404);
 }
 
-/** Crockford base32 alphabet (excludes I L O U) plus hex letters — 32-char opaque handle. */
+/** Crockford base32 alphabet (excludes I L O U) plus hex letters - 32-char opaque handle. */
 const AUTH_SUBJECT_RE = /^[0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{32}$/;
 
 export function isValidAuthSubject(value: unknown): value is string {
@@ -182,8 +196,8 @@ export function generateAuthProof(): Buffer {
 export async function hashAuthProof(proof: Buffer, salt: Buffer): Promise<Buffer> {
   if (proof.length !== AUTH_PROOF_BYTES) throw new Error('invalid proof length');
   if (salt.length !== VERIFIER_SALT_BYTES) throw new Error('invalid salt length');
-  // Node crypto.scryptSync with explicit N/r/p. auth_proof is already 256-bit.
-  return scryptSync(proof, salt, VERIFIER_HASH_BYTES, {
+  // Node crypto.scrypt (async) with explicit N/r/p. auth_proof is already 256-bit.
+  return scryptAsync(proof, salt, VERIFIER_HASH_BYTES, {
     N: SCRYPT_N,
     r: SCRYPT_R,
     p: SCRYPT_P,
@@ -230,8 +244,12 @@ export function createBearerToken(): { token: string; tokenHash: Buffer } {
   return { token, tokenHash: hashBearerToken(token) };
 }
 
+/** Session expiry truncated to UTC minute precision (metadata hygiene). */
 export function sessionExpiryFromNow(now = Date.now()): Date {
-  return new Date(now + SESSION_TTL_SECONDS * 1000);
+  const ms = now + SESSION_TTL_SECONDS * 1000;
+  const d = new Date(ms);
+  d.setUTCSeconds(0, 0);
+  return d;
 }
 
 const LIMITER_MAX_KEYS = 10_000;
@@ -414,7 +432,7 @@ function createDbAuthStore(): AuthStore {
           SELECT
             ${input.accountId}::uuid,
             ${input.tokenHash},
-            ${input.expiresAt.toISOString()}::timestamptz
+            date_trunc('minute', ${input.expiresAt.toISOString()}::timestamptz)
           WHERE EXISTS (
             SELECT 1
             FROM sync_auth_verifiers

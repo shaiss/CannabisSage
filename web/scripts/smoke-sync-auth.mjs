@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Smoke suite for gated sync auth (PR 4). Mock DB only — zero Neon, zero network.
+ * Smoke suite for gated sync auth (PR 4). Mock DB only - zero Neon, zero network.
  *
  * Covers:
  *   - Fail-closed 404 unless SYNC_API_ENABLED === 'true'
@@ -695,11 +695,14 @@ await withEnv(
       sessionId = res.body.session_id;
       accountId = res.body.account_id;
 
-      // TTL bound <= 7 days
-      const expires = new Date(res.body.expires_at).getTime();
+      // TTL bound <= 7 days; coarsened to UTC minute
+      const expiresDate = new Date(res.body.expires_at);
+      const expires = expiresDate.getTime();
       const maxTtl = syncAuth.SESSION_TTL_SECONDS * 1000;
       ok(expires - Date.now() <= maxTtl + 5000, 'expires_at within 7 days');
       ok(expires > Date.now(), 'expires_at in the future');
+      eq(expiresDate.getUTCSeconds(), 0, 'expires_at seconds truncated');
+      eq(expiresDate.getUTCMilliseconds(), 0, 'expires_at ms truncated');
       eq(syncAuth.SESSION_TTL_SECONDS, 7 * 24 * 60 * 60, 'TTL constant is 7 days');
       eq(syncAuth.MAX_ACTIVE_SESSIONS, 20, 'session cap constant is 20');
     }
@@ -1043,6 +1046,234 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
   );
   eq(second.status, 429, 'second login from same IP rejected');
   eq(global.size(), 1, 'IP-rejected login does not consume global budget');
+});
+
+// Logout IP + global hooks; rotate global hook.
+await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
+  const store = makeMemoryStore();
+  const subject = makeLimiter({ max: 100 });
+  const sub = subjectHex();
+  const proof = b64url(proofBytes());
+  const setup = loadAuthRoutes(store, {
+    ip: makeLimiter({ max: 100 }),
+    subject,
+    global: makeLimiter({ max: 100 })
+  });
+  await setup.register.POST(
+    jsonReq({ auth_subject: sub, auth_proof: proof }, { 'x-forwarded-for': '198.51.100.1' })
+  );
+  const loggedIn = await setup.login.POST(
+    jsonReq({ auth_subject: sub, auth_proof: proof }, { 'x-forwarded-for': '198.51.100.1' })
+  );
+  eq(loggedIn.status, 200, 'logout rate-limit setup login');
+
+  // IP limiter shared only across logout calls under test (max 1).
+  const logoutIp = makeLimiter({ max: 1 });
+  const logoutRoutes = loadAuthRoutes(store, {
+    ip: logoutIp,
+    subject,
+    global: makeLimiter({ max: 100 })
+  });
+  const firstLogout = await logoutRoutes.logout.POST(
+    makeRequest({
+      headers: {
+        authorization: `Bearer ${loggedIn.body.token}`,
+        'x-forwarded-for': '198.51.100.2'
+      }
+    })
+  );
+  eq(firstLogout.status, 200, 'first logout allowed');
+  const secondLogout = await logoutRoutes.logout.POST(
+    makeRequest({
+      headers: {
+        authorization: `Bearer ${loggedIn.body.token}`,
+        'x-forwarded-for': '198.51.100.2'
+      }
+    })
+  );
+  eq(secondLogout.status, 429, 'second logout IP-limited');
+
+  // Global logout budget: distinct IPs, max 1; anonymous requests must not consume it.
+  const globalLogoutStore = makeMemoryStore();
+  const globalSetup = loadAuthRoutes(globalLogoutStore, {
+    ip: makeLimiter({ max: 100 }),
+    subject,
+    global: makeLimiter({ max: 100 })
+  });
+  await globalSetup.register.POST(
+    jsonReq({ auth_subject: sub, auth_proof: proof }, { 'x-forwarded-for': '198.51.100.10' })
+  );
+  const gLoginA = await globalSetup.login.POST(
+    jsonReq({ auth_subject: sub, auth_proof: proof }, { 'x-forwarded-for': '198.51.100.10' })
+  );
+  const gLoginB = await globalSetup.login.POST(
+    jsonReq({ auth_subject: sub, auth_proof: proof }, { 'x-forwarded-for': '198.51.100.10' })
+  );
+  eq(gLoginA.status, 200, 'global logout setup session A');
+  eq(gLoginB.status, 200, 'global logout setup session B');
+  const globalLogoutRoutes = loadAuthRoutes(globalLogoutStore, {
+    ip: makeLimiter({ max: 100 }),
+    subject,
+    global: makeLimiter({ max: 1 })
+  });
+  const anonLogout = await globalLogoutRoutes.logout.POST(
+    makeRequest({ headers: { 'x-forwarded-for': '198.51.100.11' } })
+  );
+  eq(anonLogout.status, 401, 'anonymous logout -> 401');
+  const gFirst = await globalLogoutRoutes.logout.POST(
+    makeRequest({
+      headers: {
+        authorization: `Bearer ${gLoginA.body.token}`,
+        'x-forwarded-for': '198.51.100.12'
+      }
+    })
+  );
+  eq(gFirst.status, 200, 'first authenticated logout allowed under global max 1');
+  const gSecond = await globalLogoutRoutes.logout.POST(
+    makeRequest({
+      headers: {
+        authorization: `Bearer ${gLoginB.body.token}`,
+        'x-forwarded-for': '198.51.100.13'
+      }
+    })
+  );
+  eq(gSecond.status, 429, 'second logout from distinct IP global-limited');
+
+  const again = await setup.login.POST(
+    jsonReq({ auth_subject: sub, auth_proof: proof }, { 'x-forwarded-for': '198.51.100.3' })
+  );
+  eq(again.status, 200, 'rotate rate-limit setup login');
+  const rotateRoutes = loadAuthRoutes(store, {
+    ip: makeLimiter({ max: 100 }),
+    subject,
+    global: makeLimiter({ max: 1 })
+  });
+  const firstRotate = await rotateRoutes.rotate.POST(
+    jsonReq(
+      {
+        auth_subject: sub,
+        auth_proof: proof,
+        new_auth_proof: b64url(proofBytes())
+      },
+      {
+        authorization: `Bearer ${again.body.token}`,
+        'x-forwarded-for': '198.51.100.3'
+      }
+    )
+  );
+  ok(
+    firstRotate.status === 200 || firstRotate.status === 400 || firstRotate.status === 401,
+    'first rotate counted'
+  );
+  const secondRotate = await rotateRoutes.rotate.POST(
+    jsonReq(
+      {
+        auth_subject: sub,
+        auth_proof: proof,
+        new_auth_proof: b64url(proofBytes())
+      },
+      {
+        authorization: `Bearer ${again.body.token}`,
+        'x-forwarded-for': '198.51.100.4'
+      }
+    )
+  );
+  eq(secondRotate.status, 429, 'second rotate global-limited');
+
+  const logoutSrc = fs.readFileSync(
+    path.join(webRoot, 'app/api/sync/auth/logout/route.ts'),
+    'utf8'
+  );
+  ok(logoutSrc.includes('getIpRateLimiter'), 'logout uses IP rate limiter');
+  ok(logoutSrc.includes('getGlobalRateLimiter'), 'logout uses global rate limiter');
+  const rotateSrc = fs.readFileSync(
+    path.join(webRoot, 'app/api/sync/auth/rotate/route.ts'),
+    'utf8'
+  );
+  ok(rotateSrc.includes('getGlobalRateLimiter'), 'rotate uses global rate limiter');
+  const rotateHandler = rotateSrc.slice(rotateSrc.indexOf('export async function POST'));
+  const subjectGuard = rotateHandler.indexOf('getSubjectRateLimiter().check');
+  const globalGuard = rotateHandler.indexOf("'rotate:global'");
+  ok(subjectGuard >= 0, 'rotate handler calls the account limiter');
+  ok(globalGuard >= 0, 'rotate handler calls the global limiter');
+  ok(
+    subjectGuard < globalGuard,
+    'rotate checks the account limit before the global budget'
+  );
+
+  // Account-limited rotate must not consume the shared global budget.
+  const orderStore = makeMemoryStore();
+  const orderSetup = loadAuthRoutes(orderStore, {
+    ip: makeLimiter({ max: 100 }),
+    subject: makeLimiter({ max: 100 }),
+    global: makeLimiter({ max: 100 })
+  });
+  const subA = subjectHex();
+  const proofA = b64url(proofBytes());
+  const subB = subjectHex();
+  const proofB = b64url(proofBytes());
+  await orderSetup.register.POST(
+    jsonReq({ auth_subject: subA, auth_proof: proofA }, { 'x-forwarded-for': '198.51.100.20' })
+  );
+  await orderSetup.register.POST(
+    jsonReq({ auth_subject: subB, auth_proof: proofB }, { 'x-forwarded-for': '198.51.100.21' })
+  );
+  const loginA = await orderSetup.login.POST(
+    jsonReq({ auth_subject: subA, auth_proof: proofA }, { 'x-forwarded-for': '198.51.100.20' })
+  );
+  const loginB = await orderSetup.login.POST(
+    jsonReq({ auth_subject: subB, auth_proof: proofB }, { 'x-forwarded-for': '198.51.100.21' })
+  );
+  eq(loginA.status, 200, 'rotate order setup login A');
+  eq(loginB.status, 200, 'rotate order setup login B');
+  const orderGlobalInner = makeLimiter({ max: 2 });
+  let orderGlobalChecks = 0;
+  const orderGlobal = {
+    check(key) {
+      orderGlobalChecks += 1;
+      return orderGlobalInner.check(key);
+    },
+    reset() {
+      orderGlobalInner.reset();
+    },
+    size() {
+      return orderGlobalInner.size();
+    }
+  };
+  const orderRoutes = loadAuthRoutes(orderStore, {
+    ip: makeLimiter({ max: 100 }),
+    subject: makeLimiter({ max: 1 }),
+    global: orderGlobal
+  });
+  const rotateBody = (subject, current, next) => ({
+    auth_subject: subject,
+    auth_proof: current,
+    new_auth_proof: next
+  });
+  const firstA = await orderRoutes.rotate.POST(
+    jsonReq(rotateBody(subA, proofA, b64url(proofBytes())), {
+      authorization: `Bearer ${loginA.body.token}`,
+      'x-forwarded-for': '198.51.100.22'
+    })
+  );
+  ok(firstA.status !== 429, 'first rotate allowed under account max 1');
+  eq(orderGlobalChecks, 1, 'allowed rotate calls the global limiter once');
+  const secondA = await orderRoutes.rotate.POST(
+    jsonReq(rotateBody(subA, proofA, b64url(proofBytes())), {
+      authorization: `Bearer ${loginA.body.token}`,
+      'x-forwarded-for': '198.51.100.23'
+    })
+  );
+  eq(secondA.status, 429, 'second rotate from same account rejected');
+  eq(orderGlobalChecks, 1, 'account-limited rotate does not call the global limiter');
+  const firstB = await orderRoutes.rotate.POST(
+    jsonReq(rotateBody(subB, proofB, b64url(proofBytes())), {
+      authorization: `Bearer ${loginB.body.token}`,
+      'x-forwarded-for': '198.51.100.24'
+    })
+  );
+  ok(firstB.status !== 429, 'other account still has global capacity after the account-limited reject');
+  eq(orderGlobalChecks, 2, 'second account rotate calls the global limiter');
 });
 
 // ---------------------------------------------------------------------------

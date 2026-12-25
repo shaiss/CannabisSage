@@ -428,7 +428,23 @@ const routeFiles = [
   ok(dataSrc.includes('account_id = ${accountId}'), 'sync-data scopes by account_id');
   ok(dataSrc.includes('expectedRecordVersion'), 'optimistic concurrency field present');
   ok(/record_version\s*=\s*\$\{input\.expectedRecordVersion\}/.test(dataSrc), 'update checks expected version');
-  const deleteFn = dataSrc.slice(dataSrc.indexOf('async deleteRecord'));
+  const putFn = dataSrc.slice(
+    dataSrc.indexOf('async putRecord'),
+    dataSrc.indexOf('async deleteRecord')
+  );
+  const createBranch = putFn.slice(
+    0,
+    putFn.indexOf('input.recordVersion !== input.expectedRecordVersion + 1')
+  );
+  const updateBranch = putFn.slice(
+    putFn.indexOf('input.recordVersion !== input.expectedRecordVersion + 1')
+  );
+  const deleteFn = dataSrc.slice(
+    dataSrc.indexOf('async deleteRecord'),
+    dataSrc.indexOf('async hardDeleteAccount')
+  );
+  ok(putFn.includes('INSERT INTO sync_records'), 'putRecord slice includes create');
+  ok(updateBranch.includes('UPDATE sync_records'), 'putRecord slice includes update');
   ok(
     /DELETE FROM sync_records[\s\S]*record_version\s*=\s*\$\{expectedRecordVersion\}/.test(
       deleteFn
@@ -436,12 +452,10 @@ const routeFiles = [
     'delete SQL checks expected version'
   );
   ok(/FOR UPDATE/.test(deleteFn), 'delete locks the row before classifying conflict');
-  ok(
-    dataSrc.includes('pg_advisory_xact_lock') &&
-      /recordLock\(/.test(deleteFn) &&
-      /recordLock\(/.test(dataSrc.slice(dataSrc.indexOf('async putRecord'))),
-    'record writes and deletes take a transaction advisory lock'
-  );
+  ok(dataSrc.includes('pg_advisory_xact_lock'), 'advisory lock SQL is present');
+  ok(/recordLock\(/.test(createBranch), 'record create takes a transaction advisory lock');
+  ok(/recordLock\(/.test(updateBranch), 'record update takes a transaction advisory lock');
+  ok(/recordLock\(/.test(deleteFn), 'record delete takes a transaction advisory lock');
   ok(dataSrc.includes('parsePgInt'), 'INTEGER version columns use a bounded parser');
 
   // Auth helpers used by follow-ups stay ASCII in the three named files.

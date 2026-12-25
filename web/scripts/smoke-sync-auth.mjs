@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Smoke suite for gated sync auth (PR 4). Mock DB only — zero Neon, zero network.
+ * Smoke suite for gated sync auth (PR 4). Mock DB only - zero Neon, zero network.
  *
  * Covers:
  *   - Fail-closed 404 unless SYNC_API_ENABLED === 'true'
@@ -695,11 +695,14 @@ await withEnv(
       sessionId = res.body.session_id;
       accountId = res.body.account_id;
 
-      // TTL bound <= 7 days
-      const expires = new Date(res.body.expires_at).getTime();
+      // TTL bound <= 7 days; coarsened to UTC minute
+      const expiresDate = new Date(res.body.expires_at);
+      const expires = expiresDate.getTime();
       const maxTtl = syncAuth.SESSION_TTL_SECONDS * 1000;
       ok(expires - Date.now() <= maxTtl + 5000, 'expires_at within 7 days');
       ok(expires > Date.now(), 'expires_at in the future');
+      eq(expiresDate.getUTCSeconds(), 0, 'expires_at seconds truncated');
+      eq(expiresDate.getUTCMilliseconds(), 0, 'expires_at ms truncated');
       eq(syncAuth.SESSION_TTL_SECONDS, 7 * 24 * 60 * 60, 'TTL constant is 7 days');
       eq(syncAuth.MAX_ACTIVE_SESSIONS, 20, 'session cap constant is 20');
     }
@@ -1043,6 +1046,105 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
   );
   eq(second.status, 429, 'second login from same IP rejected');
   eq(global.size(), 1, 'IP-rejected login does not consume global budget');
+});
+
+// Logout IP + global hooks; rotate global hook.
+await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
+  const store = makeMemoryStore();
+  const subject = makeLimiter({ max: 100 });
+  const sub = subjectHex();
+  const proof = b64url(proofBytes());
+  const setup = loadAuthRoutes(store, {
+    ip: makeLimiter({ max: 100 }),
+    subject,
+    global: makeLimiter({ max: 100 })
+  });
+  await setup.register.POST(
+    jsonReq({ auth_subject: sub, auth_proof: proof }, { 'x-forwarded-for': '198.51.100.1' })
+  );
+  const loggedIn = await setup.login.POST(
+    jsonReq({ auth_subject: sub, auth_proof: proof }, { 'x-forwarded-for': '198.51.100.1' })
+  );
+  eq(loggedIn.status, 200, 'logout rate-limit setup login');
+
+  // IP limiter shared only across logout calls under test (max 1).
+  const logoutIp = makeLimiter({ max: 1 });
+  const logoutRoutes = loadAuthRoutes(store, {
+    ip: logoutIp,
+    subject,
+    global: makeLimiter({ max: 100 })
+  });
+  const firstLogout = await logoutRoutes.logout.POST(
+    makeRequest({
+      headers: {
+        authorization: `Bearer ${loggedIn.body.token}`,
+        'x-forwarded-for': '198.51.100.2'
+      }
+    })
+  );
+  eq(firstLogout.status, 200, 'first logout allowed');
+  const secondLogout = await logoutRoutes.logout.POST(
+    makeRequest({
+      headers: {
+        authorization: `Bearer ${loggedIn.body.token}`,
+        'x-forwarded-for': '198.51.100.2'
+      }
+    })
+  );
+  eq(secondLogout.status, 429, 'second logout IP-limited');
+
+  const again = await setup.login.POST(
+    jsonReq({ auth_subject: sub, auth_proof: proof }, { 'x-forwarded-for': '198.51.100.3' })
+  );
+  eq(again.status, 200, 'rotate rate-limit setup login');
+  const rotateRoutes = loadAuthRoutes(store, {
+    ip: makeLimiter({ max: 100 }),
+    subject,
+    global: makeLimiter({ max: 1 })
+  });
+  const firstRotate = await rotateRoutes.rotate.POST(
+    jsonReq(
+      {
+        auth_subject: sub,
+        auth_proof: proof,
+        new_auth_proof: b64url(proofBytes())
+      },
+      {
+        authorization: `Bearer ${again.body.token}`,
+        'x-forwarded-for': '198.51.100.3'
+      }
+    )
+  );
+  ok(
+    firstRotate.status === 200 || firstRotate.status === 400 || firstRotate.status === 401,
+    'first rotate counted'
+  );
+  const secondRotate = await rotateRoutes.rotate.POST(
+    jsonReq(
+      {
+        auth_subject: sub,
+        auth_proof: proof,
+        new_auth_proof: b64url(proofBytes())
+      },
+      {
+        authorization: `Bearer ${again.body.token}`,
+        'x-forwarded-for': '198.51.100.4'
+      }
+    )
+  );
+  eq(secondRotate.status, 429, 'second rotate global-limited');
+
+  const logoutSrc = fs.readFileSync(
+    path.join(webRoot, 'app/api/sync/auth/logout/route.ts'),
+    'utf8'
+  );
+  ok(logoutSrc.includes('getIpRateLimiter'), 'logout uses IP rate limiter');
+  ok(logoutSrc.includes('getGlobalRateLimiter'), 'logout uses global rate limiter');
+  const rotateSrc = fs.readFileSync(
+    path.join(webRoot, 'app/api/sync/auth/rotate/route.ts'),
+    'utf8'
+  );
+  ok(rotateSrc.includes('getGlobalRateLimiter'), 'rotate uses global rate limiter');
 });
 
 // ---------------------------------------------------------------------------

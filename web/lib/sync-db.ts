@@ -1,7 +1,7 @@
 import { neon, type NeonQueryFunction } from '@neondatabase/serverless';
 
 /**
- * Sync database helper. Uses SYNC_DATABASE_URL only — never DATABASE_URL /
+ * Sync database helper. Uses SYNC_DATABASE_URL only - never DATABASE_URL /
  * POSTGRES_URL / the licenses pool in web/lib/db.ts.
  *
  * Dependency injection: setSyncDbForTests() lets smoke tests run with a mock

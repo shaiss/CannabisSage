@@ -4,6 +4,7 @@ import {
   SyncAuthErrors,
   VERIFIER_SALT_BYTES,
   getAuthStore,
+  getGlobalRateLimiter,
   getIpRateLimiter,
   getSubjectRateLimiter,
   hashAuthProof,
@@ -35,6 +36,9 @@ export async function POST(req: NextRequest) {
   try {
     const ip = clientIp(req);
     if (!getIpRateLimiter().check(`rotate:ip:${ip}`)) {
+      return noStoreJson(SyncAuthErrors.tooMany, 429);
+    }
+    if (!getGlobalRateLimiter().check('rotate:global')) {
       return noStoreJson(SyncAuthErrors.tooMany, 429);
     }
 

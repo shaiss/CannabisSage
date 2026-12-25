@@ -1,0 +1,126 @@
+import { NextRequest } from 'next/server';
+import {
+  SyncAuthErrors,
+  isSyncApiEnabled,
+  noStoreJson,
+  readJsonBody,
+  requireActiveSession,
+  syncDisabledResponse
+} from '@/lib/sync-auth';
+import {
+  MAX_SYNC_DATA_BODY_BYTES,
+  MIN_CIPHERTEXT_BYTES,
+  NONCE_BYTES,
+  conflictResponse,
+  encodeRecord,
+  getSyncDataStore,
+  isCanonicalUuid,
+  parseByteField,
+  parseDekSlot,
+  parseNonNegativeInt,
+  parsePositiveInt
+} from '@/lib/sync-data';
+
+export const dynamic = 'force-dynamic';
+
+export async function GET(req: NextRequest) {
+  if (!isSyncApiEnabled()) {
+    return syncDisabledResponse();
+  }
+
+  try {
+    const auth = await requireActiveSession(req);
+    if (!auth.ok) return auth.response;
+
+    const store = getSyncDataStore();
+    const records = await store.listRecords(auth.session.accountId);
+    return noStoreJson({ records: records.map(encodeRecord) });
+  } catch {
+    return noStoreJson(SyncAuthErrors.server, 500);
+  }
+}
+
+export async function PUT(req: NextRequest) {
+  if (!isSyncApiEnabled()) {
+    return syncDisabledResponse();
+  }
+
+  try {
+    const auth = await requireActiveSession(req);
+    if (!auth.ok) return auth.response;
+
+    const body = await readJsonBody(req, MAX_SYNC_DATA_BODY_BYTES);
+    if (!body.ok) return body.response;
+
+    const recordId = body.value.record_id;
+    const dekSlot = parseDekSlot(body.value.dek_slot);
+    const keyVersion = parsePositiveInt(body.value.key_version);
+    const formatVersion = parsePositiveInt(body.value.format_version);
+    const recordVersion = parsePositiveInt(body.value.record_version);
+    const expectedRecordVersion = parseNonNegativeInt(
+      body.value.expected_record_version
+    );
+    const nonce = parseByteField(body.value.nonce, NONCE_BYTES);
+    const ciphertext = parseByteField(body.value.ciphertext);
+
+    if (
+      !isCanonicalUuid(recordId) ||
+      dekSlot === null ||
+      keyVersion === null ||
+      formatVersion === null ||
+      recordVersion === null ||
+      expectedRecordVersion === null ||
+      !nonce ||
+      !ciphertext ||
+      ciphertext.length < MIN_CIPHERTEXT_BYTES
+    ) {
+      return noStoreJson(SyncAuthErrors.badRequest, 400);
+    }
+
+    const store = getSyncDataStore();
+    const result = await store.putRecord(auth.session.accountId, {
+      recordId,
+      dekSlot,
+      keyVersion,
+      formatVersion,
+      recordVersion,
+      expectedRecordVersion,
+      nonce,
+      ciphertext
+    });
+    if (!result.ok) {
+      return conflictResponse();
+    }
+    return noStoreJson({ record: encodeRecord(result.row) });
+  } catch {
+    return noStoreJson(SyncAuthErrors.server, 500);
+  }
+}
+
+export async function DELETE(req: NextRequest) {
+  if (!isSyncApiEnabled()) {
+    return syncDisabledResponse();
+  }
+
+  try {
+    const auth = await requireActiveSession(req);
+    if (!auth.ok) return auth.response;
+
+    const body = await readJsonBody(req, MAX_SYNC_DATA_BODY_BYTES);
+    if (!body.ok) return body.response;
+
+    const recordId = body.value.record_id;
+    if (!isCanonicalUuid(recordId)) {
+      return noStoreJson(SyncAuthErrors.badRequest, 400);
+    }
+
+    const store = getSyncDataStore();
+    const deleted = await store.deleteRecord(auth.session.accountId, recordId);
+    if (!deleted) {
+      return noStoreJson(SyncAuthErrors.notFound, 404);
+    }
+    return noStoreJson({ ok: true });
+  } catch {
+    return noStoreJson(SyncAuthErrors.server, 500);
+  }
+}

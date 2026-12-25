@@ -1,8 +1,11 @@
 import { NextRequest } from 'next/server';
 import {
   SyncAuthErrors,
+  clientIp,
   extractBearerToken,
   getAuthStore,
+  getGlobalRateLimiter,
+  getIpRateLimiter,
   hashBearerToken,
   isSyncApiEnabled,
   noStoreJson,
@@ -18,6 +21,14 @@ export async function POST(req: NextRequest) {
   }
 
   try {
+    const ip = clientIp(req);
+    if (!getIpRateLimiter().check(`logout:ip:${ip}`)) {
+      return noStoreJson(SyncAuthErrors.tooMany, 429);
+    }
+    if (!getGlobalRateLimiter().check('logout:global')) {
+      return noStoreJson(SyncAuthErrors.tooMany, 429);
+    }
+
     const auth = await requireActiveSession(req);
     if (!auth.ok) return auth.response;
 

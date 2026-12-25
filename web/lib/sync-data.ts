@@ -511,12 +511,15 @@ function createDbSyncDataStore(): SyncDataStore {
     },
 
     async deleteRecord(accountId, recordId, expectedRecordVersion) {
+      // Lock the row first so a concurrent delete cannot turn a missing row
+      // into a version conflict under read-committed isolation.
       const results = await tenantTransaction(accountId, (sql) => [
         sql`
           SELECT record_version
           FROM sync_records
           WHERE account_id = ${accountId}::uuid
             AND record_id = ${recordId}::uuid
+          FOR UPDATE
         `,
         sql`
           DELETE FROM sync_records

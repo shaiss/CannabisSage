@@ -432,6 +432,7 @@ const routeFiles = [
     /record_version\s*=\s*\$\{expectedRecordVersion\}/.test(dataSrc),
     'delete checks expected version'
   );
+  ok(/FOR UPDATE/.test(dataSrc), 'delete locks the row before classifying conflict');
 
   // Auth helpers used by follow-ups stay ASCII in the three named files.
   for (const rel of ['lib/sync-auth.ts', 'lib/sync-db.ts', 'scripts/smoke-sync-auth.mjs']) {

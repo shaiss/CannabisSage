@@ -201,11 +201,23 @@ export async function verifyAuthProof(
   return timingSafeEqual(actual, expectedHash);
 }
 
+let dummyVerifyCalls = 0;
+
 /** Dummy scrypt verify so unknown-subject login timing matches a real verify. */
 export async function dummyVerifyAuthProof(): Promise<void> {
+  dummyVerifyCalls += 1;
   const proof = Buffer.alloc(AUTH_PROOF_BYTES, 1);
   const salt = Buffer.alloc(VERIFIER_SALT_BYTES, 2);
   await hashAuthProof(proof, salt);
+}
+
+/** Test hook: how many times the unknown-subject dummy verify ran. */
+export function dummyVerifyCallCountForTests(): number {
+  return dummyVerifyCalls;
+}
+
+export function resetDummyVerifyCallCountForTests(): void {
+  dummyVerifyCalls = 0;
 }
 
 export function hashBearerToken(token: string): Buffer {

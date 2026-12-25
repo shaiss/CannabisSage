@@ -800,17 +800,25 @@ await withEnv(
       eq(headerCache(unknownRes), 'no-store', 'unknown 401 no-store');
       eq(headerCache(badRes), 'no-store', 'bad proof 401 no-store');
 
-      const loginSrc = fs.readFileSync(
-        path.join(webRoot, 'app/api/sync/auth/login/route.ts'),
-        'utf8'
+      syncAuth.resetDummyVerifyCallCountForTests();
+      const unknownAgain = await login.POST(
+        jsonReq({ auth_subject: unknown, auth_proof: wrongProof })
       );
-      const unknownBranch = loginSrc.slice(
-        loginSrc.indexOf('if (!verifier)'),
-        loginSrc.indexOf('const ok = await verifyAuthProof')
+      eq(unknownAgain.status, 401, 'unknown subject 401 on recount');
+      eq(
+        syncAuth.dummyVerifyCallCountForTests(),
+        1,
+        'unknown subject executes dummy scrypt'
       );
-      ok(
-        /dummyVerifyAuthProof/.test(unknownBranch),
-        'unknown subject runs dummy verify'
+      syncAuth.resetDummyVerifyCallCountForTests();
+      const badAgain = await login.POST(
+        jsonReq({ auth_subject: sub2, auth_proof: wrongProof })
+      );
+      eq(badAgain.status, 401, 'bad proof 401 on recount');
+      eq(
+        syncAuth.dummyVerifyCallCountForTests(),
+        0,
+        'known subject does not use the dummy path'
       );
       ok(t1 >= t0 && t2 >= t1, 'both 401 paths completed scrypt work');
       void sessionId;
@@ -929,6 +937,27 @@ await withEnv(
         (await store.lookupSubject(raceSub)).accountId
       );
       eq(activeAfter, 0, 'stale login does not leave a session');
+    }
+
+    // Production store must refuse a session insert when the checked hash changed.
+    {
+      const authSrc = fs.readFileSync(path.join(webRoot, 'lib/sync-auth.ts'), 'utf8');
+      const createFn = authSrc.slice(
+        authSrc.indexOf('async createSession(input)'),
+        authSrc.indexOf('async lookupSession')
+      );
+      ok(
+        /INSERT INTO sync_sessions[\s\S]*verifier_hash = \$\{input\.expectedVerifierHash\}/.test(
+          createFn
+        ),
+        'db createSession inserts only while the checked verifier hash matches'
+      );
+      ok(
+        /verifier_hash = \$\{input\.expectedVerifierHash\}[\s\S]*EXISTS \(SELECT 1 FROM current\)/.test(
+          createFn
+        ),
+        'db createSession prunes only while the checked verifier hash matches'
+      );
     }
 
     // crypto unit: parseAuthProof + timingSafeEqual path
@@ -1096,9 +1125,10 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
     syncAuthSrc.indexOf('export function isUniqueViolation')
   );
   ok(
-    /db\.transaction/.test(tenantFn) &&
-      /set_config\('app\.account_id'/.test(tenantFn),
-    'tenant transaction includes set_config with the DML batch'
+    /db\.transaction\(\(sql\) => \[\s*sql`SELECT set_config\('app\.account_id'/.test(
+      tenantFn
+    ) && /\.\.\.build\(sql\)/.test(tenantFn),
+    'tenant transaction passes set_config and the DML in one batch'
   );
   ok(
     !/db\.transaction\(async/.test(syncAuthSrc),

@@ -5,6 +5,7 @@ import {
   createBearerToken,
   dummyVerifyAuthProof,
   getAuthStore,
+  getGlobalRateLimiter,
   getIpRateLimiter,
   getSubjectRateLimiter,
   isSyncApiEnabled,
@@ -34,6 +35,10 @@ export async function POST(req: NextRequest) {
   }
 
   try {
+    if (!getGlobalRateLimiter().check('login:global')) {
+      return noStoreJson(SyncAuthErrors.tooMany, 429);
+    }
+
     const ip = clientIp(req);
     if (!getIpRateLimiter().check(`login:ip:${ip}`)) {
       return noStoreJson(SyncAuthErrors.tooMany, 429);

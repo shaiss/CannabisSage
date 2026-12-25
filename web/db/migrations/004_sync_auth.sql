@@ -20,10 +20,19 @@
 -- ---------------------------------------------------------------------------
 -- Least-privilege Neon sync role (manual; no password in this file)
 -- ---------------------------------------------------------------------------
--- Grant EXECUTE on the SECURITY DEFINER lookup/register helpers to the sync app
--- role only. Do NOT grant PUBLIC execute. Adjust the role name to match the
--- dedicated sync role created with 003_sync.sql.
+-- Grant table DML plus EXECUTE on the SECURITY DEFINER lookup/register helpers
+-- to the sync app role only. Do NOT grant PUBLIC execute. Adjust the role name
+-- to match the dedicated sync role created with 003_sync.sql.
 --
+-- Application queries that touch sync_auth_verifiers or sync_sessions must set
+-- the session GUC in the same transaction (is_local = true):
+--   BEGIN;
+--   SELECT set_config('app.account_id', '<account-uuid>', true);
+--   -- tenant DML
+--   COMMIT;
+--
+--   -- GRANT SELECT, INSERT, UPDATE, DELETE ON
+--   --   sync_auth_verifiers, sync_sessions TO sync_app;
 --   -- REVOKE ALL ON FUNCTION public.sync_auth_lookup_subject(text) FROM PUBLIC;
 --   -- REVOKE ALL ON FUNCTION public.sync_auth_lookup_session(bytea) FROM PUBLIC;
 --   -- REVOKE ALL ON FUNCTION public.sync_auth_register_account(text, bytea, bytea) FROM PUBLIC;
@@ -33,8 +42,7 @@
 --
 -- These functions must be owned by a role that can satisfy FORCE RLS for the
 -- exact-match lookups (for example BYPASSRLS or the migration applier). The
--- sync_app role receives EXECUTE only -- never ownership, never DDL, never
--- licenses access.
+-- sync_app role never receives ownership, DDL, or licenses access.
 
 BEGIN;
 
@@ -156,6 +164,7 @@ REVOKE ALL ON FUNCTION public.sync_auth_lookup_session(bytea) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.sync_auth_register_account(text, bytea, bytea) FROM PUBLIC;
 
 -- Role grant is environment-specific; keep commented to match 003_sync.sql style.
+-- GRANT SELECT, INSERT, UPDATE, DELETE ON sync_auth_verifiers, sync_sessions TO sync_app;
 -- GRANT EXECUTE ON FUNCTION public.sync_auth_lookup_subject(text) TO sync_app;
 -- GRANT EXECUTE ON FUNCTION public.sync_auth_lookup_session(bytea) TO sync_app;
 -- GRANT EXECUTE ON FUNCTION public.sync_auth_register_account(text, bytea, bytea) TO sync_app;

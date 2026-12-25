@@ -3,10 +3,12 @@ import {
   SyncAuthErrors,
   VERIFIER_SALT_BYTES,
   getAuthStore,
+  getGlobalRateLimiter,
   getIpRateLimiter,
   getSubjectRateLimiter,
   hashAuthProof,
   isSyncApiEnabled,
+  isUniqueViolation,
   isValidAuthSubject,
   noStoreJson,
   parseAuthProof,
@@ -25,6 +27,10 @@ export async function POST(req: NextRequest) {
   }
 
   try {
+    if (!getGlobalRateLimiter().check('register:global')) {
+      return noStoreJson(SyncAuthErrors.tooMany, 429);
+    }
+
     const ip = clientIp(req);
     if (!getIpRateLimiter().check(`register:ip:${ip}`)) {
       return noStoreJson(SyncAuthErrors.tooMany, 429);
@@ -59,7 +65,10 @@ export async function POST(req: NextRequest) {
     });
 
     return noStoreJson({ account_id: accountId, auth_subject: authSubject }, 201);
-  } catch {
+  } catch (err) {
+    if (isUniqueViolation(err)) {
+      return noStoreJson(SyncAuthErrors.conflict, 409);
+    }
     return noStoreJson(SyncAuthErrors.server, 500);
   }
 }

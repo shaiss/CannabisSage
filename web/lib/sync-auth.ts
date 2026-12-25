@@ -58,10 +58,10 @@ export type AuthStore = {
     expiresAt: Date;
   }): Promise<{ sessionId: string }>;
   lookupSession(tokenHash: Buffer): Promise<SessionRow | null>;
-  revokeSession(sessionId: string): Promise<void>;
+  revokeSession(sessionId: string, accountId: string): Promise<boolean>;
   countActiveSessions(accountId: string): Promise<number>;
   pruneOldestSessions(accountId: string, keepNewest: number): Promise<number>;
-  touchSession(sessionId: string): Promise<void>;
+  touchSession(sessionId: string, accountId: string): Promise<void>;
   /**
    * Single transaction: update verifier salt/hash and revoke all other sessions
    * for the account (WHERE session_id <> keepSessionId).
@@ -78,11 +78,14 @@ export type RateLimiter = {
   /** Returns true when the key is allowed; false when limited. */
   check(key: string): boolean;
   reset(): void;
+  /** Number of keys currently retained (for smoke / diagnostics). */
+  size(): number;
 };
 
 let injectedStore: AuthStore | null = null;
 let injectedIpLimiter: RateLimiter | null = null;
 let injectedSubjectLimiter: RateLimiter | null = null;
+let injectedGlobalLimiter: RateLimiter | null = null;
 
 export function setAuthStoreForTests(store: AuthStore | null): void {
   injectedStore = store;
@@ -91,14 +94,17 @@ export function setAuthStoreForTests(store: AuthStore | null): void {
 export function setRateLimitersForTests(opts: {
   ip?: RateLimiter | null;
   subject?: RateLimiter | null;
+  global?: RateLimiter | null;
 } | null): void {
   if (!opts) {
     injectedIpLimiter = null;
     injectedSubjectLimiter = null;
+    injectedGlobalLimiter = null;
     return;
   }
   if ('ip' in opts) injectedIpLimiter = opts.ip ?? null;
   if ('subject' in opts) injectedSubjectLimiter = opts.subject ?? opts.ip ?? null;
+  if ('global' in opts) injectedGlobalLimiter = opts.global ?? null;
 }
 
 export function isSyncApiEnabled(): boolean {
@@ -208,16 +214,37 @@ export function sessionExpiryFromNow(now = Date.now()): Date {
   return new Date(now + SESSION_TTL_SECONDS * 1000);
 }
 
+const LIMITER_MAX_KEYS = 10_000;
+
 export function createFixedWindowLimiter(opts: {
   windowMs: number;
   max: number;
+  maxKeys?: number;
 }): RateLimiter {
   const hits = new Map<string, { count: number; resetAt: number }>();
+  const maxKeys = opts.maxKeys ?? LIMITER_MAX_KEYS;
+
+  function pruneExpired(now: number): void {
+    for (const [k, v] of hits) {
+      if (now >= v.resetAt) hits.delete(k);
+    }
+  }
+
+  function capSize(): void {
+    while (hits.size >= maxKeys) {
+      const first = hits.keys().next().value;
+      if (first === undefined) break;
+      hits.delete(first);
+    }
+  }
+
   return {
     check(key: string): boolean {
       const now = Date.now();
+      pruneExpired(now);
       const cur = hits.get(key);
       if (!cur || now >= cur.resetAt) {
+        capSize();
         hits.set(key, { count: 1, resetAt: now + opts.windowMs });
         return true;
       }
@@ -227,12 +254,17 @@ export function createFixedWindowLimiter(opts: {
     },
     reset(): void {
       hits.clear();
+    },
+    size(): number {
+      pruneExpired(Date.now());
+      return hits.size;
     }
   };
 }
 
 const defaultIpLimiter = createFixedWindowLimiter({ windowMs: 60_000, max: 20 });
 const defaultSubjectLimiter = createFixedWindowLimiter({ windowMs: 60_000, max: 10 });
+const defaultGlobalLimiter = createFixedWindowLimiter({ windowMs: 60_000, max: 120 });
 
 export function getIpRateLimiter(): RateLimiter {
   return injectedIpLimiter ?? defaultIpLimiter;
@@ -240,6 +272,43 @@ export function getIpRateLimiter(): RateLimiter {
 
 export function getSubjectRateLimiter(): RateLimiter {
   return injectedSubjectLimiter ?? defaultSubjectLimiter;
+}
+
+export function getGlobalRateLimiter(): RateLimiter {
+  return injectedGlobalLimiter ?? defaultGlobalLimiter;
+}
+
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function assertAccountId(accountId: string): void {
+  if (!UUID_RE.test(accountId)) {
+    throw new Error('invalid account_id');
+  }
+}
+
+/**
+ * Run tenant-scoped statements in one Neon HTTP transaction after setting
+ * transaction-local app.account_id so FORCE RLS can see the row.
+ */
+async function tenantTransaction(
+  accountId: string,
+  build: (sql: SyncSql) => ReturnType<SyncSql>[]
+): Promise<unknown[]> {
+  assertAccountId(accountId);
+  const db = getSyncDb();
+  const results = await db.transaction((sql) => [
+    sql`SELECT set_config('app.account_id', ${accountId}, true)`,
+    ...build(sql)
+  ]);
+  return results.slice(1);
+}
+
+export function isUniqueViolation(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { code?: string; message?: string };
+  if (e.code === '23505') return true;
+  return typeof e.message === 'string' && /duplicate key|unique constraint/i.test(e.message);
 }
 
 function asBuffer(value: unknown): Buffer {
@@ -283,20 +352,26 @@ function createDbAuthStore(): AuthStore {
           ${input.verifierSalt},
           ${input.verifierHash}
         ) AS account_id
-      `) as Array<{ account_id: string }>;
-      return { accountId: String(rows[0].account_id) };
+      `) as Array<{ account_id: string | null }>;
+      const accountId = rows[0]?.account_id;
+      if (!accountId) throw new Error('register failed');
+      return { accountId: String(accountId) };
     },
 
     async createSession(input): Promise<{ sessionId: string }> {
-      const rows = (await db.sql`
-        INSERT INTO sync_sessions (account_id, token_hash, expires_at)
-        VALUES (
-          ${input.accountId}::uuid,
-          ${input.tokenHash},
-          ${input.expiresAt.toISOString()}::timestamptz
-        )
-        RETURNING session_id
-      `) as Array<{ session_id: string }>;
+      const results = await tenantTransaction(input.accountId, (sql) => [
+        sql`
+          INSERT INTO sync_sessions (account_id, token_hash, expires_at)
+          VALUES (
+            ${input.accountId}::uuid,
+            ${input.tokenHash},
+            ${input.expiresAt.toISOString()}::timestamptz
+          )
+          RETURNING session_id
+        `
+      ]);
+      const rows = results[0] as Array<{ session_id: string }>;
+      if (!rows?.[0]?.session_id) throw new Error('session insert failed');
       return { sessionId: String(rows[0].session_id) };
     },
 
@@ -323,73 +398,92 @@ function createDbAuthStore(): AuthStore {
       };
     },
 
-    async revokeSession(sessionId: string): Promise<void> {
-      await db.sql`
-        UPDATE sync_sessions
-        SET revoked_at = date_trunc('minute', now())
-        WHERE session_id = ${sessionId}::uuid
-          AND revoked_at IS NULL
-      `;
+    async revokeSession(sessionId: string, accountId: string): Promise<boolean> {
+      const results = await tenantTransaction(accountId, (sql) => [
+        sql`
+          UPDATE sync_sessions
+          SET revoked_at = date_trunc('minute', now())
+          WHERE session_id = ${sessionId}::uuid
+            AND account_id = ${accountId}::uuid
+            AND revoked_at IS NULL
+          RETURNING session_id
+        `
+      ]);
+      const rows = results[0] as Array<{ session_id: string }>;
+      return Boolean(rows?.length);
     },
 
     async countActiveSessions(accountId: string): Promise<number> {
-      const rows = (await db.sql`
-        SELECT count(*)::int AS n
-        FROM sync_sessions
-        WHERE account_id = ${accountId}::uuid
-          AND revoked_at IS NULL
-          AND expires_at > now()
-      `) as Array<{ n: number }>;
-      return Number(rows[0]?.n ?? 0);
-    },
-
-    async pruneOldestSessions(accountId: string, keepNewest: number): Promise<number> {
-      const rows = (await db.sql`
-        WITH ranked AS (
-          SELECT session_id,
-                 row_number() OVER (ORDER BY created_at DESC, session_id DESC) AS rn
+      const results = await tenantTransaction(accountId, (sql) => [
+        sql`
+          SELECT count(*)::int AS n
           FROM sync_sessions
           WHERE account_id = ${accountId}::uuid
             AND revoked_at IS NULL
             AND expires_at > now()
-        ),
-        doomed AS (
-          SELECT session_id FROM ranked WHERE rn > ${keepNewest}
-        )
-        UPDATE sync_sessions s
-        SET revoked_at = date_trunc('minute', now())
-        FROM doomed d
-        WHERE s.session_id = d.session_id
-        RETURNING s.session_id
-      `) as Array<{ session_id: string }>;
-      return rows.length;
+        `
+      ]);
+      const rows = results[0] as Array<{ n: number }>;
+      return Number(rows?.[0]?.n ?? 0);
     },
 
-    async touchSession(sessionId: string): Promise<void> {
-      await db.sql`
-        UPDATE sync_sessions
-        SET last_used_at = date_trunc('minute', now())
-        WHERE session_id = ${sessionId}::uuid
-      `;
+    async pruneOldestSessions(accountId: string, keepNewest: number): Promise<number> {
+      const results = await tenantTransaction(accountId, (sql) => [
+        sql`
+          WITH ranked AS (
+            SELECT session_id,
+                   row_number() OVER (ORDER BY created_at DESC, session_id DESC) AS rn
+            FROM sync_sessions
+            WHERE account_id = ${accountId}::uuid
+              AND revoked_at IS NULL
+              AND expires_at > now()
+          ),
+          doomed AS (
+            SELECT session_id FROM ranked WHERE rn > ${keepNewest}
+          )
+          UPDATE sync_sessions s
+          SET revoked_at = date_trunc('minute', now())
+          FROM doomed d
+          WHERE s.session_id = d.session_id
+            AND s.account_id = ${accountId}::uuid
+          RETURNING s.session_id
+        `
+      ]);
+      const rows = results[0] as Array<{ session_id: string }>;
+      return rows?.length ?? 0;
+    },
+
+    async touchSession(sessionId: string, accountId: string): Promise<void> {
+      await tenantTransaction(accountId, (sql) => [
+        sql`
+          UPDATE sync_sessions
+          SET last_used_at = date_trunc('minute', now())
+          WHERE session_id = ${sessionId}::uuid
+            AND account_id = ${accountId}::uuid
+        `
+      ]);
     },
 
     async rotateVerifier(input): Promise<void> {
-      await db.transaction(async (tx: SyncSql) => {
-        await tx`
+      const results = await tenantTransaction(input.accountId, (sql) => [
+        sql`
           UPDATE sync_auth_verifiers
           SET verifier_salt = ${input.verifierSalt},
               verifier_hash = ${input.verifierHash},
               updated_at = date_trunc('minute', now())
           WHERE account_id = ${input.accountId}::uuid
-        `;
-        await tx`
+          RETURNING account_id
+        `,
+        sql`
           UPDATE sync_sessions
           SET revoked_at = date_trunc('minute', now())
           WHERE account_id = ${input.accountId}::uuid
             AND session_id <> ${input.keepSessionId}::uuid
             AND revoked_at IS NULL
-        `;
-      });
+        `
+      ]);
+      const updated = results[0] as Array<{ account_id: string }>;
+      if (!updated?.length) throw new Error('verifier rotate failed');
     }
   };
 }
@@ -454,14 +548,24 @@ export async function readJsonBody(
   return { ok: true, value: parsed as Record<string, unknown> };
 }
 
+/**
+ * Client IP for rate-limit keys. Prefer headers the host overwrites
+ * (Vercel sets x-vercel-forwarded-for / x-real-ip / x-forwarded-for).
+ * Fall back to the first x-forwarded-for hop for local/dev.
+ */
 export function clientIp(req: RequestLike): string {
+  const vercelFwd = req.headers.get('x-vercel-forwarded-for');
+  if (vercelFwd) {
+    const first = vercelFwd.split(',')[0]?.trim();
+    if (first) return first.slice(0, 64);
+  }
+  const real = req.headers.get('x-real-ip');
+  if (real) return real.trim().slice(0, 64);
   const fwd = req.headers.get('x-forwarded-for');
   if (fwd) {
     const first = fwd.split(',')[0]?.trim();
     if (first) return first.slice(0, 64);
   }
-  const real = req.headers.get('x-real-ip');
-  if (real) return real.trim().slice(0, 64);
   return 'unknown';
 }
 

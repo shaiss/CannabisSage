@@ -164,7 +164,8 @@ function makeMemoryStore() {
     },
     async registerAccount({ authSubject, verifierSalt, verifierHash }) {
       if (verifiers.has(authSubject)) {
-        const err = new Error('conflict');
+        const err = new Error('duplicate key value violates unique constraint');
+        err.code = '23505';
         throw err;
       }
       const accountId = crypto.randomUUID();
@@ -197,9 +198,11 @@ function makeMemoryStore() {
       const row = sessions.get(id);
       return row ? { ...row, tokenHash: Buffer.from(row.tokenHash) } : null;
     },
-    async revokeSession(sessionId) {
+    async revokeSession(sessionId, accountId) {
       const row = sessions.get(sessionId);
-      if (row && !row.revokedAt) row.revokedAt = new Date();
+      if (!row || row.accountId !== accountId || row.revokedAt) return false;
+      row.revokedAt = new Date();
+      return true;
     },
     async countActiveSessions(accountId) {
       let n = 0;
@@ -231,9 +234,9 @@ function makeMemoryStore() {
       }
       return pruned;
     },
-    async touchSession(sessionId) {
+    async touchSession(sessionId, accountId) {
       const row = sessions.get(sessionId);
-      if (row) row.lastUsedAt = new Date();
+      if (row && row.accountId === accountId) row.lastUsedAt = new Date();
     },
     async rotateVerifier({ accountId, keepSessionId, verifierSalt, verifierHash }) {
       // Single logical transaction.
@@ -278,6 +281,9 @@ function makeLimiter({ windowMs = 60_000, max = 3 } = {}) {
     },
     reset() {
       hits.clear();
+    },
+    size() {
+      return hits.size;
     }
   };
 }
@@ -437,6 +443,16 @@ function jsonReq(body, headers = {}) {
     'verifier_hash length check'
   );
   ok(/octet_length\(token_hash\) = 32/.test(migration), 'token_hash length check');
+  ok(
+    /set_config\('app.account_id'/.test(migration),
+    '004 documents transaction-local app.account_id'
+  );
+  ok(
+    /GRANT SELECT, INSERT, UPDATE, DELETE ON sync_auth_verifiers, sync_sessions TO sync_app/.test(
+      migration
+    ),
+    '004 comments table DML grant for sync_app'
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -548,6 +564,25 @@ await withEnv(
         jsonReq({ auth_subject: subjectHex(), auth_proof: padded })
       );
       eq(res.status, 400, 'padded/non-base64url auth_proof rejected');
+    }
+
+    // Unique violation maps to 409 (covers concurrent register racers)
+    {
+      const raceSubject = subjectHex();
+      const raceProof = b64url(proofBytes());
+      const first = await register.POST(
+        jsonReq({ auth_subject: raceSubject, auth_proof: raceProof })
+      );
+      eq(first.status, 201, 'race setup register');
+      const originalLookup = store.lookupSubject.bind(store);
+      store.lookupSubject = async () => null;
+      const raced = await register.POST(
+        jsonReq({ auth_subject: raceSubject, auth_proof: raceProof })
+      );
+      store.lookupSubject = originalLookup;
+      eq(raced.status, 409, 'unique violation -> 409');
+      eq(raced.body, { error: 'conflict' }, 'conflict generic body');
+      eq(headerCache(raced), 'no-store', '409 Cache-Control');
     }
 
     // --- Register -> Login -> Logout -> revoked ---
@@ -786,6 +821,57 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
 });
 
 // ---------------------------------------------------------------------------
+// 3b. Limiter expiry, client IP preference
+// ---------------------------------------------------------------------------
+{
+  const harness = createHarness({
+    mocks: {
+      'next/server': nextServerMock,
+      '@neondatabase/serverless': {
+        neon() {
+          throw new Error('smoke-sync-auth: unexpected Neon connection');
+        }
+      }
+    }
+  });
+  const syncAuth = harness.load('lib/sync-auth.ts');
+  const lim = syncAuth.createFixedWindowLimiter({ windowMs: 40, max: 5 });
+  ok(lim.check('keep-a'), 'limiter accepts first key');
+  ok(lim.check('keep-b'), 'limiter accepts second key');
+  eq(lim.size(), 2, 'limiter retains live keys');
+  await new Promise((r) => setTimeout(r, 60));
+  eq(lim.size(), 0, 'expired limiter keys are dropped');
+
+  eq(
+    syncAuth.clientIp({
+      headers: {
+        get: (k) =>
+          ({
+            'x-vercel-forwarded-for': '198.51.100.10',
+            'x-real-ip': '198.51.100.11',
+            'x-forwarded-for': '203.0.113.9'
+          })[k] || null
+      }
+    }),
+    '198.51.100.10',
+    'clientIp prefers x-vercel-forwarded-for'
+  );
+  eq(
+    syncAuth.clientIp({
+      headers: {
+        get: (k) =>
+          ({
+            'x-real-ip': '198.51.100.11',
+            'x-forwarded-for': '203.0.113.9'
+          })[k] || null
+      }
+    }),
+    '198.51.100.11',
+    'clientIp prefers x-real-ip over x-forwarded-for'
+  );
+}
+
+// ---------------------------------------------------------------------------
 // 4. Source guards: no logging of secrets; gate before body; no DATABASE_URL
 // ---------------------------------------------------------------------------
 {
@@ -803,7 +889,20 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
     ok(!/DATABASE_URL/.test(src) || rel === 'lib/sync-db.ts', `${rel}: no DATABASE_URL reuse`);
   }
   const syncDb = fs.readFileSync(path.join(webRoot, 'lib/sync-db.ts'), 'utf8');
+  const syncAuthSrc = fs.readFileSync(path.join(webRoot, 'lib/sync-auth.ts'), 'utf8');
   ok(/SYNC_DATABASE_URL/.test(syncDb), 'sync-db uses SYNC_DATABASE_URL');
+  ok(
+    /sql\.transaction/.test(syncDb) && /non-interactive/.test(syncDb),
+    'sync-db documents Neon non-interactive transaction API'
+  );
+  ok(
+    /set_config\('app\.account_id'/.test(syncAuthSrc),
+    'sync-auth sets transaction-local app.account_id'
+  );
+  ok(
+    !/db\.transaction\(async/.test(syncAuthSrc),
+    'sync-auth does not pass an async callback to db.transaction'
+  );
   ok(
     /never DATABASE_URL/i.test(syncDb) || !/\bprocess\.env\.DATABASE_URL\b/.test(syncDb),
     'sync-db never reads DATABASE_URL'

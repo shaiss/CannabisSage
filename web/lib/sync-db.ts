@@ -6,14 +6,21 @@ import { neon, type NeonQueryFunction } from '@neondatabase/serverless';
  *
  * Dependency injection: setSyncDbForTests() lets smoke tests run with a mock
  * and zero network/Neon calls.
+ *
+ * Neon HTTP `sql.transaction` is non-interactive: it accepts an array of
+ * queries, or a non-async function that returns one. Queries in the array
+ * run as a single Postgres transaction (required so transaction-local
+ * set_config('app.account_id', ..., true) applies to the following statements).
  */
 
 export type SyncSql = NeonQueryFunction<false, false>;
+export type SyncQuery = ReturnType<SyncSql>;
 
 export type SyncDbClient = {
   sql: SyncSql;
-  /** Run fn inside a single DB transaction when the driver supports it. */
-  transaction<T>(fn: (sql: SyncSql) => Promise<T>): Promise<T>;
+  transaction(
+    queriesOrFn: SyncQuery[] | ((sql: SyncSql) => SyncQuery[])
+  ): Promise<unknown[]>;
 };
 
 let injected: SyncDbClient | null = null;
@@ -45,16 +52,12 @@ export function getSyncDb(): SyncDbClient {
     const sql = neon(url);
     cached = {
       sql,
-      async transaction<T>(fn: (tx: SyncSql) => Promise<T>): Promise<T> {
-        // Neon HTTP tagged-template transaction API (0.10+).
-        const txFn = (sql as SyncSql & {
-          transaction?: (cb: (tx: SyncSql) => Promise<T>) => Promise<T>;
-        }).transaction;
-        if (typeof txFn === 'function') {
-          return txFn.call(sql, fn);
+      async transaction(queriesOrFn) {
+        const txFn = sql.transaction;
+        if (typeof txFn !== 'function') {
+          throw new Error('sync db transaction API unavailable');
         }
-        // Fallback: single connection without multi-statement transaction.
-        return fn(sql);
+        return txFn.call(sql, queriesOrFn as never) as Promise<unknown[]>;
       }
     };
   }

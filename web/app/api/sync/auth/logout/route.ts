@@ -19,7 +19,13 @@ export async function POST(req: NextRequest) {
     const auth = await requireActiveSession(req);
     if (!auth.ok) return auth.response;
 
-    await getAuthStore().revokeSession(auth.session.sessionId);
+    const revoked = await getAuthStore().revokeSession(
+      auth.session.sessionId,
+      auth.session.accountId
+    );
+    if (!revoked) {
+      return noStoreJson(SyncAuthErrors.server, 500);
+    }
     return noStoreJson({ ok: true });
   } catch {
     return noStoreJson(SyncAuthErrors.server, 500);

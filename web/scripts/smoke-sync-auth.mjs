@@ -177,7 +177,36 @@ function makeMemoryStore() {
       });
       return { accountId };
     },
-    async createSession({ accountId, tokenHash, expiresAt }) {
+    async createSession({ accountId, tokenHash, expiresAt, expectedVerifierHash }) {
+      let verifier = null;
+      for (const row of verifiers.values()) {
+        if (row.accountId === accountId) {
+          verifier = row;
+          break;
+        }
+      }
+      if (
+        !verifier ||
+        !expectedVerifierHash ||
+        !verifier.verifierHash.equals(Buffer.from(expectedVerifierHash))
+      ) {
+        return null;
+      }
+      const now = Date.now();
+      const active = [...sessions.values()]
+        .filter(
+          (r) =>
+            r.accountId === accountId &&
+            !r.revokedAt &&
+            r.expiresAt.getTime() > now
+        )
+        .sort(
+          (a, b) =>
+            b.createdAt - a.createdAt || b.sessionId.localeCompare(a.sessionId)
+        );
+      for (let i = 19; i < active.length; i++) {
+        active[i].revokedAt = new Date();
+      }
       const sessionId = crypto.randomUUID();
       const row = {
         sessionId,
@@ -238,8 +267,15 @@ function makeMemoryStore() {
       const row = sessions.get(sessionId);
       if (row && row.accountId === accountId) row.lastUsedAt = new Date();
     },
-    async rotateVerifier({ accountId, keepSessionId, verifierSalt, verifierHash }) {
-      // Single logical transaction.
+    async rotateVerifier({
+      accountId,
+      keepSessionId,
+      expectedVerifierHash,
+      verifierSalt,
+      verifierHash
+    }) {
+      // Single logical transaction, conditional on the checked verifier
+      // and an active keep session.
       rotateCalls.push({ accountId, keepSessionId });
       let found = null;
       for (const [subj, row] of verifiers.entries()) {
@@ -248,8 +284,21 @@ function makeMemoryStore() {
           break;
         }
       }
-      if (!found) throw new Error('missing verifier');
+      if (!found) return false;
       const row = verifiers.get(found);
+      const keep = sessions.get(keepSessionId);
+      const keepActive =
+        keep &&
+        keep.accountId === accountId &&
+        !keep.revokedAt &&
+        keep.expiresAt.getTime() > Date.now();
+      if (
+        !expectedVerifierHash ||
+        !row.verifierHash.equals(Buffer.from(expectedVerifierHash)) ||
+        !keepActive
+      ) {
+        return false;
+      }
       row.verifierSalt = Buffer.from(verifierSalt);
       row.verifierHash = Buffer.from(verifierHash);
       for (const sess of sessions.values()) {
@@ -261,6 +310,7 @@ function makeMemoryStore() {
           sess.revokedAt = new Date();
         }
       }
+      return true;
     }
   };
 }
@@ -304,7 +354,8 @@ function loadAuthRoutes(store, limiters) {
   syncAuth.setAuthStoreForTests(store);
   syncAuth.setRateLimitersForTests({
     ip: limiters.ip,
-    subject: limiters.subject
+    subject: limiters.subject,
+    global: limiters.global || makeLimiter({ max: 10_000 })
   });
 
   // Ensure sync-db never hits network if accidentally loaded.
@@ -399,16 +450,16 @@ function jsonReq(body, headers = {}) {
     'sync_auth_lookup_session',
     'sync_auth_register_account'
   ]) {
-    ok(
-      new RegExp(
-        `CREATE OR REPLACE FUNCTION public\\.${fn}[\\s\\S]*?SECURITY DEFINER[\\s\\S]*?SET search_path = pg_catalog`,
-        'i'
-      ).test(migration),
-      `${fn} SECURITY DEFINER + search_path`
-    );
+    const start = body.search(new RegExp(`CREATE OR REPLACE FUNCTION public\\.${fn}\\b`, 'i'));
+    ok(start !== -1, `${fn} defined`);
+    const rest = body.slice(start + 1);
+    const next = rest.search(/CREATE OR REPLACE FUNCTION public\./i);
+    const fnBody = next === -1 ? rest : rest.slice(0, next);
+    ok(/SECURITY DEFINER/i.test(fnBody), `${fn} SECURITY DEFINER`);
+    ok(/SET search_path = pg_catalog/i.test(fnBody), `${fn} search_path`);
     ok(
       new RegExp(`REVOKE ALL ON FUNCTION public\\.${fn}\\([^)]*\\) FROM PUBLIC`, 'i').test(
-        migration
+        body
       ),
       `${fn} REVOKE FROM PUBLIC`
     );
@@ -538,6 +589,35 @@ await withEnv(
       eq(res.status, 413, 'oversized body -> 413');
       eq(headerCache(res), 'no-store', '413 Cache-Control');
     }
+    {
+      const payload = `{"pad":"${'y'.repeat(5000)}"}`;
+      const bytes = Buffer.from(payload, 'utf8');
+      let offset = 0;
+      let textCalls = 0;
+      const stream = new ReadableStream({
+        pull(controller) {
+          if (offset >= bytes.length) {
+            controller.close();
+            return;
+          }
+          const end = Math.min(offset + 512, bytes.length);
+          controller.enqueue(bytes.subarray(offset, end));
+          offset = end;
+        }
+      });
+      const req = makeRequest({
+        headers: { 'content-type': 'application/json' }
+      });
+      req.body = stream;
+      req.text = async () => {
+        textCalls += 1;
+        return payload;
+      };
+      const res = await register.POST(req);
+      eq(res.status, 413, 'streamed oversized body without Content-Length -> 413');
+      eq(textCalls, 0, 'oversized stream does not fall back to full text()');
+      ok(offset <= 4096 + 512, 'stream reader stops near the 4 KiB cap');
+    }
 
     // --- auth_proof length enforcement ---
     {
@@ -648,6 +728,52 @@ await withEnv(
       eq(headerCache(res), 'no-store', 'revoked Cache-Control');
     }
 
+    // Concurrent logout: revoke loses the race, session already gone.
+    {
+      const cSub = subjectHex();
+      const cProof = b64url(proofBytes());
+      await register.POST(jsonReq({ auth_subject: cSub, auth_proof: cProof }));
+      const loggedIn = await login.POST(
+        jsonReq({ auth_subject: cSub, auth_proof: cProof })
+      );
+      eq(loggedIn.status, 200, 'concurrent logout setup');
+      const originalRevoke = store.revokeSession.bind(store);
+      store.revokeSession = async () => false;
+      const originalLookup = store.lookupSession.bind(store);
+      let lookups = 0;
+      store.lookupSession = async (tokenHash) => {
+        lookups += 1;
+        const row = await originalLookup(tokenHash);
+        // First lookup is requireActiveSession; the second is the recheck.
+        if (lookups > 1 && row) return { ...row, revokedAt: new Date() };
+        return row;
+      };
+      const raced = await logout.POST(
+        makeRequest({ headers: { authorization: `Bearer ${loggedIn.body.token}` } })
+      );
+      store.revokeSession = originalRevoke;
+      store.lookupSession = originalLookup;
+      eq(raced.status, 200, 'concurrent logout already revoked -> 200');
+      eq(raced.body, { ok: true }, 'concurrent logout ok body');
+    }
+
+    // Revoke reports false while the session is still active -> 500
+    {
+      const fSub = subjectHex();
+      const fProof = b64url(proofBytes());
+      await register.POST(jsonReq({ auth_subject: fSub, auth_proof: fProof }));
+      const loggedIn = await login.POST(
+        jsonReq({ auth_subject: fSub, auth_proof: fProof })
+      );
+      const originalRevoke = store.revokeSession.bind(store);
+      store.revokeSession = async () => false;
+      const failed = await logout.POST(
+        makeRequest({ headers: { authorization: `Bearer ${loggedIn.body.token}` } })
+      );
+      store.revokeSession = originalRevoke;
+      eq(failed.status, 500, 'active session revoke miss -> 500');
+    }
+
     // --- Constant-shape 401 ---
     {
       const unknown = subjectHex();
@@ -674,8 +800,19 @@ await withEnv(
       eq(headerCache(unknownRes), 'no-store', 'unknown 401 no-store');
       eq(headerCache(badRes), 'no-store', 'bad proof 401 no-store');
 
-      // Timing should both include a scrypt; allow generous bound but both > 0 work.
-      ok(t1 - t0 >= 0 && t2 - t1 >= 0, 'both paths completed');
+      const loginSrc = fs.readFileSync(
+        path.join(webRoot, 'app/api/sync/auth/login/route.ts'),
+        'utf8'
+      );
+      const unknownBranch = loginSrc.slice(
+        loginSrc.indexOf('if (!verifier)'),
+        loginSrc.indexOf('const ok = await verifyAuthProof')
+      );
+      ok(
+        /dummyVerifyAuthProof/.test(unknownBranch),
+        'unknown subject runs dummy verify'
+      );
+      ok(t1 >= t0 && t2 >= t1, 'both 401 paths completed scrypt work');
       void sessionId;
       void accountId;
     }
@@ -752,6 +889,46 @@ await withEnv(
         jsonReq({ auth_subject: rotSubject, auth_proof: b64url(newProof) })
       );
       eq(newLogin.status, 200, 'new auth_proof accepted after rotate');
+
+      const stale = await rotate.POST(
+        jsonReq(
+          {
+            auth_subject: rotSubject,
+            auth_proof: b64url(oldProof),
+            new_auth_proof: b64url(proofBytes())
+          },
+          { authorization: `Bearer ${newLogin.body.token}` }
+        )
+      );
+      eq(stale.status, 401, 'stale rotate after completed rotation -> 401');
+      const stillNew = await login.POST(
+        jsonReq({ auth_subject: rotSubject, auth_proof: b64url(newProof) })
+      );
+      eq(stillNew.status, 200, 'completed rotation proof remains valid');
+    }
+
+    // Login must not persist a session if the verifier changes after the proof check.
+    {
+      const raceSub = subjectHex();
+      const raceProof = proofBytes();
+      await register.POST(
+        jsonReq({ auth_subject: raceSub, auth_proof: b64url(raceProof) })
+      );
+      const originalCreate = store.createSession.bind(store);
+      store.createSession = async (input) => {
+        const row = await store.lookupSubject(raceSub);
+        row.verifierHash = crypto.randomBytes(32);
+        return originalCreate(input);
+      };
+      const racedLogin = await login.POST(
+        jsonReq({ auth_subject: raceSub, auth_proof: b64url(raceProof) })
+      );
+      store.createSession = originalCreate;
+      eq(racedLogin.status, 401, 'login after verifier change -> 401');
+      const activeAfter = await store.countActiveSessions(
+        (await store.lookupSubject(raceSub)).accountId
+      );
+      eq(activeAfter, 0, 'stale login does not leave a session');
     }
 
     // crypto unit: parseAuthProof + timingSafeEqual path
@@ -796,28 +973,47 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
   }
   ok(saw429, 'register IP rate limit triggers 429');
 
-  // Login subject limiter
-  ip.reset();
-  subject.reset();
-  await register.POST(
-    jsonReq({ auth_subject: sub, auth_proof: proof }, { 'x-forwarded-for': '203.0.113.51' })
+  // Login subject limiter: distinct IPs so the IP limiter cannot cause the 429.
+  const store2 = makeMemoryStore();
+  const ipWide = makeLimiter({ max: 100 });
+  const subjectTight = makeLimiter({ max: 3 });
+  const loginRoutes = loadAuthRoutes(store2, { ip: ipWide, subject: subjectTight });
+  await loginRoutes.register.POST(
+    jsonReq({ auth_subject: sub, auth_proof: proof }, { 'x-forwarded-for': '203.0.113.80' })
   );
-  saw429 = false;
-  for (let i = 0; i < 6; i++) {
-    const res = await login.POST(
+  const loginStatuses = [];
+  for (let i = 0; i < 4; i++) {
+    const res = await loginRoutes.login.POST(
       jsonReq(
         { auth_subject: sub, auth_proof: b64url(proofBytes()) },
-        { 'x-forwarded-for': '203.0.113.51' }
+        { 'x-forwarded-for': `203.0.113.${90 + i}` }
       )
     );
-    // May be 401 (bad proof) or 429 — we need 429 eventually from subject limiter
-    if (res.status === 429) {
-      saw429 = true;
-      eq(headerCache(res), 'no-store', '429 login no-store');
-      break;
-    }
+    loginStatuses.push(res.status);
+    if (res.status === 429) eq(headerCache(res), 'no-store', '429 login no-store');
   }
-  ok(saw429, 'login subject rate limit triggers 429');
+  eq(loginStatuses.slice(0, 3), [401, 401, 401], 'subject limiter allows first three');
+  eq(loginStatuses[3], 429, 'fourth login rejected by subject limiter');
+});
+
+// IP rejection must not consume the shared global budget.
+await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
+  const store = makeMemoryStore();
+  const ip = makeLimiter({ max: 1 });
+  const subject = makeLimiter({ max: 100 });
+  const global = makeLimiter({ max: 100 });
+  const { login } = loadAuthRoutes(store, { ip, subject, global });
+  const body = { auth_subject: subjectHex(), auth_proof: b64url(proofBytes()) };
+  const first = await login.POST(
+    jsonReq(body, { 'x-forwarded-for': '203.0.113.70' })
+  );
+  ok(first.status === 401 || first.status === 200, 'first login counted');
+  eq(global.size(), 1, 'global limiter saw the allowed IP request');
+  const second = await login.POST(
+    jsonReq(body, { 'x-forwarded-for': '203.0.113.70' })
+  );
+  eq(second.status, 429, 'second login from same IP rejected');
+  eq(global.size(), 1, 'IP-rejected login does not consume global budget');
 });
 
 // ---------------------------------------------------------------------------
@@ -892,12 +1088,17 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
   const syncAuthSrc = fs.readFileSync(path.join(webRoot, 'lib/sync-auth.ts'), 'utf8');
   ok(/SYNC_DATABASE_URL/.test(syncDb), 'sync-db uses SYNC_DATABASE_URL');
   ok(
-    /sql\.transaction/.test(syncDb) && /non-interactive/.test(syncDb),
-    'sync-db documents Neon non-interactive transaction API'
+    /txFn\.call\(\s*sql\s*,\s*queriesOrFn/.test(syncDb),
+    'sync-db invokes sql.transaction with the query batch'
+  );
+  const tenantFn = syncAuthSrc.slice(
+    syncAuthSrc.indexOf('async function tenantTransaction'),
+    syncAuthSrc.indexOf('export function isUniqueViolation')
   );
   ok(
-    /set_config\('app\.account_id'/.test(syncAuthSrc),
-    'sync-auth sets transaction-local app.account_id'
+    /db\.transaction/.test(tenantFn) &&
+      /set_config\('app\.account_id'/.test(tenantFn),
+    'tenant transaction includes set_config with the DML batch'
   );
   ok(
     !/db\.transaction\(async/.test(syncAuthSrc),
@@ -916,8 +1117,9 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
     'app/api/sync/auth/rotate/route.ts'
   ]) {
     const src = fs.readFileSync(path.join(webRoot, rel), 'utf8');
-    const gateIdx = src.indexOf('isSyncApiEnabled');
-    const bodyIdx = src.search(/readJsonBody|req\.json|req\.text/);
+    const handler = src.slice(src.indexOf('export async function POST'));
+    const gateIdx = handler.indexOf('isSyncApiEnabled()');
+    const bodyIdx = handler.search(/readJsonBody\(|req\.json\(|req\.text\(/);
     ok(gateIdx !== -1, `${rel}: has enable gate`);
     if (bodyIdx !== -1) {
       ok(gateIdx < bodyIdx, `${rel}: gate before body parse`);

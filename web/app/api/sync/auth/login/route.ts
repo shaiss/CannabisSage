@@ -1,6 +1,5 @@
 import { NextRequest } from 'next/server';
 import {
-  MAX_ACTIVE_SESSIONS,
   SyncAuthErrors,
   createBearerToken,
   dummyVerifyAuthProof,
@@ -35,12 +34,12 @@ export async function POST(req: NextRequest) {
   }
 
   try {
-    if (!getGlobalRateLimiter().check('login:global')) {
+    const ip = clientIp(req);
+    if (!getIpRateLimiter().check(`login:ip:${ip}`)) {
       return noStoreJson(SyncAuthErrors.tooMany, 429);
     }
 
-    const ip = clientIp(req);
-    if (!getIpRateLimiter().check(`login:ip:${ip}`)) {
+    if (!getGlobalRateLimiter().check('login:global')) {
       return noStoreJson(SyncAuthErrors.tooMany, 429);
     }
 
@@ -75,26 +74,25 @@ export async function POST(req: NextRequest) {
       return unauthorizedConstant();
     }
 
-    // Cap active sessions at MAX_ACTIVE_SESSIONS by pruning oldest first.
-    const active = await store.countActiveSessions(verifier.accountId);
-    if (active >= MAX_ACTIVE_SESSIONS) {
-      await store.pruneOldestSessions(verifier.accountId, MAX_ACTIVE_SESSIONS - 1);
-    }
-
     const { token, tokenHash } = createBearerToken();
     const expiresAt = sessionExpiryFromNow();
-    const { sessionId } = await store.createSession({
+    const created = await store.createSession({
       accountId: verifier.accountId,
       tokenHash,
-      expiresAt
+      expiresAt,
+      expectedVerifierHash: verifier.verifierHash
     });
+    // Verifier changed after the proof check (rotation won the race).
+    if (!created) {
+      return unauthorizedConstant();
+    }
 
     return noStoreJson({
       token,
       token_type: 'Bearer',
       expires_at: expiresAt.toISOString(),
       account_id: verifier.accountId,
-      session_id: sessionId
+      session_id: created.sessionId
     });
   } catch {
     return noStoreJson(SyncAuthErrors.server, 500);

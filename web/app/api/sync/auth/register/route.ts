@@ -27,12 +27,12 @@ export async function POST(req: NextRequest) {
   }
 
   try {
-    if (!getGlobalRateLimiter().check('register:global')) {
+    const ip = clientIp(req);
+    if (!getIpRateLimiter().check(`register:ip:${ip}`)) {
       return noStoreJson(SyncAuthErrors.tooMany, 429);
     }
 
-    const ip = clientIp(req);
-    if (!getIpRateLimiter().check(`register:ip:${ip}`)) {
+    if (!getGlobalRateLimiter().check('register:global')) {
       return noStoreJson(SyncAuthErrors.tooMany, 429);
     }
 

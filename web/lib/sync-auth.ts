@@ -52,11 +52,17 @@ export type AuthStore = {
     verifierSalt: Buffer;
     verifierHash: Buffer;
   }): Promise<{ accountId: string }>;
+  /**
+   * Atomically prune to the session cap and insert a new session, but only
+   * while the account verifier hash still matches the proof that was checked.
+   * Returns null when the verifier changed (for example after rotation).
+   */
   createSession(input: {
     accountId: string;
     tokenHash: Buffer;
     expiresAt: Date;
-  }): Promise<{ sessionId: string }>;
+    expectedVerifierHash: Buffer;
+  }): Promise<{ sessionId: string } | null>;
   lookupSession(tokenHash: Buffer): Promise<SessionRow | null>;
   revokeSession(sessionId: string, accountId: string): Promise<boolean>;
   countActiveSessions(accountId: string): Promise<number>;
@@ -64,14 +70,16 @@ export type AuthStore = {
   touchSession(sessionId: string, accountId: string): Promise<void>;
   /**
    * Single transaction: update verifier salt/hash and revoke all other sessions
-   * for the account (WHERE session_id <> keepSessionId).
+   * only if the checked verifier hash is still current and the keep session
+   * is still active. Returns false when a concurrent rotation won.
    */
   rotateVerifier(input: {
     accountId: string;
     keepSessionId: string;
+    expectedVerifierHash: Buffer;
     verifierSalt: Buffer;
     verifierHash: Buffer;
-  }): Promise<void>;
+  }): Promise<boolean>;
 };
 
 export type RateLimiter = {
@@ -358,20 +366,54 @@ function createDbAuthStore(): AuthStore {
       return { accountId: String(accountId) };
     },
 
-    async createSession(input): Promise<{ sessionId: string }> {
+    async createSession(input): Promise<{ sessionId: string } | null> {
+      const keepNewest = MAX_ACTIVE_SESSIONS - 1;
       const results = await tenantTransaction(input.accountId, (sql) => [
+        sql`SELECT pg_advisory_xact_lock(hashtextextended(${input.accountId}, 0))`,
+        sql`
+          WITH current AS (
+            SELECT 1
+            FROM sync_auth_verifiers
+            WHERE account_id = ${input.accountId}::uuid
+              AND verifier_hash = ${input.expectedVerifierHash}
+          ),
+          ranked AS (
+            SELECT session_id,
+                   row_number() OVER (ORDER BY created_at DESC, session_id DESC) AS rn
+            FROM sync_sessions
+            WHERE account_id = ${input.accountId}::uuid
+              AND revoked_at IS NULL
+              AND expires_at > now()
+          ),
+          doomed AS (
+            SELECT session_id FROM ranked
+            WHERE rn > ${keepNewest}
+              AND EXISTS (SELECT 1 FROM current)
+          )
+          UPDATE sync_sessions s
+          SET revoked_at = date_trunc('minute', now())
+          FROM doomed d
+          WHERE s.session_id = d.session_id
+            AND s.account_id = ${input.accountId}::uuid
+          RETURNING s.session_id
+        `,
         sql`
           INSERT INTO sync_sessions (account_id, token_hash, expires_at)
-          VALUES (
+          SELECT
             ${input.accountId}::uuid,
             ${input.tokenHash},
             ${input.expiresAt.toISOString()}::timestamptz
+          WHERE EXISTS (
+            SELECT 1
+            FROM sync_auth_verifiers
+            WHERE account_id = ${input.accountId}::uuid
+              AND verifier_hash = ${input.expectedVerifierHash}
           )
           RETURNING session_id
         `
       ]);
-      const rows = results[0] as Array<{ session_id: string }>;
-      if (!rows?.[0]?.session_id) throw new Error('session insert failed');
+      const rows = results[2] as Array<{ session_id: string }>;
+      if (!rows?.[0]?.session_id) return null;
       return { sessionId: String(rows[0].session_id) };
     },
 
@@ -464,14 +506,24 @@ function createDbAuthStore(): AuthStore {
       ]);
     },
 
-    async rotateVerifier(input): Promise<void> {
+    async rotateVerifier(input): Promise<boolean> {
       const results = await tenantTransaction(input.accountId, (sql) => [
+        sql`SELECT pg_advisory_xact_lock(hashtextextended(${input.accountId}, 0))`,
         sql`
           UPDATE sync_auth_verifiers
           SET verifier_salt = ${input.verifierSalt},
               verifier_hash = ${input.verifierHash},
               updated_at = date_trunc('minute', now())
           WHERE account_id = ${input.accountId}::uuid
+            AND verifier_hash = ${input.expectedVerifierHash}
+            AND EXISTS (
+              SELECT 1
+              FROM sync_sessions
+              WHERE session_id = ${input.keepSessionId}::uuid
+                AND account_id = ${input.accountId}::uuid
+                AND revoked_at IS NULL
+                AND expires_at > now()
+            )
           RETURNING account_id
         `,
         sql`
@@ -480,10 +532,16 @@ function createDbAuthStore(): AuthStore {
           WHERE account_id = ${input.accountId}::uuid
             AND session_id <> ${input.keepSessionId}::uuid
             AND revoked_at IS NULL
+            AND EXISTS (
+              SELECT 1
+              FROM sync_auth_verifiers
+              WHERE account_id = ${input.accountId}::uuid
+                AND verifier_hash = ${input.verifierHash}
+            )
         `
       ]);
-      const updated = results[0] as Array<{ account_id: string }>;
-      if (!updated?.length) throw new Error('verifier rotate failed');
+      const updated = results[1] as Array<{ account_id: string }>;
+      return Boolean(updated?.length);
     }
   };
 }
@@ -496,7 +554,56 @@ type RequestLike = {
   headers: { get(name: string): string | null };
   text(): Promise<string>;
   json(): Promise<unknown>;
+  body?: ReadableStream<Uint8Array> | null;
 };
+
+class BodyTooLargeError extends Error {
+  constructor() {
+    super('body too large');
+    this.name = 'BodyTooLargeError';
+  }
+}
+
+/**
+ * Read at most maxBytes from the request stream. Cancels the reader on overflow
+ * so an omitted Content-Length cannot force a full buffer first.
+ */
+async function readBodyCapped(req: RequestLike, maxBytes: number): Promise<string> {
+  const stream = req.body;
+  if (stream && typeof stream.getReader === 'function') {
+    const reader = stream.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel();
+          throw new BodyTooLargeError();
+        }
+        chunks.push(value);
+      }
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // cancel() already released the lock
+      }
+    }
+    const buf = Buffer.concat(
+      chunks.map((c) => Buffer.from(c)),
+      total
+    );
+    return buf.toString('utf8');
+  }
+
+  const raw = await req.text();
+  if (Buffer.byteLength(raw, 'utf8') > maxBytes) throw new BodyTooLargeError();
+  return raw;
+}
 
 /**
  * Strict JSON body reader: Content-Type application/json, <= 4096 bytes.
@@ -524,8 +631,11 @@ export async function readJsonBody(
 
   let raw: string;
   try {
-    raw = await req.text();
-  } catch {
+    raw = await readBodyCapped(req, maxBytes);
+  } catch (err) {
+    if (err instanceof BodyTooLargeError) {
+      return { ok: false, response: noStoreJson(GENERIC_PAYLOAD_TOO_LARGE, 413) };
+    }
     return { ok: false, response: noStoreJson(GENERIC_BAD_REQUEST, 400) };
   }
 

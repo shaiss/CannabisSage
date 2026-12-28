@@ -1943,6 +1943,10 @@
           if (base === undefined || !payloadsEqual(localValue, base)) {
             throw SyncClientError('conflict');
           }
+          const currentBeforeClear = await readLocalStore(store.key);
+          if (currentBeforeClear == null || !payloadsEqual(currentBeforeClear, localValue)) {
+            throw SyncClientError('conflict');
+          }
           await clearLocalStore(store.key);
           delete versions[knownId];
           delete bases[knownId];
@@ -1986,6 +1990,10 @@
           continue;
         }
         await assertStillUnlocked(startedGen);
+        const currentBeforeApply = await readLocalStore(store.key);
+        if (currentBeforeApply != null) {
+          throw SyncClientError('conflict');
+        }
         await writeLocalStore(store.key, remoteRow.payload);
         versions[remoteRow.record_id] = remoteRow.record_version;
         bases[remoteRow.record_id] = remoteRow.payload;
@@ -2026,10 +2034,37 @@
         expectedRecordVersion: remoteRow.record_version,
         persistBase: false
       });
-      const uploadedPayload = uploaded.payload !== undefined ? uploaded.payload : nextPayload;
+      let uploadedPayload = uploaded.payload !== undefined ? uploaded.payload : nextPayload;
+      let uploadedVersion = uploaded.recordVersion;
       await assertStillUnlocked(startedGen);
+      const currentAfterUpload = await readLocalStore(store.key);
+      if (currentAfterUpload == null || !payloadsEqual(currentAfterUpload, localValue)) {
+        if (currentAfterUpload == null) throw SyncClientError('conflict');
+        let mergedAgain;
+        try {
+          mergedAgain = mergePayloads(localValue, currentAfterUpload, uploadedPayload).payload;
+        } catch (e) {
+          throw SyncClientError('conflict');
+        }
+        const rewritten = await uploadRecordWithConflictMerge({
+          recordId: remoteRow.record_id,
+          dekSlot: store.slot,
+          recordType: store.recordType,
+          schemaVersion: remoteRow.schema_version || 1,
+          payload: mergedAgain,
+          localPayload: currentAfterUpload,
+          expectedRecordVersion: uploadedVersion,
+          persistBase: false
+        });
+        uploadedPayload = rewritten.payload !== undefined ? rewritten.payload : mergedAgain;
+        uploadedVersion = rewritten.recordVersion;
+        const currentAfterRewrite = await readLocalStore(store.key);
+        if (currentAfterRewrite == null || !payloadsEqual(currentAfterRewrite, currentAfterUpload)) {
+          throw SyncClientError('conflict');
+        }
+      }
       await writeLocalStore(store.key, uploadedPayload);
-      versions[remoteRow.record_id] = uploaded.recordVersion;
+      versions[remoteRow.record_id] = uploadedVersion;
       bases[remoteRow.record_id] = uploadedPayload;
       delete tombstones[remoteRow.record_id];
       await persistStoreProgress();

@@ -1838,7 +1838,7 @@
         return { ok: true, status: await commitRecoveryRotation(payload) };
       }
       if (op === 'rollbackRecoveryRotation') {
-        return { ok: true, result: await rollbackRecoveryRotation() };
+        return { ok: true, result: await rollbackRecoveryRotation(payload) };
       }
       return { ok: false, error: 'unknown_op' };
     } catch (e) {

@@ -1278,6 +1278,40 @@ async function main() {
 
     chrome.storage.local._store.csi_taste_profile = {
       goals: ['fresh'],
+      note: 'sync-start',
+      updatedAt: 11,
+      rev: 11
+    };
+    const realFetch = api.fetchFn;
+    let editedDuringUpload = false;
+    client._testOnly.setFetch(async (url, init) => {
+      const path = new URL(url).pathname;
+      if (
+        !editedDuringUpload &&
+        path === '/api/sync/records' &&
+        init &&
+        init.method === 'PUT'
+      ) {
+        editedDuringUpload = true;
+        chrome.storage.local._store.csi_taste_profile = {
+          goals: ['fresh'],
+          note: 'during-sync',
+          updatedAt: 12,
+          rev: 12
+        };
+      }
+      return realFetch(url, init);
+    });
+    const raced = await client.syncNow();
+    client._testOnly.setFetch(realFetch);
+    assert(raced.ok && editedDuringUpload, 'sync saw a profile edit during upload');
+    assert(
+      chrome.storage.local._store.csi_taste_profile.note === 'during-sync',
+      'sync keeps a profile edit saved during upload'
+    );
+
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['fresh'],
       note: 'edited-after-sync',
       updatedAt: 9,
       rev: 9

@@ -986,6 +986,34 @@ async function main() {
       sender
     );
     assert(locked.ok && locked.status.unlocked === false, 'lock via message');
+    const unlocked = await vault.unlockWithPassphrase(PASSPHRASE);
+    assert(unlocked.unlocked, 'unlock before rollback message');
+    const staged = await vault.rotateRecoveryKey({
+      currentRecoveryKey: prep.setup.recoveryDisplay,
+      newRecoveryKey: (await vault._testOnly.__sc.generateRecoveryKey()).display,
+      passphrase: PASSPHRASE,
+      records: []
+    });
+    const mismatched = await vault.handleRuntimeMessage(
+      {
+        type: 'CSI_SYNC_VAULT',
+        op: 'rollbackRecoveryRotation',
+        payload: { rotationId: '00000000-0000-4000-8000-000000000000' }
+      },
+      sender
+    );
+    assert(mismatched.ok === false, 'rollback message rejects a mismatched rotation id');
+    assert(await vault.hasPendingRotation(), 'mismatched rollback leaves the pending rotation');
+    const rolled = await vault.handleRuntimeMessage(
+      {
+        type: 'CSI_SYNC_VAULT',
+        op: 'rollbackRecoveryRotation',
+        payload: { rotationId: staged.rotationId }
+      },
+      sender
+    );
+    assert(rolled.ok === true, 'rollback message accepts the staged rotation id');
+    assert(!(await vault.hasPendingRotation()), 'matching rollback clears the pending rotation');
   }
 
   // -----------------------------------------------------------------------

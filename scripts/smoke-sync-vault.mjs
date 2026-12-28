@@ -316,11 +316,14 @@ async function main() {
     const background = fs.readFileSync(path.join(ext, 'background.js'), 'utf8');
     assert(background.includes('csi-sync-crypto.js'), 'background loads crypto');
     assert(background.includes('csi-sync-vault.js'), 'background loads vault');
+    assert(background.includes('csi-sync-client.js'), 'background loads sync client');
     assert(background.includes('CSI_SYNC_VAULT'), 'background handles vault messages');
+    assert(background.includes('CSI_SYNC_CLIENT'), 'background handles sync client messages');
 
     const popupHtml = fs.readFileSync(path.join(ext, 'popup/popup.html'), 'utf8');
     assert(popupHtml.includes('csi-sync-crypto.js'), 'popup loads crypto');
     assert(popupHtml.includes('csi-sync-vault.js'), 'popup loads vault');
+    assert(popupHtml.includes('csi-sync-client.js'), 'popup loads sync client');
   }
 
   // -----------------------------------------------------------------------
@@ -777,7 +780,7 @@ async function main() {
   }
 
   // -----------------------------------------------------------------------
-  // completeSetup rejects duplicate normalized integer slot keys
+  // completeSetup rejects duplicate / non-canonical slot keys
   // -----------------------------------------------------------------------
   {
     const chrome = makeChromeMock();
@@ -792,12 +795,48 @@ async function main() {
         slotToRecordType: { '0': 'taste_profile', '00': 'other_type' }
       });
     }, 'duplicate normalized slots rejected at setup');
+
+    for (const bad of ['', ' ', '0x1', '1e0', '01']) {
+      const prep = await vault.prepareSetup();
+      const map = { '0': 'taste_profile' };
+      map[bad] = 'bad_type';
+      await assertRejects(async () => {
+        await vault.completeSetup({
+          passphrase: PASSPHRASE,
+          recoveryKeySavedConfirmed: true,
+          recoveryConfirm: prep.recoveryDisplay,
+          slotToRecordType: map
+        });
+      }, 'non-canonical slot key rejected: ' + JSON.stringify(bad));
+    }
+
     const ok = await vault.completeSetup({
       passphrase: PASSPHRASE,
       recoveryKeySavedConfirmed: true,
-      recoveryConfirm: prepared.recoveryDisplay
+      recoveryConfirm: (await vault.prepareSetup()).recoveryDisplay
     });
     assert(ok.configured && ok.unlocked, 'default slots still complete after duplicate reject');
+  }
+
+  // -----------------------------------------------------------------------
+  // Restored DEKs after unlock (passphrase) remain usable
+  // -----------------------------------------------------------------------
+  {
+    const chrome = makeChromeMock();
+    const vault = loadVault(chrome);
+    await setupUnlocked(vault);
+    await vault.lock();
+    const unlocked = await vault.unlockWithPassphrase(PASSPHRASE);
+    assert(unlocked.unlocked === true, 'unlock restores vault');
+    const ring = vault._testOnly.getRing();
+    assert(ring && !ring.isLocked(), 'ring unlocked after restore');
+    const dek0 = ring.getDek(0);
+    assert(dek0 && dek0.type === 'secret', 'restored DEK slot 0 is CryptoKey');
+    const dek1 = ring.getDek(1);
+    assert(dek1 && dek1.type === 'secret', 'restored DEK slot 1 is CryptoKey');
+    await assertRejects(async () => {
+      await globalThis.crypto.subtle.exportKey('raw', dek0);
+    }, 'restored DEK remains non-extractable');
   }
 
   // -----------------------------------------------------------------------

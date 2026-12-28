@@ -12,6 +12,12 @@ export const MAX_SYNC_DATA_BODY_BYTES = 96 * 1024;
 export const NONCE_BYTES = 12;
 export const MIN_WRAPPED_BYTES = 48;
 export const MIN_CIPHERTEXT_BYTES = 1040;
+/** Cursor list pages: default 50, hard cap 100 (keeps responses under host body limits). */
+export const DEFAULT_LIST_LIMIT = 50;
+export const MAX_LIST_LIMIT = 100;
+export const PBKDF2_MIN_ITERATIONS = 600000;
+export const PBKDF2_MAX_ITERATIONS = 10000000;
+export const SALT_B64URL_LENGTH = 22; // 16 bytes base64url-unpadded
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -50,19 +56,54 @@ export type SyncRecordRow = {
   serverWrittenAt: Date;
 };
 
+export type ListPage<T> = {
+  items: T[];
+  nextCursor: string | null;
+};
+
 export type SyncDataStore = {
-  listKeyWraps(accountId: string): Promise<KeyWrapRow[]>;
-  putKeyWrap(accountId: string, row: KeyWrapRow): Promise<KeyWrapRow>;
-  deleteKeyWrap(accountId: string, wrapId: string): Promise<boolean>;
-  listDekWraps(accountId: string): Promise<DekWrapRow[]>;
-  putDekWrap(accountId: string, row: DekWrapRow): Promise<DekWrapRow>;
+  listKeyWraps(
+    accountId: string,
+    opts?: { limit?: number; cursor?: string | null }
+  ): Promise<ListPage<KeyWrapRow>>;
+  /**
+   * Upsert a key wrap. Rejects with conflict when the new key_version would
+   * downgrade an existing wrap_id.
+   */
+  putKeyWrap(
+    accountId: string,
+    row: KeyWrapRow
+  ): Promise<{ ok: true; row: KeyWrapRow } | { ok: false; conflict: true }>;
+  /**
+   * Delete only when the current key_version matches expectedKeyVersion.
+   */
+  deleteKeyWrap(
+    accountId: string,
+    wrapId: string,
+    expectedKeyVersion: number
+  ): Promise<{ ok: true } | { ok: false; notFound: true } | { ok: false; conflict: true }>;
+  listDekWraps(
+    accountId: string,
+    opts?: { limit?: number; cursor?: string | null }
+  ): Promise<ListPage<DekWrapRow>>;
+  /**
+   * Insert/upsert a DEK wrap. Rejects with conflict when a higher
+   * (umk_key_version, dek_key_version) already exists for the same slot.
+   */
+  putDekWrap(
+    accountId: string,
+    row: DekWrapRow
+  ): Promise<{ ok: true; row: DekWrapRow } | { ok: false; conflict: true }>;
   deleteDekWrap(
     accountId: string,
     dekSlot: number,
     umkKeyVersion: number,
     dekKeyVersion: number
   ): Promise<boolean>;
-  listRecords(accountId: string): Promise<SyncRecordRow[]>;
+  listRecords(
+    accountId: string,
+    opts?: { limit?: number; cursor?: string | null }
+  ): Promise<ListPage<SyncRecordRow>>;
   /**
    * Insert (expected=0, version=1) or update when current version matches
    * expected_record_version. Returns 'conflict' on stale version / bad create.
@@ -154,9 +195,74 @@ export function parseWrapKind(value: unknown): 'passphrase' | 'recovery' | null 
   return null;
 }
 
-export function parseKdfParams(value: unknown): Record<string, unknown> | null {
+const B64URL_SALT_RE = /^[A-Za-z0-9_-]+$/;
+
+function isValidSaltB64Url(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  if (value.length !== SALT_B64URL_LENGTH) return false;
+  if (!B64URL_SALT_RE.test(value)) return false;
+  const buf = base64UrlDecode(value);
+  return Boolean(buf && buf.length === 16 && base64UrlEncode(buf) === value);
+}
+
+/**
+ * Strict KDF params matching extension v1:
+ * - passphrase: { alg: "PBKDF2-SHA-256", iterations: int >= 600000, salt: b64url }
+ * - recovery / DEK: { salt: b64url }
+ * Exact key sets only; no extra fields.
+ */
+export function parseKdfParams(
+  value: unknown,
+  kind: 'passphrase' | 'recovery' | 'dek'
+): Record<string, unknown> | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
-  return value as Record<string, unknown>;
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+
+  if (kind === 'passphrase') {
+    if (keys.length !== 3) return null;
+    if (keys[0] !== 'alg' || keys[1] !== 'iterations' || keys[2] !== 'salt') return null;
+    if (obj.alg !== 'PBKDF2-SHA-256') return null;
+    if (
+      typeof obj.iterations !== 'number' ||
+      !Number.isInteger(obj.iterations) ||
+      obj.iterations < PBKDF2_MIN_ITERATIONS ||
+      obj.iterations > PBKDF2_MAX_ITERATIONS
+    ) {
+      return null;
+    }
+    if (!isValidSaltB64Url(obj.salt)) return null;
+    return {
+      alg: 'PBKDF2-SHA-256',
+      iterations: obj.iterations,
+      salt: obj.salt
+    };
+  }
+
+  if (keys.length !== 1 || keys[0] !== 'salt') return null;
+  if (!isValidSaltB64Url(obj.salt)) return null;
+  return { salt: obj.salt };
+}
+
+export function parseListLimit(value: unknown): number {
+  if (value === undefined || value === null || value === '') {
+    return DEFAULT_LIST_LIMIT;
+  }
+  const n =
+    typeof value === 'number'
+      ? value
+      : typeof value === 'string'
+        ? Number(value)
+        : NaN;
+  if (!Number.isInteger(n) || n < 1) return DEFAULT_LIST_LIMIT;
+  return Math.min(n, MAX_LIST_LIMIT);
+}
+
+export function parseListCursor(value: unknown): string | null {
+  if (value === undefined || value === null || value === '') return null;
+  if (typeof value !== 'string') return null;
+  if (value.length > 200) return null;
+  return value;
 }
 
 export function parseByteField(
@@ -250,32 +356,90 @@ function asJsonObject(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+function mapKeyWrapRow(row: Record<string, unknown>): KeyWrapRow {
+  return {
+    accountId: String(row.account_id),
+    wrapId: String(row.wrap_id),
+    wrapKind: row.wrap_kind as 'passphrase' | 'recovery',
+    keyVersion: Number(row.key_version),
+    formatVersion: Number(row.format_version),
+    kdfParams: asJsonObject(row.kdf_params),
+    nonce: asBuffer(row.nonce),
+    wrappedUmk: asBuffer(row.wrapped_umk)
+  };
+}
+
+function mapDekWrapRow(row: Record<string, unknown>): DekWrapRow {
+  return {
+    accountId: String(row.account_id),
+    dekSlot: Number(row.dek_slot),
+    umkKeyVersion: Number(row.umk_key_version),
+    dekKeyVersion: Number(row.dek_key_version),
+    formatVersion: Number(row.format_version),
+    kdfParams: asJsonObject(row.kdf_params),
+    nonce: asBuffer(row.nonce),
+    wrappedDek: asBuffer(row.wrapped_dek)
+  };
+}
+
+function mapRecordRow(row: Record<string, unknown>): SyncRecordRow {
+  return {
+    accountId: String(row.account_id),
+    recordId: String(row.record_id),
+    dekSlot: Number(row.dek_slot),
+    keyVersion: Number(row.key_version),
+    recordVersion: Number(row.record_version),
+    formatVersion: Number(row.format_version),
+    nonce: asBuffer(row.nonce),
+    ciphertext: asBuffer(row.ciphertext),
+    serverWrittenAt: new Date(row.server_written_at as string | Date)
+  };
+}
+
 function createDbSyncDataStore(): SyncDataStore {
   return {
-    async listKeyWraps(accountId) {
+    async listKeyWraps(accountId, opts) {
+      const limit = Math.min(
+        Math.max(opts?.limit ?? DEFAULT_LIST_LIMIT, 1),
+        MAX_LIST_LIMIT
+      );
+      const cursor = opts?.cursor || null;
       const results = await tenantTransaction(accountId, (sql) => [
-        sql`
-          SELECT account_id, wrap_id, wrap_kind, key_version, format_version,
-                 kdf_params, nonce, wrapped_umk
-          FROM sync_key_wraps
-          WHERE account_id = ${accountId}::uuid
-        `
+        cursor
+          ? sql`
+              SELECT account_id, wrap_id, wrap_kind, key_version, format_version,
+                     kdf_params, nonce, wrapped_umk
+              FROM sync_key_wraps
+              WHERE account_id = ${accountId}::uuid
+                AND wrap_id > ${cursor}::uuid
+              ORDER BY wrap_id ASC
+              LIMIT ${limit + 1}
+            `
+          : sql`
+              SELECT account_id, wrap_id, wrap_kind, key_version, format_version,
+                     kdf_params, nonce, wrapped_umk
+              FROM sync_key_wraps
+              WHERE account_id = ${accountId}::uuid
+              ORDER BY wrap_id ASC
+              LIMIT ${limit + 1}
+            `
       ]);
-      const rows = results[0] as Array<Record<string, unknown>>;
-      return (rows || []).map((row) => ({
-        accountId: String(row.account_id),
-        wrapId: String(row.wrap_id),
-        wrapKind: row.wrap_kind as 'passphrase' | 'recovery',
-        keyVersion: Number(row.key_version),
-        formatVersion: Number(row.format_version),
-        kdfParams: asJsonObject(row.kdf_params),
-        nonce: asBuffer(row.nonce),
-        wrappedUmk: asBuffer(row.wrapped_umk)
-      }));
+      const rows = (results[0] as Array<Record<string, unknown>>) || [];
+      const page = rows.slice(0, limit).map(mapKeyWrapRow);
+      const nextCursor =
+        rows.length > limit ? page[page.length - 1]?.wrapId ?? null : null;
+      return { items: page, nextCursor };
     },
 
     async putKeyWrap(accountId, row) {
       const results = await tenantTransaction(accountId, (sql) => [
+        sql`
+          SELECT key_version
+          FROM sync_key_wraps
+          WHERE account_id = ${accountId}::uuid
+            AND wrap_id = ${row.wrapId}::uuid
+          FOR UPDATE
+        `,
         sql`
           INSERT INTO sync_key_wraps (
             account_id, wrap_id, wrap_kind, key_version, format_version,
@@ -298,67 +462,121 @@ function createDbSyncDataStore(): SyncDataStore {
             nonce = EXCLUDED.nonce,
             wrapped_umk = EXCLUDED.wrapped_umk
           WHERE sync_key_wraps.account_id = ${accountId}::uuid
+            AND sync_key_wraps.key_version <= EXCLUDED.key_version
           RETURNING account_id, wrap_id, wrap_kind, key_version, format_version,
                     kdf_params, nonce, wrapped_umk
         `
       ]);
-      const rows = results[0] as Array<Record<string, unknown>>;
+      const existing = results[0] as Array<{ key_version: number }>;
+      const rows = results[1] as Array<Record<string, unknown>>;
       const out = rows?.[0];
-      if (!out) throw new Error('put key wrap failed');
-      return {
-        accountId: String(out.account_id),
-        wrapId: String(out.wrap_id),
-        wrapKind: out.wrap_kind as 'passphrase' | 'recovery',
-        keyVersion: Number(out.key_version),
-        formatVersion: Number(out.format_version),
-        kdfParams: asJsonObject(out.kdf_params),
-        nonce: asBuffer(out.nonce),
-        wrappedUmk: asBuffer(out.wrapped_umk)
-      };
+      if (!out) {
+        if (existing?.length && Number(existing[0].key_version) > row.keyVersion) {
+          return { ok: false as const, conflict: true as const };
+        }
+        return { ok: false as const, conflict: true as const };
+      }
+      return { ok: true as const, row: mapKeyWrapRow(out) };
     },
 
-    async deleteKeyWrap(accountId, wrapId) {
+    async deleteKeyWrap(accountId, wrapId, expectedKeyVersion) {
       const results = await tenantTransaction(accountId, (sql) => [
+        sql`
+          SELECT key_version
+          FROM sync_key_wraps
+          WHERE account_id = ${accountId}::uuid
+            AND wrap_id = ${wrapId}::uuid
+          FOR UPDATE
+        `,
         sql`
           DELETE FROM sync_key_wraps
           WHERE account_id = ${accountId}::uuid
             AND wrap_id = ${wrapId}::uuid
+            AND key_version = ${expectedKeyVersion}
           RETURNING wrap_id
         `
       ]);
-      const rows = results[0] as Array<{ wrap_id: string }>;
-      return Boolean(rows?.length);
+      const found = results[0] as Array<{ key_version: number }>;
+      const deleted = results[1] as Array<{ wrap_id: string }>;
+      if (deleted?.length) return { ok: true as const };
+      if (!found?.length) return { ok: false as const, notFound: true as const };
+      return { ok: false as const, conflict: true as const };
     },
 
-    async listDekWraps(accountId) {
+    async listDekWraps(accountId, opts) {
+      const limit = Math.min(
+        Math.max(opts?.limit ?? DEFAULT_LIST_LIMIT, 1),
+        MAX_LIST_LIMIT
+      );
+      const cursor = opts?.cursor || null;
+      // Cursor encodes dek_slot:umk_key_version:dek_key_version
+      let cursorSlot: number | null = null;
+      let cursorUmk: number | null = null;
+      let cursorDek: number | null = null;
+      if (cursor) {
+        const parts = cursor.split(':');
+        if (parts.length === 3) {
+          cursorSlot = Number(parts[0]);
+          cursorUmk = Number(parts[1]);
+          cursorDek = Number(parts[2]);
+        }
+      }
+      const useCursor =
+        cursorSlot !== null &&
+        cursorUmk !== null &&
+        cursorDek !== null &&
+        Number.isInteger(cursorSlot) &&
+        Number.isInteger(cursorUmk) &&
+        Number.isInteger(cursorDek);
+
       const results = await tenantTransaction(accountId, (sql) => [
-        sql`
-          SELECT account_id, dek_slot, umk_key_version, dek_key_version,
-                 format_version, kdf_params, nonce, wrapped_dek
-          FROM sync_dek_wraps
-          WHERE account_id = ${accountId}::uuid
-        `
+        useCursor
+          ? sql`
+              SELECT account_id, dek_slot, umk_key_version, dek_key_version,
+                     format_version, kdf_params, nonce, wrapped_dek
+              FROM sync_dek_wraps
+              WHERE account_id = ${accountId}::uuid
+                AND (
+                  dek_slot > ${cursorSlot!}
+                  OR (dek_slot = ${cursorSlot!} AND umk_key_version > ${cursorUmk!})
+                  OR (
+                    dek_slot = ${cursorSlot!}
+                    AND umk_key_version = ${cursorUmk!}
+                    AND dek_key_version > ${cursorDek!}
+                  )
+                )
+              ORDER BY dek_slot ASC, umk_key_version ASC, dek_key_version ASC
+              LIMIT ${limit + 1}
+            `
+          : sql`
+              SELECT account_id, dek_slot, umk_key_version, dek_key_version,
+                     format_version, kdf_params, nonce, wrapped_dek
+              FROM sync_dek_wraps
+              WHERE account_id = ${accountId}::uuid
+              ORDER BY dek_slot ASC, umk_key_version ASC, dek_key_version ASC
+              LIMIT ${limit + 1}
+            `
       ]);
-      const rows = results[0] as Array<Record<string, unknown>>;
-      return (rows || []).map((row) => ({
-        accountId: String(row.account_id),
-        dekSlot: Number(row.dek_slot),
-        umkKeyVersion: Number(row.umk_key_version),
-        dekKeyVersion: Number(row.dek_key_version),
-        formatVersion: Number(row.format_version),
-        kdfParams: asJsonObject(row.kdf_params),
-        nonce: asBuffer(row.nonce),
-        wrappedDek: asBuffer(row.wrapped_dek)
-      }));
+      const rows = (results[0] as Array<Record<string, unknown>>) || [];
+      const page = rows.slice(0, limit).map(mapDekWrapRow);
+      let nextCursor: string | null = null;
+      if (rows.length > limit && page.length) {
+        const last = page[page.length - 1];
+        nextCursor = `${last.dekSlot}:${last.umkKeyVersion}:${last.dekKeyVersion}`;
+      }
+      return { items: page, nextCursor };
     },
 
     async putDekWrap(accountId, row) {
+      // Reject inserting a lower version for a slot when a higher one exists.
+      // Exact (slot, umk, dek) upserts are allowed.
       const results = await tenantTransaction(accountId, (sql) => [
         sql`
           INSERT INTO sync_dek_wraps (
             account_id, dek_slot, umk_key_version, dek_key_version,
             format_version, kdf_params, nonce, wrapped_dek
-          ) VALUES (
+          )
+          SELECT
             ${accountId}::uuid,
             ${row.dekSlot},
             ${row.umkKeyVersion},
@@ -367,6 +585,18 @@ function createDbSyncDataStore(): SyncDataStore {
             ${JSON.stringify(row.kdfParams)}::jsonb,
             ${row.nonce},
             ${row.wrappedDek}
+          WHERE NOT EXISTS (
+            SELECT 1
+            FROM sync_dek_wraps
+            WHERE account_id = ${accountId}::uuid
+              AND dek_slot = ${row.dekSlot}
+              AND (
+                umk_key_version > ${row.umkKeyVersion}
+                OR (
+                  umk_key_version = ${row.umkKeyVersion}
+                  AND dek_key_version > ${row.dekKeyVersion}
+                )
+              )
           )
           ON CONFLICT (account_id, dek_slot, umk_key_version, dek_key_version)
           DO UPDATE SET
@@ -381,17 +611,8 @@ function createDbSyncDataStore(): SyncDataStore {
       ]);
       const rows = results[0] as Array<Record<string, unknown>>;
       const out = rows?.[0];
-      if (!out) throw new Error('put dek wrap failed');
-      return {
-        accountId: String(out.account_id),
-        dekSlot: Number(out.dek_slot),
-        umkKeyVersion: Number(out.umk_key_version),
-        dekKeyVersion: Number(out.dek_key_version),
-        formatVersion: Number(out.format_version),
-        kdfParams: asJsonObject(out.kdf_params),
-        nonce: asBuffer(out.nonce),
-        wrappedDek: asBuffer(out.wrapped_dek)
-      };
+      if (!out) return { ok: false as const, conflict: true as const };
+      return { ok: true as const, row: mapDekWrapRow(out) };
     },
 
     async deleteDekWrap(accountId, dekSlot, umkKeyVersion, dekKeyVersion) {
@@ -409,27 +630,37 @@ function createDbSyncDataStore(): SyncDataStore {
       return Boolean(rows?.length);
     },
 
-    async listRecords(accountId) {
+    async listRecords(accountId, opts) {
+      const limit = Math.min(
+        Math.max(opts?.limit ?? DEFAULT_LIST_LIMIT, 1),
+        MAX_LIST_LIMIT
+      );
+      const cursor = opts?.cursor || null;
       const results = await tenantTransaction(accountId, (sql) => [
-        sql`
-          SELECT account_id, record_id, dek_slot, key_version, record_version,
-                 format_version, nonce, ciphertext, server_written_at
-          FROM sync_records
-          WHERE account_id = ${accountId}::uuid
-        `
+        cursor
+          ? sql`
+              SELECT account_id, record_id, dek_slot, key_version, record_version,
+                     format_version, nonce, ciphertext, server_written_at
+              FROM sync_records
+              WHERE account_id = ${accountId}::uuid
+                AND record_id > ${cursor}::uuid
+              ORDER BY record_id ASC
+              LIMIT ${limit + 1}
+            `
+          : sql`
+              SELECT account_id, record_id, dek_slot, key_version, record_version,
+                     format_version, nonce, ciphertext, server_written_at
+              FROM sync_records
+              WHERE account_id = ${accountId}::uuid
+              ORDER BY record_id ASC
+              LIMIT ${limit + 1}
+            `
       ]);
-      const rows = results[0] as Array<Record<string, unknown>>;
-      return (rows || []).map((row) => ({
-        accountId: String(row.account_id),
-        recordId: String(row.record_id),
-        dekSlot: Number(row.dek_slot),
-        keyVersion: Number(row.key_version),
-        recordVersion: Number(row.record_version),
-        formatVersion: Number(row.format_version),
-        nonce: asBuffer(row.nonce),
-        ciphertext: asBuffer(row.ciphertext),
-        serverWrittenAt: new Date(row.server_written_at as string | Date)
-      }));
+      const rows = (results[0] as Array<Record<string, unknown>>) || [];
+      const page = rows.slice(0, limit).map(mapRecordRow);
+      const nextCursor =
+        rows.length > limit ? page[page.length - 1]?.recordId ?? null : null;
+      return { items: page, nextCursor };
     },
 
     async putRecord(accountId, input) {

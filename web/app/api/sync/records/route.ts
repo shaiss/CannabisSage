@@ -1,6 +1,10 @@
 import { NextRequest } from 'next/server';
 import {
   SyncAuthErrors,
+  clientIp,
+  getGlobalRateLimiter,
+  getIpRateLimiter,
+  getSubjectRateLimiter,
   isSyncApiEnabled,
   noStoreJson,
   readJsonBody,
@@ -17,12 +21,32 @@ import {
   isCanonicalUuid,
   parseByteField,
   parseDekSlot,
+  parseListCursor,
+  parseListLimit,
   parseNonNegativeInt,
   parsePgInt,
   parsePositiveInt
 } from '@/lib/sync-data';
 
 export const dynamic = 'force-dynamic';
+
+function rateLimited(
+  req: NextRequest,
+  accountId: string,
+  action: string
+): Response | null {
+  const ip = clientIp(req);
+  if (!getIpRateLimiter().check(`${action}:ip:${ip}`)) {
+    return noStoreJson(SyncAuthErrors.tooMany, 429);
+  }
+  if (!getSubjectRateLimiter().check(`${action}:account:${accountId}`)) {
+    return noStoreJson(SyncAuthErrors.tooMany, 429);
+  }
+  if (!getGlobalRateLimiter().check(`${action}:global`)) {
+    return noStoreJson(SyncAuthErrors.tooMany, 429);
+  }
+  return null;
+}
 
 export async function GET(req: NextRequest) {
   if (!isSyncApiEnabled()) {
@@ -33,9 +57,21 @@ export async function GET(req: NextRequest) {
     const auth = await requireActiveSession(req);
     if (!auth.ok) return auth.response;
 
+    const limited = rateLimited(req, auth.session.accountId, 'records');
+    if (limited) return limited;
+
+    const limit = parseListLimit(req.nextUrl.searchParams.get('limit'));
+    const cursor = parseListCursor(req.nextUrl.searchParams.get('cursor'));
+
     const store = getSyncDataStore();
-    const records = await store.listRecords(auth.session.accountId);
-    return noStoreJson({ records: records.map(encodeRecord) });
+    const page = await store.listRecords(auth.session.accountId, {
+      limit,
+      cursor
+    });
+    return noStoreJson({
+      records: page.items.map(encodeRecord),
+      next_cursor: page.nextCursor
+    });
   } catch {
     return noStoreJson(SyncAuthErrors.server, 500);
   }
@@ -49,6 +85,9 @@ export async function PUT(req: NextRequest) {
   try {
     const auth = await requireActiveSession(req);
     if (!auth.ok) return auth.response;
+
+    const limited = rateLimited(req, auth.session.accountId, 'records');
+    if (limited) return limited;
 
     const body = await readJsonBody(req, MAX_SYNC_DATA_BODY_BYTES);
     if (!body.ok) return body.response;
@@ -106,6 +145,9 @@ export async function DELETE(req: NextRequest) {
   try {
     const auth = await requireActiveSession(req);
     if (!auth.ok) return auth.response;
+
+    const limited = rateLimited(req, auth.session.accountId, 'records');
+    if (limited) return limited;
 
     const body = await readJsonBody(req, MAX_SYNC_DATA_BODY_BYTES);
     if (!body.ok) return body.response;

@@ -24,7 +24,8 @@ importScripts(
   'lib/csi-digest.js',
   'lib/csi-storage.js',
   'lib/csi-sync-crypto.js',
-  'lib/csi-sync-vault.js'
+  'lib/csi-sync-vault.js',
+  'lib/csi-sync-client.js'
 );
 
 /**
@@ -670,6 +671,35 @@ chrome.runtime.onMessage.addListener(
           return;
         }
         const result = await self.CSI.syncVault.handleRuntimeMessage(message, sender);
+        // Lock drops the sync bearer so a locked vault never keeps a live session token.
+        if (
+          message.op === 'lock' &&
+          result &&
+          result.ok &&
+          self.CSI?.syncClient?.clearSessionBearer
+        ) {
+          try {
+            await self.CSI.syncClient.clearSessionBearer();
+          } catch (e) {
+            // Best-effort; vault lock already succeeded.
+          }
+        }
+        sendResponse(result || { ok: false, error: 'error' });
+      } catch (err) {
+        sendResponse({ ok: false, error: 'error' });
+      }
+    })();
+    return true;
+  }
+
+  if (message.type === 'CSI_SYNC_CLIENT') {
+    (async () => {
+      try {
+        if (!self.CSI?.syncClient?.handleRuntimeMessage) {
+          sendResponse({ ok: false, error: 'disabled' });
+          return;
+        }
+        const result = await self.CSI.syncClient.handleRuntimeMessage(message, sender);
         sendResponse(result || { ok: false, error: 'error' });
       } catch (err) {
         sendResponse({ ok: false, error: 'error' });

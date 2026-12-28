@@ -680,8 +680,15 @@
         const deks = {};
         const seenSlots = new Set();
         for (let i = 0; i < slotKeys.length; i++) {
-          const slot = Number(slotKeys[i]);
+          const key = slotKeys[i];
+          // Canonical slot keys only: String(slot) === key. Reject '', ' ',
+          // '0x1', '1e0', '01', and other non-decimal forms.
+          if (typeof key !== 'string' || !/^(0|[1-9][0-9]*)$/.test(key)) {
+            throw SyncVaultError();
+          }
+          const slot = Number(key);
           if (!Number.isSafeInteger(slot) || slot < 0) throw SyncVaultError();
+          if (String(slot) !== key) throw SyncVaultError();
           if (seenSlots.has(slot)) throw SyncVaultError();
           seenSlots.add(slot);
           const dekRaw = global.crypto.getRandomValues(new Uint8Array(sc.KEY_BYTES));
@@ -1029,6 +1036,16 @@
     }
   }
 
+  function clearSensitiveInputs(root) {
+    if (!root || !root.querySelectorAll) return;
+    const nodes = root.querySelectorAll(
+      'input[type="password"], input[data-csi-sensitive="1"]'
+    );
+    for (let i = 0; i < nodes.length; i++) {
+      nodes[i].value = '';
+    }
+  }
+
   /**
    * Optional popup mount. When disabled, performs no DOM changes.
    */
@@ -1057,6 +1074,22 @@
     statusEl.textContent = 'Vault: checking...';
     section.appendChild(statusEl);
 
+    const passLabel = doc.createElement('label');
+    passLabel.textContent = 'Passphrase';
+    const passInput = doc.createElement('input');
+    passInput.type = 'password';
+    passInput.id = 'csi-vault-passphrase';
+    passInput.setAttribute('autocomplete', 'off');
+    passInput.setAttribute('data-csi-sensitive', '1');
+    passLabel.appendChild(passInput);
+    section.appendChild(passLabel);
+
+    const unlockBtn = doc.createElement('button');
+    unlockBtn.type = 'button';
+    unlockBtn.id = 'csi-vault-unlock';
+    unlockBtn.textContent = 'Unlock vault';
+    section.appendChild(unlockBtn);
+
     const lockBtn = doc.createElement('button');
     lockBtn.type = 'button';
     lockBtn.id = 'csi-vault-lock';
@@ -1070,6 +1103,24 @@
       doc.body.appendChild(section);
     }
 
+    unlockBtn.addEventListener('click', function () {
+      const chrome = getChrome();
+      if (!chrome || !chrome.runtime || !chrome.runtime.sendMessage) return;
+      const passphrase = passInput.value;
+      chrome.runtime.sendMessage(
+        {
+          type: 'CSI_SYNC_VAULT',
+          op: 'unlockPassphrase',
+          payload: { passphrase: passphrase }
+        },
+        function () {
+          void (chrome.runtime && chrome.runtime.lastError);
+          clearSensitiveInputs(section);
+          refreshPopupStatus(statusEl);
+        }
+      );
+    });
+
     lockBtn.addEventListener('click', function () {
       const chrome = getChrome();
       if (!chrome || !chrome.runtime || !chrome.runtime.sendMessage) return;
@@ -1077,6 +1128,7 @@
         { type: 'CSI_SYNC_VAULT', op: 'lock' },
         function () {
           void (chrome.runtime && chrome.runtime.lastError);
+          clearSensitiveInputs(section);
           refreshPopupStatus(statusEl);
         }
       );
@@ -1125,6 +1177,7 @@
     handleRuntimeMessage: handleRuntimeMessage,
     isExtensionInternalSender: isExtensionInternalSender,
     mountPopupUi: mountPopupUi,
+    clearSensitiveInputs: clearSensitiveInputs,
     probeSessionCryptoKeySupport: probeSessionCryptoKeySupport,
     _testOnly: {
       setEnabled: function (v) {

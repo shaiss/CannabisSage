@@ -22,7 +22,8 @@
   const HKDF_INFO = {
     passphrase: 'cannabissage-sync/v1/wrap/passphrase',
     recovery: 'cannabissage-sync/v1/wrap/recovery',
-    dek: 'cannabissage-sync/v1/wrap/dek'
+    dek: 'cannabissage-sync/v1/wrap/dek',
+    auth: 'cannabissage-sync/v1/auth'
   };
 
   const WRAP_KINDS = { passphrase: 'passphrase', recovery: 'recovery' };
@@ -477,6 +478,28 @@
       }
     }
     return !!(k && typeof k === 'object' && k.type && k.algorithm && k.algorithm.name);
+  }
+
+  /**
+   * Derive the 256-bit sync auth_proof from the recovery key only.
+   * Never from passphrase, UMK, or wrap KEK. Deterministic: fixed zero salt.
+   */
+  async function deriveAuthProof(recoveryBytes) {
+    const ikm = toU8(recoveryBytes);
+    if (ikm.length !== KEY_BYTES) throw SyncCryptoError();
+    const subtle = getSubtle();
+    const hkdfKey = await subtle.importKey('raw', ikm, 'HKDF', false, ['deriveBits']);
+    const bits = await subtle.deriveBits(
+      {
+        name: 'HKDF',
+        hash: 'SHA-256',
+        salt: new Uint8Array(SALT_BYTES),
+        info: teEncode(HKDF_INFO.auth)
+      },
+      hkdfKey,
+      KEY_BYTES * 8
+    );
+    return new Uint8Array(bits);
   }
 
   async function deriveHkdfWrapKey(ikmRawOrKey, salt, infoString) {
@@ -1319,6 +1342,7 @@
     routineRotateUmk: routineRotateUmk,
     compromiseRotate: compromiseRotate,
     createKeyRing: createKeyRing,
+    deriveAuthProof: deriveAuthProof,
     // Test helpers for frozen AAD vectors
     _aad: {
       keywrap: buildKeywrapAad,

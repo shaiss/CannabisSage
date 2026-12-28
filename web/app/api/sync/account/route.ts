@@ -1,10 +1,19 @@
 import { NextRequest } from 'next/server';
 import {
   SyncAuthErrors,
+  clientIp,
+  getAuthStore,
+  getGlobalRateLimiter,
+  getIpRateLimiter,
+  getSubjectRateLimiter,
   isSyncApiEnabled,
+  isValidAuthSubject,
   noStoreJson,
+  parseAuthProof,
+  readJsonBody,
   requireActiveSession,
-  syncDisabledResponse
+  syncDisabledResponse,
+  verifyAuthProof
 } from '@/lib/sync-auth';
 import { getSyncDataStore } from '@/lib/sync-data';
 
@@ -12,7 +21,9 @@ export const dynamic = 'force-dynamic';
 
 /**
  * Hard-delete this account's sync data in one transaction via ON DELETE CASCADE
- * from sync_accounts. Does not claim backups or PITR history are erased.
+ * from sync_accounts. Requires bearer session AND auth_proof confirmation so a
+ * stolen bearer token alone cannot wipe the account.
+ * Does not claim backups or PITR history are erased.
  */
 export async function DELETE(req: NextRequest) {
   if (!isSyncApiEnabled()) {
@@ -20,8 +31,44 @@ export async function DELETE(req: NextRequest) {
   }
 
   try {
+    const ip = clientIp(req);
+    if (!getIpRateLimiter().check(`account:ip:${ip}`)) {
+      return noStoreJson(SyncAuthErrors.tooMany, 429);
+    }
+
     const auth = await requireActiveSession(req);
     if (!auth.ok) return auth.response;
+
+    if (!getSubjectRateLimiter().check(`account:account:${auth.session.accountId}`)) {
+      return noStoreJson(SyncAuthErrors.tooMany, 429);
+    }
+    if (!getGlobalRateLimiter().check('account:global')) {
+      return noStoreJson(SyncAuthErrors.tooMany, 429);
+    }
+
+    const body = await readJsonBody(req);
+    if (!body.ok) return body.response;
+
+    const authSubject = body.value.auth_subject;
+    const authProof = parseAuthProof(body.value.auth_proof);
+    if (!isValidAuthSubject(authSubject) || !authProof) {
+      return noStoreJson(SyncAuthErrors.badRequest, 400);
+    }
+
+    const authStore = getAuthStore();
+    const verifier = await authStore.lookupSubject(authSubject);
+    if (!verifier || verifier.accountId !== auth.session.accountId) {
+      return noStoreJson(SyncAuthErrors.unauthorized, 401);
+    }
+
+    const proofOk = await verifyAuthProof(
+      authProof,
+      verifier.verifierSalt,
+      verifier.verifierHash
+    );
+    if (!proofOk) {
+      return noStoreJson(SyncAuthErrors.unauthorized, 401);
+    }
 
     const store = getSyncDataStore();
     const deleted = await store.hardDeleteAccount(auth.session.accountId);

@@ -926,13 +926,20 @@
       sortBy: filterBar.querySelector('#csi-sort').value
     });
     let filterFallbackInputs = filtersStateKnown ? null : readFilterInputs();
-    const filterInputsUnchanged = (current, previous) =>
-      !!previous &&
-      current.minThc === previous.minThc &&
-      current.mustIncludeTerpene === previous.mustIncludeTerpene &&
-      current.excludeTerpene === previous.excludeTerpene &&
-      current.maxDollarsPerMg === previous.maxDollarsPerMg &&
-      current.sortBy === previous.sortBy;
+    const savedFilterInputs = () => ({
+      minThc: state.filters.minThc ?? '',
+      mustIncludeTerpene: state.filters.mustIncludeTerpene || '',
+      excludeTerpene: state.filters.excludeTerpene || '',
+      maxDollarsPerMg: state.filters.maxDollarsPerMg ?? '',
+      sortBy: state.filters.sortBy || 'default'
+    });
+    const writeFilterInputs = (values) => {
+      filterBar.querySelector('#csi-min-thc').value = values.minThc;
+      filterBar.querySelector('#csi-must-terp').value = values.mustIncludeTerpene;
+      filterBar.querySelector('#csi-excl-terp').value = values.excludeTerpene;
+      filterBar.querySelector('#csi-max-dpm').value = values.maxDollarsPerMg;
+      filterBar.querySelector('#csi-sort').value = values.sortBy;
+    };
 
     const filterStatus = filterBar.querySelector('#csi-filter-status');
     const applyBtn = filterBar.querySelector('#csi-apply-filters');
@@ -970,13 +977,21 @@
         state.filters = await CSI.storage.loadFiltersStrict();
         filtersStateKnown = true;
         const pending = readFilterInputs();
-        const keepEdits = filterFallbackInputs && !filterInputsUnchanged(pending, filterFallbackInputs);
-        filterFallbackInputs = null;
-        if (!keepEdits) {
-          syncInputs();
-          applyFiltersAndSort();
+        const saved = savedFilterInputs();
+        const merged = { ...saved };
+        let keptEdit = false;
+        if (filterFallbackInputs) {
+          for (const key of Object.keys(saved)) {
+            if (pending[key] !== filterFallbackInputs[key]) {
+              merged[key] = pending[key];
+              keptEdit = true;
+            }
+          }
         }
-        return 'refreshed';
+        filterFallbackInputs = null;
+        writeFilterInputs(merged);
+        applyFiltersAndSort();
+        return keptEdit ? 'edited' : 'refreshed';
       } catch (e) {
         CSI.warn?.('loadFilters failed', e);
         return 'failed';
@@ -990,9 +1005,11 @@
         const confirmed = await confirmFilterState();
         if (confirmed !== 'ready') {
           showFilterStatus(
-            confirmed === 'refreshed'
-              ? 'Saved filters reloaded. Apply again to save changes.'
-              : 'Could not save filters'
+            confirmed === 'edited'
+              ? 'Unchanged fields were reloaded. Apply again to save your edits.'
+              : confirmed === 'refreshed'
+                ? 'Saved filters reloaded. Apply again to save changes.'
+                : 'Could not save filters'
           );
           return;
         }
@@ -1019,7 +1036,7 @@
         const confirmed = await confirmFilterState();
         if (confirmed !== 'ready') {
           showFilterStatus(
-            confirmed === 'refreshed'
+            confirmed === 'edited' || confirmed === 'refreshed'
               ? 'Saved filters reloaded. Reset again to clear them.'
               : 'Could not save filters'
           );

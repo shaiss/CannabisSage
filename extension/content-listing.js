@@ -949,14 +949,16 @@
       showFilterStatus('Could not save filters');
     };
     const confirmFilterState = async () => {
-      if (filtersStateKnown) return true;
+      if (filtersStateKnown) return 'ready';
       try {
         state.filters = await CSI.storage.loadFiltersStrict();
         filtersStateKnown = true;
-        return true;
+        syncInputs();
+        applyFiltersAndSort();
+        return 'refreshed';
       } catch (e) {
         CSI.warn?.('loadFilters failed', e);
-        return false;
+        return 'failed';
       }
     };
     applyBtn.addEventListener('click', async () => {
@@ -970,8 +972,13 @@
       applyBtn.disabled = true;
       resetBtn.disabled = true;
       await enqueueFilterWrite(async () => {
-        if (!(await confirmFilterState())) {
-          showFilterStatus('Could not save filters');
+        const confirmed = await confirmFilterState();
+        if (confirmed !== 'ready') {
+          showFilterStatus(
+            confirmed === 'refreshed'
+              ? 'Saved filters reloaded. Apply again to save changes.'
+              : 'Could not save filters'
+          );
           return;
         }
         try {
@@ -993,8 +1000,13 @@
       applyBtn.disabled = true;
       resetBtn.disabled = true;
       await enqueueFilterWrite(async () => {
-        if (!(await confirmFilterState())) {
-          showFilterStatus('Could not save filters');
+        const confirmed = await confirmFilterState();
+        if (confirmed !== 'ready') {
+          showFilterStatus(
+            confirmed === 'refreshed'
+              ? 'Saved filters reloaded. Reset again to clear them.'
+              : 'Could not save filters'
+          );
           return;
         }
         const next = { ...CSI.storage.DEFAULT_FILTERS };

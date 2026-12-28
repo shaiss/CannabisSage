@@ -681,6 +681,12 @@ chrome.runtime.onMessage.addListener(
           try {
             await self.CSI.syncClient.clearSessionBearer();
           } catch (e) {
+            // Vault lock already succeeded. Report that locked state so the
+            // popup does not claim the lock itself failed.
+            if (result && result.ok && result.status && result.status.unlocked === false) {
+              sendResponse(result);
+              return;
+            }
             sendResponse({
               ok: false,
               error: 'error',

@@ -512,26 +512,68 @@ async function main() {
     existing.nonce = b64url(remoteEnc.nonce);
     existing.ciphertext = b64url(remoteEnc.ciphertext);
 
-    const conflicted = await client.uploadRecordWithConflictMerge({
+    await assertRejects(async () => {
+      await client.uploadRecordWithConflictMerge({
+        dek,
+        accountId,
+        recordId,
+        dekSlot: 0,
+        keyVersion: 1,
+        expectedRecordVersion: 1,
+        recordType: 'taste_profile',
+        schemaVersion: 2,
+        payload: { goals: ['local'] },
+        slotToRecordType: slotMap
+      });
+    }, 'concurrent edits to the same field surface a conflict');
+
+    const fieldId = webcrypto.randomUUID();
+    await client.uploadRecordWithConflictMerge({
       dek,
       accountId,
-      recordId,
+      recordId: fieldId,
+      dekSlot: 0,
+      keyVersion: 1,
+      expectedRecordVersion: 0,
+      recordType: 'taste_profile',
+      schemaVersion: 2,
+      payload: { goals: ['relax'], note: 'base', weight: 0.35 },
+      slotToRecordType: slotMap
+    });
+    const fieldRow = api.state.records.get(reg.accountId).get(fieldId);
+    const remoteField = await sc.encryptRecord({
+      dek,
+      accountId,
+      recordId: fieldId,
+      dekSlot: 0,
+      keyVersion: 1,
+      recordVersion: 2,
+      recordType: 'taste_profile',
+      schemaVersion: 2,
+      payload: { goals: ['relax'], note: 'remote', weight: 0.35 }
+    });
+    fieldRow.record_version = 2;
+    fieldRow.expected_record_version = 1;
+    fieldRow.nonce = b64url(remoteField.nonce);
+    fieldRow.ciphertext = b64url(remoteField.ciphertext);
+    const fieldMerge = await client.uploadRecordWithConflictMerge({
+      dek,
+      accountId,
+      recordId: fieldId,
       dekSlot: 0,
       keyVersion: 1,
       expectedRecordVersion: 1,
       recordType: 'taste_profile',
       schemaVersion: 2,
-      payload: { goals: ['local'] },
+      payload: { goals: ['local'], note: 'base', weight: 0.35 },
       slotToRecordType: slotMap
     });
-    assert(conflicted.ok, 'conflict merge retries succeed');
-    assert(conflicted.recordVersion === 3, 'conflict merge bumps past remote');
-    assert(conflicted.merged === true, 'conflict merge reports preserved local edit');
-    const mergedRow = api.state.records.get(reg.accountId).get(recordId);
+    assert(fieldMerge.ok && fieldMerge.merged === true, 'three-way merge keeps both field edits');
+    const mergedRow = api.state.records.get(reg.accountId).get(fieldId);
     const mergedPlain = await sc.decryptRecord(
       {
         account_id: accountId,
-        record_id: recordId,
+        record_id: fieldId,
         dek_slot: 0,
         key_version: mergedRow.key_version,
         record_version: mergedRow.record_version,
@@ -543,8 +585,11 @@ async function main() {
       { slotToRecordType: slotMap }
     );
     assert(
-      mergedPlain.payload.goals && mergedPlain.payload.goals[0] === 'local',
-      'conflict merge keeps the local edit'
+      mergedPlain.payload.goals &&
+        mergedPlain.payload.goals[0] === 'local' &&
+        mergedPlain.payload.note === 'remote' &&
+        mergedPlain.payload.weight === 0.35,
+      'conflict merge keeps the local edit and the remote field'
     );
 
     const goneId = webcrypto.randomUUID();

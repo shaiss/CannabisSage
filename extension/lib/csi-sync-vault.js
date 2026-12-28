@@ -309,6 +309,12 @@
     await storageSet(local, payload);
   }
 
+  async function clearStoredVault() {
+    const local = storageArea('local');
+    if (!local) return;
+    await storageRemove(local, STORAGE_KEY);
+  }
+
   function isCryptoKey(k) {
     const Ctor = global.CryptoKey;
     if (typeof Ctor === 'function') {
@@ -680,9 +686,22 @@
     return serializeDekWrap(row);
   }
 
+  function slotMapForDekWraps(dekWraps, preferred) {
+    const source = preferred && typeof preferred === 'object' ? preferred : DEFAULT_SLOT_TO_RECORD_TYPE;
+    const map = {};
+    for (let i = 0; i < dekWraps.length; i++) {
+      const slot = String(dekWraps[i].dek_slot);
+      if (source[slot]) map[slot] = source[slot];
+      else if (DEFAULT_SLOT_TO_RECORD_TYPE[slot]) map[slot] = DEFAULT_SLOT_TO_RECORD_TYPE[slot];
+    }
+    if (!Object.keys(map).length) throw SyncVaultError();
+    return map;
+  }
+
   /**
-   * Fresh-device restore: persist downloaded wraps and unlock with the
-   * passphrase or recovery key. Refuses to overwrite an existing vault.
+   * Fresh-device restore: unlock a consistent wrap generation in memory, then
+   * persist. Refuses to overwrite an existing vault. A failed unlock leaves
+   * the device unconfigured so login can retry the download.
    */
   function restoreFromWraps(opts) {
     return enqueueOp(async function () {
@@ -693,47 +712,105 @@
       if (typeof opts.accountId !== 'string' || !opts.accountId) {
         throw SyncVaultError();
       }
+      const startedLockEpoch = lockEpoch;
       const umkWraps = Array.isArray(opts.umkWraps) ? opts.umkWraps.map(asStoredUmkWrap) : [];
       const dekWraps = Array.isArray(opts.dekWraps) ? opts.dekWraps.map(asStoredDekWrap) : [];
       if (!umkWraps.length || !dekWraps.length) throw SyncVaultError();
+
+      const versions = [];
+      const seenVersion = {};
+      for (let i = 0; i < umkWraps.length; i++) {
+        const version = umkWraps[i].key_version;
+        if (!seenVersion[version]) {
+          seenVersion[version] = 1;
+          versions.push(version);
+        }
+      }
+      versions.sort(function (a, b) {
+        return b - a;
+      });
+
+      let chosen = null;
+      let lastError = null;
+      for (let v = 0; v < versions.length; v++) {
+        const umkVersion = versions[v];
+        const generationUmk = umkWraps.filter(function (w) {
+          return w.key_version === umkVersion;
+        });
+        const generationDek = dekWraps.filter(function (w) {
+          return w.umk_key_version === umkVersion;
+        });
+        if (!generationUmk.length || !generationDek.length) continue;
+        try {
+          let umk = null;
+          if (opts.passphrase) {
+            const wraps = generationUmk
+              .map(deserializeUmkWrap)
+              .filter(function (w) {
+                return w.wrap_kind === 'passphrase';
+              });
+            if (!wraps.length) throw SyncVaultError();
+            umk = await sc.unwrapUmkWithPassphrase(wraps[0], opts.passphrase);
+          } else {
+            if (opts.recoveryKey == null) throw SyncVaultError('recovery_required');
+            const wraps = generationUmk
+              .map(deserializeUmkWrap)
+              .filter(function (w) {
+                return w.wrap_kind === 'recovery';
+              });
+            if (!wraps.length) throw SyncVaultError();
+            umk = await sc.unwrapUmkWithRecovery(wraps[0], opts.recoveryKey);
+          }
+          const opened = generationDek.map(deserializeDekWrap);
+          for (let i = 0; i < opened.length; i++) {
+            await sc.unwrapDek(opened[i], umk);
+          }
+          chosen = {
+            umkWraps: generationUmk,
+            dekWraps: generationDek,
+            umk: umk
+          };
+          break;
+        } catch (e) {
+          lastError = e;
+        }
+      }
+      if (!chosen) {
+        if (lastError && lastError.name === 'SyncVaultError') throw lastError;
+        throw SyncVaultError('recovery_mismatch');
+      }
+      if (startedLockEpoch !== lockEpoch) throw SyncVaultError('locked');
+
       const record = {
         format_version: FORMAT_VERSION,
         account_id: opts.accountId,
-        umk_key_version: umkWraps.reduce(function (m, w) {
-          return w.key_version > m ? w.key_version : m;
-        }, 0),
-        dek_key_version: dekWraps.reduce(function (m, w) {
+        umk_key_version: chosen.umkWraps[0].key_version,
+        dek_key_version: chosen.dekWraps.reduce(function (m, w) {
           return w.dek_key_version > m ? w.dek_key_version : m;
         }, 0),
         idle_timeout_ms: DEFAULT_IDLE_LOCK_MS,
-        slot_to_record_type: DEFAULT_SLOT_TO_RECORD_TYPE,
-        umk_wraps: umkWraps,
-        dek_wraps: dekWraps
+        slot_to_record_type: slotMapForDekWraps(chosen.dekWraps, opts.slotToRecordType),
+        umk_wraps: chosen.umkWraps,
+        dek_wraps: chosen.dekWraps
       };
       await saveStoredVault(record);
+      if (startedLockEpoch !== lockEpoch) {
+        await clearStoredVault();
+        meta = null;
+        lockedReason = 'never_configured';
+        throw SyncVaultError('locked');
+      }
       meta = record;
       lockedReason = 'locked';
-      if (opts.passphrase) {
-        const wraps = umkWraps
-          .map(deserializeUmkWrap)
-          .filter(function (w) {
-            return w.wrap_kind === 'passphrase';
-          });
-        if (!wraps.length) throw SyncVaultError();
-        const startedLockEpoch = lockEpoch;
-        const umk = await sc.unwrapUmkWithPassphrase(wraps[0], opts.passphrase);
-        return unlockWithUmk(umk, record, startedLockEpoch);
+      try {
+        return await unlockWithUmk(chosen.umk, record, startedLockEpoch);
+      } catch (e) {
+        await clearStoredVault();
+        meta = null;
+        ring = null;
+        lockedReason = 'never_configured';
+        throw e;
       }
-      if (opts.recoveryKey == null) throw SyncVaultError('recovery_required');
-      const wraps = umkWraps
-        .map(deserializeUmkWrap)
-        .filter(function (w) {
-          return w.wrap_kind === 'recovery';
-        });
-      if (!wraps.length) throw SyncVaultError();
-      const startedLockEpoch = lockEpoch;
-      const umk = await sc.unwrapUmkWithRecovery(wraps[0], opts.recoveryKey);
-      return unlockWithUmk(umk, record, startedLockEpoch);
     });
   }
 
@@ -897,6 +974,7 @@
       if (opts.currentRecoveryKey == null || opts.newRecoveryKey == null) {
         throw SyncVaultError('recovery_required');
       }
+      if (opts.passphrase == null) throw SyncVaultError('recovery_required');
       await requireUnlockedRing();
       const recWraps = (stored.umk_wraps || [])
         .map(deserializeUmkWrap)
@@ -905,51 +983,108 @@
         });
       if (!recWraps.length) throw SyncVaultError();
 
-      let umkRaw = null;
       let newRecoveryBytes = null;
       try {
-        umkRaw = await sc.unwrapUmkRawWithRecovery(
-          recWraps[0],
-          opts.currentRecoveryKey
-        );
+        await sc.unwrapUmkWithRecovery(recWraps[0], opts.currentRecoveryKey);
         if (typeof opts.newRecoveryKey === 'string') {
           newRecoveryBytes = await sc.decodeRecoveryKey(opts.newRecoveryKey);
         } else {
           newRecoveryBytes = new Uint8Array(opts.newRecoveryKey);
         }
-        const nextVersion = recWraps[0].key_version + 1;
-        const newWrap = await sc.wrapUmkWithRecovery({
-          umkRaw: umkRaw,
-          recoveryBytes: newRecoveryBytes,
+        const slotMap = stored.slot_to_record_type || DEFAULT_SLOT_TO_RECORD_TYPE;
+        const slots = [];
+        const dekWraps = (stored.dek_wraps || []).map(deserializeDekWrap);
+        for (let i = 0; i < dekWraps.length; i++) {
+          const slot = dekWraps[i].dek_slot;
+          const records = [];
+          const incoming = Array.isArray(opts.records) ? opts.records : [];
+          for (let j = 0; j < incoming.length; j++) {
+            const row = incoming[j];
+            if (row && row.dek_slot === slot) {
+              records.push({ row: row, dek: ring.getDek(slot) });
+            }
+          }
+          slots.push({ dekSlot: slot, records: records });
+        }
+        const rotated = await sc.compromiseRotate({
           accountId: stored.account_id,
-          wrapId: randomUuid(),
-          keyVersion: nextVersion
+          newUmkKeyVersion: stored.umk_key_version + 1,
+          newDekKeyVersion: stored.dek_key_version + 1,
+          umkWraps: [
+            {
+              wrapKind: 'passphrase',
+              passphrase: opts.passphrase,
+              wrapId: randomUuid()
+            },
+            {
+              wrapKind: 'recovery',
+              recoveryBytes: newRecoveryBytes,
+              wrapId: randomUuid()
+            }
+          ],
+          slots: slots,
+          slotToRecordType: slotMap
         });
-        const kept = (stored.umk_wraps || []).filter(function (w) {
-          return w.wrap_kind !== 'recovery';
-        });
-        kept.push(serializeUmkWrap(newWrap));
-        const record = {
-          format_version: stored.format_version,
+        const pending = {
+          format_version: FORMAT_VERSION,
           account_id: stored.account_id,
-          umk_key_version: stored.umk_key_version,
-          dek_key_version: stored.dek_key_version,
+          umk_key_version: rotated.umkKeyVersion,
+          dek_key_version: rotated.dekKeyVersion,
           idle_timeout_ms: idleTimeoutOrDefault(stored.idle_timeout_ms),
-          slot_to_record_type:
-            stored.slot_to_record_type || DEFAULT_SLOT_TO_RECORD_TYPE,
-          umk_wraps: kept,
-          dek_wraps: (stored.dek_wraps || []).slice()
+          slot_to_record_type: slotMap,
+          umk_wraps: rotated.umkWraps.map(serializeUmkWrap),
+          dek_wraps: rotated.dekWraps.map(serializeDekWrap)
         };
-        await saveStoredVault(record);
-        meta = record;
+        const local = storageArea('local');
+        if (!local) throw SyncVaultError();
+        await storageSet(local, { csi_sync_vault_pending_rotation: pending });
         return {
           previous: recWraps.map(serializeUmkWrap),
-          current: serializeUmkWrap(newWrap)
+          previousDekWraps: (stored.dek_wraps || []).slice(),
+          current: pending.umk_wraps.filter(function (w) {
+            return w.wrap_kind === 'recovery';
+          })[0],
+          umkWraps: pending.umk_wraps,
+          dekWraps: pending.dek_wraps,
+          records: rotated.records
         };
       } finally {
-        if (umkRaw && umkRaw.fill) umkRaw.fill(0);
         if (newRecoveryBytes && newRecoveryBytes.fill) newRecoveryBytes.fill(0);
       }
+    });
+  }
+
+  function commitRecoveryRotation(opts) {
+    return enqueueOp(async function () {
+      assertEnabled();
+      opts = opts || {};
+      const local = storageArea('local');
+      if (!local) throw SyncVaultError();
+      const got = await storageGet(local, 'csi_sync_vault_pending_rotation');
+      const pending = got.csi_sync_vault_pending_rotation;
+      if (!pending || !pending.account_id) throw SyncVaultError('not_configured');
+      if (opts.passphrase == null) throw SyncVaultError('recovery_required');
+      const passWraps = (pending.umk_wraps || [])
+        .map(deserializeUmkWrap)
+        .filter(function (w) {
+          return w.wrap_kind === 'passphrase';
+        });
+      if (!passWraps.length) throw SyncVaultError();
+      const startedLockEpoch = lockEpoch;
+      const umk = await sc.unwrapUmkWithPassphrase(passWraps[0], opts.passphrase);
+      await saveStoredVault(pending);
+      await storageRemove(local, 'csi_sync_vault_pending_rotation');
+      meta = pending;
+      return unlockWithUmk(umk, pending, startedLockEpoch);
+    });
+  }
+
+  function rollbackRecoveryRotation() {
+    return enqueueOp(async function () {
+      const local = storageArea('local');
+      if (!local) return { ok: true };
+      await storageRemove(local, 'csi_sync_vault_pending_rotation');
+      return { ok: true };
     });
   }
 
@@ -1390,6 +1525,12 @@
       if (op === 'rotateRecoveryKey') {
         return { ok: true, result: await rotateRecoveryKey(payload) };
       }
+      if (op === 'commitRecoveryRotation') {
+        return { ok: true, status: await commitRecoveryRotation(payload) };
+      }
+      if (op === 'rollbackRecoveryRotation') {
+        return { ok: true, result: await rollbackRecoveryRotation() };
+      }
       return { ok: false, error: 'unknown_op' };
     } catch (e) {
       const code =
@@ -1472,6 +1613,38 @@
     lockBtn.textContent = 'Lock vault';
     section.appendChild(lockBtn);
 
+    const createBtn = doc.createElement('button');
+    createBtn.type = 'button';
+    createBtn.id = 'csi-vault-create';
+    createBtn.textContent = 'Create vault';
+    section.appendChild(createBtn);
+
+    const recoveryDisplay = doc.createElement('p');
+    recoveryDisplay.id = 'csi-vault-recovery-display';
+    recoveryDisplay.className = 'hint';
+    recoveryDisplay.textContent = '';
+    section.appendChild(recoveryDisplay);
+
+    const confirmLabel = doc.createElement('label');
+    confirmLabel.textContent = 'Confirm recovery key';
+    const confirmInput = doc.createElement('input');
+    confirmInput.type = 'password';
+    confirmInput.id = 'csi-vault-recovery-confirm';
+    confirmInput.setAttribute('autocomplete', 'off');
+    confirmInput.setAttribute('data-csi-sensitive', '1');
+    confirmLabel.appendChild(confirmInput);
+    section.appendChild(confirmLabel);
+
+    const savedLabel = doc.createElement('label');
+    const savedInput = doc.createElement('input');
+    savedInput.type = 'checkbox';
+    savedInput.id = 'csi-vault-recovery-saved';
+    savedLabel.appendChild(savedInput);
+    const savedText = doc.createElement('span');
+    savedText.textContent = ' I saved the recovery key';
+    savedLabel.appendChild(savedText);
+    section.appendChild(savedLabel);
+
     const actions = doc.querySelector('.actions');
     if (actions && actions.parentNode) {
       actions.parentNode.insertBefore(section, actions);
@@ -1513,7 +1686,61 @@
           clearSensitiveInputs(section);
           if (doc.querySelectorAll) clearSensitiveInputs(doc);
           if (!resp || resp.ok !== true) {
-            statusEl.textContent = 'Vault: lock failed';
+            const lockedNow =
+              resp && resp.status && resp.status.unlocked === false;
+            if (!lockedNow) {
+              statusEl.textContent = 'Vault: lock failed';
+              return;
+            }
+          }
+          refreshPopupStatus(statusEl);
+        }
+      );
+    });
+    createBtn.addEventListener('click', function () {
+      const chrome = getChrome();
+      if (!chrome || !chrome.runtime || !chrome.runtime.sendMessage) return;
+      chrome.runtime.sendMessage(
+        { type: 'CSI_SYNC_VAULT', op: 'prepareSetup', payload: {} },
+        function (resp) {
+          void (chrome.runtime && chrome.runtime.lastError);
+          if (!resp || resp.ok !== true || !resp.setup) {
+            statusEl.textContent =
+              'Vault: setup failed' +
+              (resp && resp.error ? ' (' + String(resp.error) + ')' : '');
+            return;
+          }
+          recoveryDisplay.textContent = 'Recovery key: ' + resp.setup.recoveryDisplay;
+          statusEl.textContent = 'Vault: save the recovery key, then confirm it';
+        }
+      );
+    });
+
+    confirmInput.addEventListener('change', function () {
+      const chrome = getChrome();
+      if (!chrome || !chrome.runtime || !chrome.runtime.sendMessage) return;
+      const passphrase = passInput.value;
+      const recoveryConfirm = confirmInput.value;
+      const saved = savedInput.checked === true;
+      chrome.runtime.sendMessage(
+        {
+          type: 'CSI_SYNC_VAULT',
+          op: 'completeSetup',
+          payload: {
+            passphrase: passphrase,
+            recoveryConfirm: recoveryConfirm,
+            recoveryKeySavedConfirmed: saved
+          }
+        },
+        function (resp) {
+          void (chrome.runtime && chrome.runtime.lastError);
+          clearSensitiveInputs(section);
+          recoveryDisplay.textContent = '';
+          savedInput.checked = false;
+          if (!resp || resp.ok !== true) {
+            statusEl.textContent =
+              'Vault: setup failed' +
+              (resp && resp.error ? ' (' + String(resp.error) + ')' : '');
             return;
           }
           refreshPopupStatus(statusEl);
@@ -1563,6 +1790,8 @@
     changePassphrase: changePassphrase,
     rebindAccountId: rebindAccountId,
     rotateRecoveryKey: rotateRecoveryKey,
+    commitRecoveryRotation: commitRecoveryRotation,
+    rollbackRecoveryRotation: rollbackRecoveryRotation,
     getUnlockedSyncKeys: getUnlockedSyncKeys,
     getStoredWraps: getStoredWraps,
     touchUnlocked: touchUnlocked,

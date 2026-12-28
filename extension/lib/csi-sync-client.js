@@ -22,6 +22,8 @@
   const META_KEY = 'csi_sync_client_meta';
   const BEARER_SESSION_KEY = 'csi_sync_client_bearer';
   const LOCAL_VERSIONS_KEY = 'csi_sync_client_versions';
+  const LOCAL_BASES_KEY = 'csi_sync_client_bases';
+  const LOGOUT_TIMEOUT_MS = 4000;
   const DEFAULT_PAGE_LIMIT = 50;
   const RECORD_PAGE_LIMIT = 32;
   const MAX_CONFLICT_RETRIES = 3;
@@ -181,21 +183,135 @@
   async function clearMeta() {
     const local = storageArea('local');
     if (!local) return;
-    await storageRemove(local, [META_KEY, LOCAL_VERSIONS_KEY]);
+    await storageRemove(local, [META_KEY, LOCAL_VERSIONS_KEY, LOCAL_BASES_KEY]);
+  }
+
+  async function currentAccountId() {
+    const meta = await loadMeta();
+    return meta && meta.account_id ? meta.account_id : null;
+  }
+
+  async function loadAccountMap(key) {
+    const local = storageArea('local');
+    if (!local) return {};
+    const accountId = await currentAccountId();
+    if (!accountId) return {};
+    const got = await storageGet(local, [key]);
+    const root = got[key];
+    if (!root || typeof root !== 'object') return {};
+    const scoped = root[accountId];
+    return scoped && typeof scoped === 'object' ? scoped : {};
+  }
+
+  async function saveAccountMap(key, map) {
+    const local = storageArea('local');
+    if (!local) throw SyncClientError();
+    const accountId = await currentAccountId();
+    if (!accountId) throw SyncClientError('not_configured');
+    const got = await storageGet(local, [key]);
+    const root = got[key] && typeof got[key] === 'object' ? got[key] : {};
+    root[accountId] = map;
+    await storageSet(local, { [key]: root });
   }
 
   async function loadVersions() {
-    const local = storageArea('local');
-    if (!local) return {};
-    const got = await storageGet(local, [LOCAL_VERSIONS_KEY]);
-    const v = got[LOCAL_VERSIONS_KEY];
-    return v && typeof v === 'object' ? v : {};
+    return loadAccountMap(LOCAL_VERSIONS_KEY);
   }
 
   async function saveVersions(map) {
-    const local = storageArea('local');
-    if (!local) throw SyncClientError();
-    await storageSet(local, { [LOCAL_VERSIONS_KEY]: map });
+    await saveAccountMap(LOCAL_VERSIONS_KEY, map);
+  }
+
+  async function loadBases() {
+    return loadAccountMap(LOCAL_BASES_KEY);
+  }
+
+  async function saveBases(map) {
+    await saveAccountMap(LOCAL_BASES_KEY, map);
+  }
+
+  function payloadCanonical(value) {
+    if (value === null) return 'null';
+    const t = typeof value;
+    if (t === 'boolean') return value ? 'true' : 'false';
+    if (t === 'string') return JSON.stringify(value);
+    if (t === 'number') {
+      if (!Number.isFinite(value)) throw SyncClientError('conflict');
+      return JSON.stringify(value);
+    }
+    if (Array.isArray(value)) {
+      return '[' + value.map(payloadCanonical).join(',') + ']';
+    }
+    if (value && typeof value === 'object') {
+      const keys = Object.keys(value).sort();
+      return (
+        '{' +
+        keys
+          .map(function (k) {
+            return JSON.stringify(k) + ':' + payloadCanonical(value[k]);
+          })
+          .join(',') +
+        '}'
+      );
+    }
+    throw SyncClientError('conflict');
+  }
+
+  function payloadsEqual(a, b) {
+    return payloadCanonical(a) === payloadCanonical(b);
+  }
+
+  function isPlainPayload(value) {
+    return !!(value && typeof value === 'object' && !Array.isArray(value));
+  }
+
+  /**
+   * Three-way merge when a base snapshot exists. Without a base, differing
+   * payloads surface a conflict instead of letting stale local fields win.
+   */
+  function mergePayloads(base, localPayload, remotePayload) {
+    if (payloadsEqual(localPayload, remotePayload)) {
+      return { payload: localPayload, merged: false };
+    }
+    if (base === undefined) throw SyncClientError('conflict');
+    if (payloadsEqual(localPayload, base)) {
+      return { payload: remotePayload, merged: true };
+    }
+    if (payloadsEqual(remotePayload, base)) {
+      return { payload: localPayload, merged: true };
+    }
+    if (!isPlainPayload(base) || !isPlainPayload(localPayload) || !isPlainPayload(remotePayload)) {
+      throw SyncClientError('conflict');
+    }
+    const keys = {};
+    Object.keys(base).forEach(function (k) {
+      keys[k] = 1;
+    });
+    Object.keys(localPayload).forEach(function (k) {
+      keys[k] = 1;
+    });
+    Object.keys(remotePayload).forEach(function (k) {
+      keys[k] = 1;
+    });
+    const out = {};
+    const names = Object.keys(keys);
+    for (let i = 0; i < names.length; i++) {
+      const k = names[i];
+      const b = Object.prototype.hasOwnProperty.call(base, k) ? base[k] : undefined;
+      const l = Object.prototype.hasOwnProperty.call(localPayload, k) ? localPayload[k] : undefined;
+      const r = Object.prototype.hasOwnProperty.call(remotePayload, k) ? remotePayload[k] : undefined;
+      if (l === undefined && r === undefined) continue;
+      if (payloadsEqual(l, r)) {
+        out[k] = l;
+      } else if (payloadsEqual(l, b)) {
+        out[k] = r;
+      } else if (payloadsEqual(r, b)) {
+        out[k] = l;
+      } else {
+        throw SyncClientError('conflict');
+      }
+    }
+    return { payload: out, merged: true };
   }
 
   /**
@@ -209,7 +325,7 @@
   }
 
   function bearerExpired(row) {
-    if (!row || row.expires_at == null || row.expires_at === '') return false;
+    if (!row || row.expires_at == null || row.expires_at === '') return true;
     const t = Date.parse(row.expires_at);
     if (!Number.isFinite(t)) return true;
     return Date.now() >= t;
@@ -286,11 +402,25 @@
     let attempt = 0;
     while (attempt < 3) {
       attempt += 1;
-      const res = await fetchFn(apiBase() + path, {
-        method: method,
-        headers: headers,
-        body: opts.body != null ? JSON.stringify(opts.body) : undefined
-      });
+      const controller =
+        opts.timeoutMs && typeof AbortController === 'function' ? new AbortController() : null;
+      let timer = null;
+      if (controller) {
+        timer = setTimeout(function () {
+          controller.abort();
+        }, opts.timeoutMs);
+      }
+      let res;
+      try {
+        res = await fetchFn(apiBase() + path, {
+          method: method,
+          headers: headers,
+          body: opts.body != null ? JSON.stringify(opts.body) : undefined,
+          signal: controller ? controller.signal : undefined
+        });
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
       let body = null;
       const text = await res.text();
       if (text) {
@@ -374,6 +504,58 @@
     });
   }
 
+  async function assertLoginGeneration(startedGen, allowLocked) {
+    const gen = await vaultLockGeneration();
+    if (startedGen != null && gen !== startedGen) {
+      throw SyncClientError('locked');
+    }
+    if (!allowLocked) await requireVaultUnlocked();
+  }
+
+  async function localUmkMatchesRemote(remoteWraps, opts) {
+    const stored = await vault.getStoredWraps();
+    const localPass = (stored.umkWraps || []).filter(function (w) {
+      return w.wrap_kind === 'passphrase';
+    })[0];
+    const remotePass = (remoteWraps || []).filter(function (w) {
+      return w.wrap_kind === 'passphrase';
+    })[0];
+    if (!localPass || !remotePass || !opts.passphrase) return false;
+    let localRaw = null;
+    let remoteRaw = null;
+    try {
+      const localRow = Object.assign({}, localPass, {
+        nonce: typeof localPass.nonce === 'string' ? base64UrlToBytes(localPass.nonce) : localPass.nonce,
+        wrapped_umk:
+          typeof localPass.wrapped_umk === 'string'
+            ? base64UrlToBytes(localPass.wrapped_umk)
+            : localPass.wrapped_umk
+      });
+      localRaw = await sc.unwrapUmkRawWithPassphrase(localRow, opts.passphrase);
+      remoteRaw = await sc.unwrapUmkRawWithPassphrase(remotePass, opts.passphrase);
+      if (!localRaw || !remoteRaw || localRaw.length !== remoteRaw.length) return false;
+      let diff = 0;
+      for (let i = 0; i < localRaw.length; i++) diff |= localRaw[i] ^ remoteRaw[i];
+      return diff === 0;
+    } catch (e) {
+      return false;
+    } finally {
+      if (localRaw && localRaw.fill) localRaw.fill(0);
+      if (remoteRaw && remoteRaw.fill) remoteRaw.fill(0);
+    }
+  }
+
+  async function ensureVaultMatchesAccount(accountId, opts, bearer) {
+    const snap = await vault.status();
+    if (snap && snap.accountId === accountId) return;
+    if (!opts.passphrase) throw SyncClientError('passphrase_required');
+    const remoteWraps = await downloadKeyWrapsWithBearer(bearer);
+    if (remoteWraps.length && !(await localUmkMatchesRemote(remoteWraps, opts))) {
+      throw SyncClientError('account_mismatch');
+    }
+    await rebindVaultToAccount(accountId, opts);
+  }
+
   /**
    * Opt-in enable: register auth subject + proof, store metadata, login.
    * recoveryKey is required to derive auth_proof (never sent raw).
@@ -389,15 +571,19 @@
     const authSubject =
       typeof opts.authSubject === 'string' && opts.authSubject.length === 32
         ? opts.authSubject
-        : existing.auth_subject || (await deriveSubjectFromRecovery(recoveryKey));
+        : existing.pending_auth_subject ||
+          existing.auth_subject ||
+          (await deriveSubjectFromRecovery(recoveryKey));
     const authProof = await deriveProofB64(recoveryKey);
 
-    // Persist the subject before the register request so a dropped response
-    // can be retried with the same subject.
+    // Keep the active subject until registration and login succeed. The retry
+    // subject is stored separately so a rejected register cannot replace it.
     await saveMeta({
       account_id: existing.account_id || null,
-      auth_subject: authSubject,
-      enabled_at: existing.enabled_at || Date.now()
+      auth_subject: existing.auth_subject || null,
+      pending_auth_subject: authSubject,
+      enabled_at: existing.enabled_at || Date.now(),
+      record_ids: existing.record_ids || null
     });
 
     const reg = await apiRequest('POST', '/api/sync/auth/register', {
@@ -424,7 +610,8 @@
     await saveMeta({
       account_id: accountId,
       auth_subject: authSubject,
-      enabled_at: existing.enabled_at || Date.now()
+      enabled_at: existing.enabled_at || Date.now(),
+      record_ids: existing.record_ids || null
     });
     await rebindVaultToAccount(accountId, opts);
     await assertStillUnlocked(startedGen);
@@ -453,12 +640,13 @@
     }
     const bootstrapping = !vaultSnap || vaultSnap.configured !== true;
     if (!bootstrapping) await requireVaultUnlocked();
-    const startedGen = bootstrapping ? null : await vaultLockGeneration();
+    const startedGen = await vaultLockGeneration();
     const meta = (await loadMeta()) || {};
     if (!opts.recoveryKey) throw SyncClientError('recovery_required');
     const authSubject =
       opts.authSubject ||
       meta.auth_subject ||
+      meta.pending_auth_subject ||
       (await deriveSubjectFromRecovery(opts.recoveryKey));
     if (!authSubject) throw SyncClientError('auth_subject_required');
     const authProof = await deriveProofB64(opts.recoveryKey);
@@ -470,23 +658,18 @@
       throw SyncClientError(loginRes.status === 401 ? 'unauthorized' : 'login_failed');
     }
     const accountId = loginRes.body.account_id;
-    if (!bootstrapping) await assertStillUnlocked(startedGen);
-    await clearBearer();
-    await saveMeta({
-      account_id: accountId,
-      auth_subject: authSubject,
-      enabled_at: meta.enabled_at || Date.now()
-    });
-    await saveBearer({
+    await assertLoginGeneration(startedGen, bootstrapping);
+    const pendingBearer = {
       token: loginRes.body.token,
       account_id: accountId,
       session_id: loginRes.body.session_id || null,
       expires_at: loginRes.body.expires_at || null
-    });
+    };
     if (bootstrapping) {
       try {
-        const umkWraps = await downloadKeyWrapsAllowingLockedVault();
-        const dekWraps = await downloadDekWrapsAllowingLockedVault();
+        const umkWraps = await downloadKeyWrapsWithBearer(pendingBearer);
+        const dekWraps = await downloadDekWrapsWithBearer(pendingBearer);
+        await assertLoginGeneration(startedGen, true);
         await vault.restoreFromWraps({
           accountId: accountId,
           umkWraps: umkWraps,
@@ -494,16 +677,34 @@
           passphrase: opts.passphrase,
           recoveryKey: opts.vaultRecoveryKey || opts.recoveryKey
         });
+        await assertLoginGeneration(startedGen, false);
       } catch (e) {
-        await clearSessionBearer();
-        throw e && e.name === 'SyncClientError' ? e : SyncClientError('login_failed');
+        try {
+          await apiRequest('POST', '/api/sync/auth/logout', {
+            bearer: pendingBearer.token,
+            body: {},
+            timeoutMs: LOGOUT_TIMEOUT_MS
+          });
+        } catch (revokeErr) {
+          /* best-effort */
+        }
+        throw e && (e.name === 'SyncClientError' || e.name === 'SyncVaultError')
+          ? SyncClientError(e.message === 'locked' ? 'locked' : 'login_failed')
+          : SyncClientError('login_failed');
       }
-    } else if (opts.passphrase) {
-      await rebindVaultToAccount(accountId, opts);
-      await assertStillUnlocked(startedGen);
     } else {
+      await ensureVaultMatchesAccount(accountId, opts, pendingBearer);
       await assertStillUnlocked(startedGen);
     }
+    await clearBearer();
+    await saveMeta({
+      account_id: accountId,
+      auth_subject: authSubject,
+      enabled_at: meta.enabled_at || Date.now(),
+      record_ids: meta.record_ids || null
+    });
+    await saveBearer(pendingBearer);
+    await assertStillUnlocked(startedGen);
     return {
       accountId: accountId,
       authSubject: authSubject,
@@ -531,19 +732,20 @@
   /** Drop the RAM/session bearer on Lock / Logout / Delete. Never touches local. */
   async function clearSessionBearer() {
     const session = await loadBearer();
+    await clearBearer();
+    const left = await loadBearer();
+    if (left && left.token) throw SyncClientError('session_unavailable');
     if (session && session.token) {
       try {
         await apiRequest('POST', '/api/sync/auth/logout', {
           bearer: session.token,
-          body: {}
+          body: {},
+          timeoutMs: LOGOUT_TIMEOUT_MS
         });
       } catch (e) {
-        // Best-effort server revoke before the local bearer is dropped.
+        // Local bearer is already gone. Server revoke is best-effort.
       }
     }
-    await clearBearer();
-    const left = await loadBearer();
-    if (left && left.token) throw SyncClientError('session_unavailable');
     return { ok: true };
   }
 
@@ -559,27 +761,86 @@
     if (!opts.currentRecoveryKey || !opts.newRecoveryKey) {
       throw SyncClientError('recovery_required');
     }
+    if (!opts.passphrase) throw SyncClientError('passphrase_required');
+    const vaultRecovery = opts.vaultRecoveryKey || opts.currentRecoveryKey;
     const currentProof = await deriveProofB64(opts.currentRecoveryKey);
     const newProof = await deriveProofB64(opts.newRecoveryKey);
+    const remoteRows = await downloadRecords();
+    const keys = await vault.getUnlockedSyncKeys();
+    const plainRows = [];
+    for (let i = 0; i < remoteRows.length; i++) {
+      plainRows.push(normalizeRecordRow(remoteRows[i]));
+    }
     const rotated = await vault.rotateRecoveryKey({
-      currentRecoveryKey: opts.currentRecoveryKey,
-      newRecoveryKey: opts.newRecoveryKey
+      currentRecoveryKey: vaultRecovery,
+      newRecoveryKey: opts.newRecoveryKey,
+      passphrase: opts.passphrase,
+      records: plainRows
     });
-    await uploadKeyWraps([rotated.current]);
-    const res = await apiRequest('POST', '/api/sync/auth/rotate', {
-      bearer: session.token,
-      body: {
-        auth_subject: meta.auth_subject,
-        auth_proof: currentProof,
-        new_auth_proof: newProof
+    const uploadedNewRecords = [];
+    try {
+      await uploadKeyWraps(rotated.umkWraps || [rotated.current]);
+      await uploadDekWraps(rotated.dekWraps || []);
+      const newRecords = rotated.records || [];
+      for (let i = 0; i < newRecords.length; i++) {
+        const row = newRecords[i];
+        const put = await putRecordOnce(session, {
+          record_id: row.record_id,
+          dek_slot: row.dek_slot,
+          key_version: row.key_version,
+          format_version: row.format_version,
+          record_version: row.record_version,
+          expected_record_version: row.record_version - 1,
+          nonce: row.nonce,
+          ciphertext: row.ciphertext
+        });
+        if (!put.ok) throw SyncClientError('rotate_failed');
+        uploadedNewRecords.push(row);
       }
-    });
-    if (!res.ok) throw SyncClientError(res.status === 401 ? 'unauthorized' : 'rotate_failed');
+      const res = await apiRequest('POST', '/api/sync/auth/rotate', {
+        bearer: session.token,
+        body: {
+          auth_subject: meta.auth_subject,
+          auth_proof: currentProof,
+          new_auth_proof: newProof
+        }
+      });
+      if (!res.ok) throw SyncClientError(res.status === 401 ? 'unauthorized' : 'rotate_failed');
+    } catch (e) {
+      for (let i = 0; i < uploadedNewRecords.length; i++) {
+        const newer = uploadedNewRecords[i];
+        const older = plainRows.filter(function (row) {
+          return row.record_id === newer.record_id;
+        })[0];
+        if (!older) continue;
+        try {
+          await putRecordOnce(session, {
+            record_id: older.record_id,
+            dek_slot: older.dek_slot,
+            key_version: older.key_version,
+            format_version: older.format_version,
+            record_version: newer.record_version + 1,
+            expected_record_version: newer.record_version,
+            nonce: older.nonce,
+            ciphertext: older.ciphertext
+          });
+        } catch (restoreErr) {
+          /* best-effort restore of the pre-rotation ciphertext */
+        }
+      }
+      await vault.rollbackRecoveryRotation();
+      throw e;
+    }
+    await vault.commitRecoveryRotation({ passphrase: opts.passphrase });
     const previous = rotated.previous || [];
     for (let i = 0; i < previous.length; i++) {
       await deleteRemoteKeyWrap(session, previous[i]);
     }
-    return { ok: true };
+    const previousDeks = rotated.previousDekWraps || [];
+    for (let i = 0; i < previousDeks.length; i++) {
+      await deleteRemoteDekWrap(session, previousDeks[i]);
+    }
+    return { ok: true, authSubject: meta.auth_subject };
   }
 
   async function deleteRemoteKeyWrap(session, wrap) {
@@ -617,29 +878,42 @@
     if (!meta || stored.accountId !== meta.account_id) {
       throw SyncClientError('not_configured');
     }
+    const remoteKeysBefore = await downloadKeyWraps();
+    let localUmkVersion = 0;
+    for (let i = 0; i < stored.umkWraps.length; i++) {
+      if (stored.umkWraps[i].key_version > localUmkVersion) {
+        localUmkVersion = stored.umkWraps[i].key_version;
+      }
+    }
+    for (let i = 0; i < remoteKeysBefore.length; i++) {
+      if (remoteKeysBefore[i].key_version > localUmkVersion) {
+        throw SyncClientError('conflict');
+      }
+    }
     await uploadKeyWraps(stored.umkWraps);
     await uploadDekWraps(stored.dekWraps);
     const remoteKeys = await downloadKeyWraps();
-    const keepKey = {};
-    for (let i = 0; i < stored.umkWraps.length; i++) {
-      keepKey[stored.umkWraps[i].wrap_id + ':' + stored.umkWraps[i].key_version] = 1;
-    }
     for (let i = 0; i < remoteKeys.length; i++) {
       const row = remoteKeys[i];
-      if (!keepKey[row.wrap_id + ':' + row.key_version]) {
+      // Only retire wraps from an older generation. A newer remote wrap stays.
+      if (row.key_version < localUmkVersion) {
         await deleteRemoteKeyWrap(session, row);
       }
     }
-    const remoteDeks = await downloadDekWraps();
-    const keepDek = {};
+    let localDekUmk = 0;
+    let localDekVersion = 0;
     for (let i = 0; i < stored.dekWraps.length; i++) {
       const w = stored.dekWraps[i];
-      keepDek[w.dek_slot + ':' + w.umk_key_version + ':' + w.dek_key_version] = 1;
+      if (w.umk_key_version > localDekUmk) localDekUmk = w.umk_key_version;
+      if (w.dek_key_version > localDekVersion) localDekVersion = w.dek_key_version;
     }
+    const remoteDeks = await downloadDekWraps();
     for (let i = 0; i < remoteDeks.length; i++) {
       const row = remoteDeks[i];
-      const key = row.dek_slot + ':' + row.umk_key_version + ':' + row.dek_key_version;
-      if (!keepDek[key]) await deleteRemoteDekWrap(session, row);
+      const older =
+        row.umk_key_version < localDekUmk ||
+        (row.umk_key_version === localDekUmk && row.dek_key_version < localDekVersion);
+      if (older) await deleteRemoteDekWrap(session, row);
     }
     return { ok: true };
   }
@@ -787,6 +1061,9 @@
         const saved = await loadVersions();
         saved[opts.recordId] = recordVersion;
         await saveVersions(saved);
+        const bases = await loadBases();
+        bases[opts.recordId] = payload;
+        await saveBases(bases);
         return {
           ok: true,
           record: res.body && res.body.record,
@@ -806,21 +1083,10 @@
         slotToRecordType: slotToRecordType
       });
       const remotePayload = decrypted.payload;
-      if (sc.canonicalJson(localPayload) === sc.canonicalJson(remotePayload)) {
-        payload = localPayload;
-      } else if (
-        localPayload &&
-        remotePayload &&
-        typeof localPayload === 'object' &&
-        typeof remotePayload === 'object' &&
-        !Array.isArray(localPayload) &&
-        !Array.isArray(remotePayload)
-      ) {
-        payload = Object.assign({}, remotePayload, localPayload);
-        merged = true;
-      } else {
-        throw SyncClientError('conflict');
-      }
+      const bases = await loadBases();
+      const decision = mergePayloads(bases[opts.recordId], localPayload, remotePayload);
+      payload = decision.payload;
+      merged = decision.merged;
       recordType = opts.recordType || decrypted.record_type;
       schemaVersion =
         opts.schemaVersion != null ? opts.schemaVersion : decrypted.schema_version;
@@ -853,7 +1119,7 @@
     for (;;) {
       const q =
         '/api/sync/records?limit=' +
-        DEFAULT_PAGE_LIMIT +
+        RECORD_PAGE_LIMIT +
         (cursor ? '&cursor=' + encodeURIComponent(cursor) : '');
       const res = await apiRequest('GET', q, { bearer: session.token });
       if (!res.ok || !res.body || !Array.isArray(res.body.records)) {
@@ -932,15 +1198,13 @@
     return rows.map(normalizeDekWrapRow);
   }
 
-  async function downloadKeyWrapsAllowingLockedVault() {
-    const session = await loadBearer();
+  async function downloadKeyWrapsWithBearer(session) {
     if (!session || !session.token) throw SyncClientError('not_logged_in');
     const rows = await listAllPages('/api/sync/key-wraps', 'wraps', DEFAULT_PAGE_LIMIT, session);
     return rows.map(normalizeKeyWrapRow);
   }
 
-  async function downloadDekWrapsAllowingLockedVault() {
-    const session = await loadBearer();
+  async function downloadDekWrapsWithBearer(session) {
     if (!session || !session.token) throw SyncClientError('not_logged_in');
     const rows = await listAllPages('/api/sync/dek-wraps', 'wraps', DEFAULT_PAGE_LIMIT, session);
     return rows.map(normalizeDekWrapRow);
@@ -953,6 +1217,8 @@
   async function downloadAndDecryptRecords(opts) {
     assertEnabled();
     opts = opts || {};
+    const startedGen = await vaultLockGeneration();
+    await requireVaultUnlocked();
     let deks = opts.deks || {};
     let slotToRecordType = opts.slotToRecordType || {};
     if (!opts.deks) {
@@ -961,7 +1227,9 @@
       if (!opts.slotToRecordType) slotToRecordType = keys.slotToRecordType;
     }
     const rows = await downloadRecords();
+    await assertStillUnlocked(startedGen);
     const versions = await loadVersions();
+    const bases = await loadBases();
     const decrypted = [];
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i];
@@ -970,7 +1238,6 @@
       const envelope = await sc.decryptRecord(normalizeRecordRow(row), dek, {
         slotToRecordType: slotToRecordType
       });
-      versions[row.record_id] = row.record_version;
       decrypted.push({
         record_id: row.record_id,
         dek_slot: row.dek_slot,
@@ -980,9 +1247,127 @@
         schema_version: envelope.schema_version,
         payload: envelope.payload
       });
+      versions[row.record_id] = row.record_version;
+      bases[row.record_id] = envelope.payload;
+    }
+    await assertStillUnlocked(startedGen);
+    if (opts.persistVersions !== false) {
+      await saveVersions(versions);
+      await saveBases(bases);
+    }
+    return decrypted;
+  }
+
+  const SYNC_STORES = [
+    { recordType: 'taste_profile', slot: 0, key: 'csi_taste_profile' },
+    { recordType: 'taste_map', slot: 1, key: 'csi_taste_map' },
+    { recordType: 'listing_filters', slot: 2, key: 'csi_listing_filters' },
+    { recordType: 'compare', slot: 3, key: 'csi_compare' },
+    { recordType: 'saved_watch', slot: 4, key: 'csi_saved_watch' }
+  ];
+
+  async function readLocalStore(key) {
+    const local = storageArea('local');
+    if (!local) return null;
+    const got = await storageGet(local, [key]);
+    return Object.prototype.hasOwnProperty.call(got, key) ? got[key] : null;
+  }
+
+  async function writeLocalStore(key, value) {
+    const local = storageArea('local');
+    if (!local) throw SyncClientError();
+    const payload = {};
+    payload[key] = value;
+    await storageSet(local, payload);
+  }
+
+  function randomRecordId() {
+    const c = global.crypto;
+    if (!c || typeof c.getRandomValues !== 'function') throw SyncClientError();
+    const b = new Uint8Array(16);
+    c.getRandomValues(b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let out = '';
+    for (let i = 0; i < b.length; i++) {
+      out += byteToHex(b[i]);
+      if (i === 3 || i === 5 || i === 7 || i === 9) out += '-';
+    }
+    return out;
+  }
+
+  /**
+   * Upload local stores, apply remote records, and only then advance versions.
+   */
+  async function syncNow() {
+    assertEnabled();
+    await syncLocalWraps();
+    const keys = await vault.getUnlockedSyncKeys();
+    const meta = (await loadMeta()) || {};
+    const recordIds = meta.record_ids && typeof meta.record_ids === 'object' ? meta.record_ids : {};
+    const remote = await downloadAndDecryptRecords({ persistVersions: false });
+    const remoteByType = {};
+    for (let i = 0; i < remote.length; i++) {
+      remoteByType[remote[i].record_type] = remote[i];
+      recordIds[remote[i].record_type] = remote[i].record_id;
+    }
+    const versions = await loadVersions();
+    const bases = await loadBases();
+    for (let i = 0; i < SYNC_STORES.length; i++) {
+      const store = SYNC_STORES[i];
+      const localValue = await readLocalStore(store.key);
+      const remoteRow = remoteByType[store.recordType];
+      if (!remoteRow && localValue == null) continue;
+      if (!remoteRow && localValue != null) {
+        const recordId = recordIds[store.recordType] || randomRecordId();
+        recordIds[store.recordType] = recordId;
+        const uploaded = await uploadRecordWithConflictMerge({
+          recordId: recordId,
+          dekSlot: store.slot,
+          recordType: store.recordType,
+          schemaVersion: 1,
+          payload: localValue,
+          expectedRecordVersion: 0
+        });
+        versions[recordId] = uploaded.recordVersion;
+        bases[recordId] = localValue;
+        continue;
+      }
+      if (remoteRow && localValue == null) {
+        await writeLocalStore(store.key, remoteRow.payload);
+        versions[remoteRow.record_id] = remoteRow.record_version;
+        bases[remoteRow.record_id] = remoteRow.payload;
+        continue;
+      }
+      if (payloadsEqual(localValue, remoteRow.payload)) {
+        versions[remoteRow.record_id] = remoteRow.record_version;
+        bases[remoteRow.record_id] = remoteRow.payload;
+        continue;
+      }
+      const base = bases[remoteRow.record_id];
+      let nextPayload;
+      try {
+        nextPayload = mergePayloads(base, localValue, remoteRow.payload).payload;
+      } catch (e) {
+        throw SyncClientError('conflict');
+      }
+      await writeLocalStore(store.key, nextPayload);
+      const uploaded = await uploadRecordWithConflictMerge({
+        recordId: remoteRow.record_id,
+        dekSlot: store.slot,
+        recordType: store.recordType,
+        schemaVersion: remoteRow.schema_version || 1,
+        payload: nextPayload,
+        expectedRecordVersion: remoteRow.record_version
+      });
+      versions[remoteRow.record_id] = uploaded.recordVersion;
+      bases[remoteRow.record_id] = nextPayload;
     }
     await saveVersions(versions);
-    return decrypted;
+    await saveBases(bases);
+    meta.record_ids = recordIds;
+    await saveMeta(meta);
+    return { ok: true, records: remote.length };
   }
 
   /**
@@ -1111,6 +1496,9 @@
       if (op === 'syncLocalWraps') {
         return { ok: true, result: await syncLocalWraps() };
       }
+      if (op === 'syncNow') {
+        return { ok: true, result: await syncNow() };
+      }
       if (op === 'uploadRecord') {
         const safe = Object.assign({}, payload);
         delete safe.dek;
@@ -1163,6 +1551,7 @@
         passphrase_required: 1,
         deleted_conflict: 1,
         locked: 1,
+        account_mismatch: 1,
         unknown_op: 1,
         session_unavailable: 1,
         fetch_unavailable: 1
@@ -1271,6 +1660,7 @@
             return;
           }
           const s = resp.status;
+          if (s.authSubject && !subjectInput.value) subjectInput.value = s.authSubject;
           if (!s.configured) statusEl.textContent = 'Sync: not configured';
           else if (s.loggedIn) statusEl.textContent = 'Sync: logged in';
           else statusEl.textContent = 'Sync: logged out';
@@ -1340,9 +1730,7 @@
     });
 
     syncBtn.addEventListener('click', function () {
-      sendOp('syncLocalWraps', {}, function () {
-        sendOp('downloadAndDecryptRecords', {});
-      });
+      sendOp('syncNow');
     });
 
     logoutBtn.addEventListener('click', function () {
@@ -1376,6 +1764,7 @@
     uploadKeyWraps: uploadKeyWraps,
     uploadDekWraps: uploadDekWraps,
     syncLocalWraps: syncLocalWraps,
+    syncNow: syncNow,
     uploadRecordWithConflictMerge: uploadRecordWithConflictMerge,
     downloadKeyWraps: downloadKeyWraps,
     downloadDekWraps: downloadDekWraps,

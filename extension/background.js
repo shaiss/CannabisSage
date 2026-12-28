@@ -714,12 +714,19 @@ chrome.runtime.onMessage.addListener(
               /* session storage may be unavailable */
             }
             let left = null;
+            let bearerReadOk = false;
             try {
               left = await chrome.storage.session.get('csi_sync_client_bearer');
+              bearerReadOk = !!left;
             } catch (readErr) {
-              left = null;
+              bearerReadOk = false;
             }
-            if (left && left.csi_sync_client_bearer && left.csi_sync_client_bearer.token) {
+            // A failed read does not prove the bearer is gone. Keep the
+            // locked vault status, and do not report lock success.
+            if (
+              !bearerReadOk ||
+              (left.csi_sync_client_bearer && left.csi_sync_client_bearer.token)
+            ) {
               sendResponse({
                 ok: false,
                 error: 'session_unavailable',

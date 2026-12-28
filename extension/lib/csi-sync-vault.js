@@ -982,10 +982,17 @@
           return w.wrap_kind === 'recovery';
         });
       if (!recWraps.length) throw SyncVaultError();
+      const passWraps = (stored.umk_wraps || [])
+        .map(deserializeUmkWrap)
+        .filter(function (w) {
+          return w.wrap_kind === 'passphrase';
+        });
+      if (!passWraps.length) throw SyncVaultError();
 
       let newRecoveryBytes = null;
       try {
         await sc.unwrapUmkWithRecovery(recWraps[0], opts.currentRecoveryKey);
+        await sc.unwrapUmkWithPassphrase(passWraps[0], opts.passphrase);
         if (typeof opts.newRecoveryKey === 'string') {
           newRecoveryBytes = await sc.decodeRecoveryKey(opts.newRecoveryKey);
         } else {
@@ -1085,6 +1092,16 @@
       if (!local) return { ok: true };
       await storageRemove(local, 'csi_sync_vault_pending_rotation');
       return { ok: true };
+    });
+  }
+
+  function hasPendingRotation() {
+    return enqueueOp(async function () {
+      const local = storageArea('local');
+      if (!local) return false;
+      const got = await storageGet(local, 'csi_sync_vault_pending_rotation');
+      const pending = got.csi_sync_vault_pending_rotation;
+      return !!(pending && pending.account_id);
     });
   }
 
@@ -1792,6 +1809,7 @@
     rotateRecoveryKey: rotateRecoveryKey,
     commitRecoveryRotation: commitRecoveryRotation,
     rollbackRecoveryRotation: rollbackRecoveryRotation,
+    hasPendingRotation: hasPendingRotation,
     getUnlockedSyncKeys: getUnlockedSyncKeys,
     getStoredWraps: getStoredWraps,
     touchUnlocked: touchUnlocked,

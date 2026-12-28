@@ -912,6 +912,168 @@ async function main() {
     assert(st.configured && st.unlocked, 'fresh device vault restored and unlocked');
   }
 
+  // -----------------------------------------------------------------------
+  // Field add/remove merges, rotation passphrase check, rollback, lost rotate
+  // -----------------------------------------------------------------------
+  {
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const prepared = await vault.prepareSetup();
+    await vault.completeSetup({
+      passphrase: PASSPHRASE,
+      recoveryKeySavedConfirmed: true,
+      recoveryConfirm: prepared.recoveryDisplay
+    });
+    const recovery = await sc.generateRecoveryKey();
+    const reg = await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: prepared.recoveryDisplay,
+      passphrase: PASSPHRASE,
+      authSubject: 'ffffffffffffffffffffffffffffffff'
+    });
+    const meta = vault._testOnly.getMeta();
+    await client.uploadKeyWraps(meta.umk_wraps);
+    await client.uploadDekWraps(meta.dek_wraps);
+    const slotMap = meta.slot_to_record_type;
+    const dek = vault._testOnly.getRing().getDek(0);
+    const accountId = reg.accountId;
+
+    const addId = webcrypto.randomUUID();
+    await client.uploadRecordWithConflictMerge({
+      dek,
+      accountId,
+      recordId: addId,
+      dekSlot: 0,
+      keyVersion: 1,
+      expectedRecordVersion: 0,
+      recordType: 'taste_profile',
+      schemaVersion: 2,
+      payload: { goals: ['relax'], note: 'base' },
+      slotToRecordType: slotMap
+    });
+    const addRow = api.state.records.get(accountId).get(addId);
+    const remoteAdd = await sc.encryptRecord({
+      dek,
+      accountId,
+      recordId: addId,
+      dekSlot: 0,
+      keyVersion: 1,
+      recordVersion: 2,
+      recordType: 'taste_profile',
+      schemaVersion: 2,
+      payload: { goals: ['relax'], note: 'remote' }
+    });
+    addRow.record_version = 2;
+    addRow.nonce = b64url(remoteAdd.nonce);
+    addRow.ciphertext = b64url(remoteAdd.ciphertext);
+    const addMerge = await client.uploadRecordWithConflictMerge({
+      dek,
+      accountId,
+      recordId: addId,
+      dekSlot: 0,
+      keyVersion: 1,
+      expectedRecordVersion: 1,
+      recordType: 'taste_profile',
+      schemaVersion: 2,
+      payload: { goals: ['relax'], note: 'base', extra: 'local' },
+      slotToRecordType: slotMap
+    });
+    assert(addMerge.ok && addMerge.payload.extra === 'local' && addMerge.payload.note === 'remote', 'added field merges with remote edit');
+
+    const newRecovery = await sc.generateRecoveryKey();
+    await assertRejects(async () => {
+      await client.rotateAuthProof({
+        currentRecoveryKey: recovery.display,
+        vaultRecoveryKey: prepared.recoveryDisplay,
+        newRecoveryKey: newRecovery.display,
+        passphrase: 'wrong horse battery staple!!'
+      });
+    }, 'rotation rejects an unverified passphrase');
+    const still = await vault.unlockWithPassphrase(PASSPHRASE);
+    assert(still.unlocked, 'wrong rotation passphrase leaves the vault passphrase unchanged');
+
+    const recordId = webcrypto.randomUUID();
+    await client.uploadRecordWithConflictMerge({
+      dek,
+      accountId,
+      recordId,
+      dekSlot: 0,
+      keyVersion: 1,
+      expectedRecordVersion: 0,
+      recordType: 'taste_profile',
+      schemaVersion: 2,
+      payload: { goals: ['keep'] },
+      slotToRecordType: slotMap
+    });
+
+    const realFetch = api.fetchFn;
+    let failRotate = true;
+    client._testOnly.setFetch(async (url, init) => {
+      const path = new URL(url).pathname;
+      if (failRotate && path === '/api/sync/auth/rotate') {
+        return {
+          ok: false,
+          status: 500,
+          async text() {
+            return JSON.stringify({ error: 'server' });
+          }
+        };
+      }
+      return realFetch(url, init);
+    });
+    await assertRejects(async () => {
+      await client.rotateAuthProof({
+        currentRecoveryKey: recovery.display,
+        vaultRecoveryKey: prepared.recoveryDisplay,
+        newRecoveryKey: newRecovery.display,
+        passphrase: PASSPHRASE
+      });
+    }, 'failed rotation throws');
+    failRotate = false;
+    const wrapsAfterFail = await client.downloadKeyWraps();
+    const localVersion = vault._testOnly.getMeta().umk_key_version;
+    assert(
+      wrapsAfterFail.every((w) => w.key_version <= localVersion),
+      'failed rotation deletes the uncommitted wraps'
+    );
+    const decryptedAfterFail = await client.downloadAndDecryptRecords();
+    assert(
+      decryptedAfterFail.some((r) => r.record_id === recordId && r.payload.goals[0] === 'keep'),
+      'failed rotation leaves records decryptable'
+    );
+    const synced = await client.syncLocalWraps();
+    assert(synced.ok, 'sync is not blocked after a failed rotation');
+
+    let dropRotate = true;
+    client._testOnly.setFetch(async (url, init) => {
+      const path = new URL(url).pathname;
+      const res = await realFetch(url, init);
+      if (dropRotate && path === '/api/sync/auth/rotate' && res.ok) {
+        dropRotate = false;
+        throw new Error('rotate response lost');
+      }
+      return res;
+    });
+    const rotated = await client.rotateAuthProof({
+      currentRecoveryKey: recovery.display,
+      vaultRecoveryKey: prepared.recoveryDisplay,
+      newRecoveryKey: newRecovery.display,
+      passphrase: PASSPHRASE
+    });
+    assert(rotated.ok, 'lost rotate response still commits when the server accepted it');
+    const after = await client.downloadAndDecryptRecords();
+    assert(
+      after.some((r) => r.record_id === recordId && r.payload.goals[0] === 'keep'),
+      'committed rotation keeps records decryptable'
+    );
+    await vault.lock();
+    const unlockedNew = await vault.unlockWithRecovery(newRecovery.display);
+    assert(unlockedNew.unlocked, 'vault still unlocks after committed rotation');
+  }
+
   console.log(`smoke-sync-client: OK (${checks} checks)`);
 }
 

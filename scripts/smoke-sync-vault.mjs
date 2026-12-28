@@ -988,6 +988,33 @@ async function main() {
     assert(locked.ok && locked.status.unlocked === false, 'lock via message');
   }
 
+  // -----------------------------------------------------------------------
+  // Recovery rotation verifies the current passphrase before staging wraps
+  // -----------------------------------------------------------------------
+  {
+    const chrome = makeChromeMock();
+    const vault = loadVault(chrome);
+    vault._testOnly.setEnabled(true);
+    const prep = await vault.prepareSetup();
+    await vault.completeSetup({
+      passphrase: PASSPHRASE,
+      recoveryKeySavedConfirmed: true,
+      recoveryConfirm: prep.recoveryDisplay
+    });
+    const next = await vault._testOnly.__sc.generateRecoveryKey();
+    await assertRejects(async () => {
+      await vault.rotateRecoveryKey({
+        currentRecoveryKey: prep.recoveryDisplay,
+        newRecoveryKey: next.display,
+        passphrase: 'wrong horse battery staple!!',
+        records: []
+      });
+    }, 'rotateRecoveryKey rejects a mistyped passphrase');
+    assert(!(await vault.hasPendingRotation()), 'failed passphrase check stages no rotation');
+    const unlocked = await vault.unlockWithPassphrase(PASSPHRASE);
+    assert(unlocked.unlocked, 'original passphrase still unlocks');
+  }
+
   console.log('smoke-sync-vault: OK');
 }
 

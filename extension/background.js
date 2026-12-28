@@ -613,6 +613,33 @@ chrome.runtime.onMessage.addListener(
     return true;
   }
 
+  if (message.type === 'CSI_SYNCED_STORE') {
+    if (!sender || sender.id !== chrome.runtime.id) {
+      sendResponse({ ok: false, error: 'Blocked: unauthorized sender.' });
+      return false;
+    }
+    (async () => {
+      try {
+        const payload = message.payload || {};
+        if (message.op === 'saveTaste') await self.CSI.storage.saveTasteMap(payload.map);
+        else if (message.op === 'saveFilters') await self.CSI.storage.saveFilters(payload.filters);
+        else if (message.op === 'saveCompare') await self.CSI.storage.saveCompare(payload.list);
+        else if (message.op === 'clearCompare') await self.CSI.storage.clearCompare();
+        else {
+          sendResponse({ ok: false, error: 'unknown store op' });
+          return;
+        }
+        sendResponse({ ok: true });
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: err && err.message ? err.message : 'store update failed'
+        });
+      }
+    })();
+    return true;
+  }
+
   if (message.type === 'CSI_TASTE_PROFILE') {
     if (!sender || sender.id !== chrome.runtime.id) {
       sendResponse({ ok: false, error: 'Blocked: unauthorized sender.' });

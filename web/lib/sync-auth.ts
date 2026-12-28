@@ -93,6 +93,7 @@ export type AuthStore = {
     expectedVerifierHash: Buffer;
     verifierSalt: Buffer;
     verifierHash: Buffer;
+    newAuthSubject?: string | null;
   }): Promise<boolean>;
 };
 
@@ -573,12 +574,17 @@ function createDbAuthStore(): AuthStore {
     },
 
     async rotateVerifier(input): Promise<boolean> {
+      const nextSubject =
+        typeof input.newAuthSubject === 'string' && input.newAuthSubject
+          ? input.newAuthSubject
+          : null;
       const results = await tenantTransaction(input.accountId, (sql) => [
         sql`SELECT pg_advisory_xact_lock(hashtextextended(${input.accountId}, 0))`,
         sql`
           UPDATE sync_auth_verifiers
           SET verifier_salt = ${input.verifierSalt},
               verifier_hash = ${input.verifierHash},
+              auth_subject = COALESCE(${nextSubject}, auth_subject),
               updated_at = date_trunc('minute', now())
           WHERE account_id = ${input.accountId}::uuid
             AND verifier_hash = ${input.expectedVerifierHash}
@@ -589,6 +595,14 @@ function createDbAuthStore(): AuthStore {
                 AND account_id = ${input.accountId}::uuid
                 AND revoked_at IS NULL
                 AND expires_at > now()
+            )
+            AND (
+              ${nextSubject}::text IS NULL
+              OR NOT EXISTS (
+                SELECT 1
+                FROM sync_auth_lookup_subject(${nextSubject})
+                WHERE account_id <> ${input.accountId}::uuid
+              )
             )
           RETURNING account_id
         `,

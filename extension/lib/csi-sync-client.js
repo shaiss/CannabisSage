@@ -279,7 +279,43 @@
   function remoteMatchesTombstone(entry, remoteRow) {
     const nonce = tombstoneNonce(entry);
     if (nonce) return recordNonce(remoteRow) === nonce;
-    return false;
+    const version = tombstoneVersion(entry);
+    return version != null && remoteRow && remoteRow.record_version === version;
+  }
+
+  function remoteRecreatedAfterDelete(entry, remoteRow) {
+    const version = tombstoneVersion(entry);
+    if (version == null || !remoteRow) return false;
+    if (remoteRow.record_version < version) return true;
+    if (remoteRow.record_version !== 1 || version !== 1) return false;
+    const nonce = tombstoneNonce(entry);
+    return !!(nonce && recordNonce(remoteRow) !== nonce);
+  }
+
+  function sameTombstone(left, right) {
+    return (
+      tombstoneVersion(left) === tombstoneVersion(right) &&
+      tombstoneNonce(left) === tombstoneNonce(right)
+    );
+  }
+
+  function assertSyncedPayload(recordType, payload) {
+    if (recordType === 'taste_profile') {
+      const bought = payload && payload.boughtBefore;
+      if (bought && typeof bought === 'object' && Object.keys(bought).length > 200) {
+        throw SyncClientError('conflict');
+      }
+      if (CSI.profile && typeof CSI.profile.normalize === 'function') {
+        const normalized = CSI.profile.normalize(payload);
+        if (!normalized || normalized.ok !== true) throw SyncClientError('conflict');
+        return normalized.value;
+      }
+    }
+    if (recordType === 'compare') {
+      const max = CSI.MAX_COMPARE || 3;
+      if (!Array.isArray(payload) || payload.length > max) throw SyncClientError('conflict');
+    }
+    return payload;
   }
 
   function payloadCanonical(value) {
@@ -765,6 +801,11 @@
 
     try {
       await assertStillUnlocked(startedGen);
+      await ensureVaultMatchesAccount(
+        accountId,
+        opts,
+        { token: login.body.token, account_id: accountId }
+      );
       await clearBearer();
       await saveMeta({
         account_id: accountId,
@@ -828,9 +869,21 @@
     if (!authSubject) throw SyncClientError('auth_subject_required');
     const authProof = await deriveProofB64(opts.recoveryKey);
 
-    const loginRes = await apiRequest('POST', '/api/sync/auth/login', {
+    let loginRes = await apiRequest('POST', '/api/sync/auth/login', {
       body: { auth_subject: authSubject, auth_proof: authProof }
     });
+    if ((!loginRes.ok || !loginRes.body || !loginRes.body.token) && loginRes.status === 401) {
+      const derived = await deriveSubjectFromRecovery(opts.recoveryKey);
+      if (derived && derived !== authSubject) {
+        const retry = await apiRequest('POST', '/api/sync/auth/login', {
+          body: { auth_subject: derived, auth_proof: authProof }
+        });
+        if (retry.ok && retry.body && retry.body.token) {
+          loginRes = retry;
+          authSubject = derived;
+        }
+      }
+    }
     if (!loginRes.ok || !loginRes.body || !loginRes.body.token) {
       throw SyncClientError(loginRes.status === 401 ? 'unauthorized' : 'login_failed');
     }
@@ -1057,11 +1110,17 @@
     return 'unknown';
   }
 
-  async function serverRotationState(authSubject, currentProof, newProof) {
-    const next = await probeAuthProof(authSubject, newProof);
+  async function serverRotationState(authSubject, currentProof, newProof, nextSubject) {
     if (currentProof && newProof && currentProof === newProof) return 'unknown';
-    if (next === 'ok') return 'rotated';
-    if (next !== 'unauthorized') return 'unknown';
+    const subjects = [authSubject];
+    if (nextSubject && nextSubject !== authSubject) subjects.push(nextSubject);
+    let sawUnknown = false;
+    for (let i = 0; i < subjects.length; i++) {
+      const next = await probeAuthProof(subjects[i], newProof);
+      if (next === 'ok') return 'rotated';
+      if (next !== 'unauthorized') sawUnknown = true;
+    }
+    if (sawUnknown) return 'unknown';
     const prev = await probeAuthProof(authSubject, currentProof);
     if (prev === 'ok') return 'unchanged';
     return 'unknown';
@@ -1247,8 +1306,10 @@
       await clearRotationRollback();
       return;
     }
-    await restorePreRotationRecords(session, snapshot);
+    // New DEK wraps make the server reject writes at the previous key version.
+    // Remove this rotation's wraps before restoring the old-key records.
     await deleteUploadedRotationWraps(session, snapshot);
+    await restorePreRotationRecords(session, snapshot);
     await vault.rollbackRecoveryRotation({
       rotationId: snapshot.rotationId
     });
@@ -1310,6 +1371,8 @@
     if (vault.hasPendingRotation && (await vault.hasPendingRotation())) return;
     const cleanup = await loadRotationCleanup();
     if (!cleanup) return;
+    const meta = await loadMeta();
+    if (cleanup.account_id && (!meta || meta.account_id !== cleanup.account_id)) return;
     const previous = Array.isArray(cleanup.previousUmkWraps) ? cleanup.previousUmkWraps : [];
     for (let i = 0; i < previous.length; i++) {
       await deleteRemoteKeyWrap(session, previous[i]);
@@ -1340,7 +1403,9 @@
       };
     }
     await migrateRecordsOntoPendingRotation(session, passphrase, snapshot);
+    const cleanupMeta = await loadMeta();
     await saveRotationCleanup({
+      account_id: (cleanupMeta && cleanupMeta.account_id) || snapshot.account_id || null,
       previousUmkWraps: snapshot.previousUmkWraps || [],
       previousDekWraps: snapshot.previousDekWraps || []
     });
@@ -1382,6 +1447,7 @@
     const vaultRecovery = opts.vaultRecoveryKey || opts.currentRecoveryKey;
     const currentProof = await deriveProofB64(opts.currentRecoveryKey);
     const newProof = await deriveProofB64(opts.newRecoveryKey);
+    const nextSubject = await deriveSubjectFromRecovery(opts.newRecoveryKey);
     if (currentProof === newProof) throw SyncClientError('rotate_failed');
 
     const pendingRotation = vault.hasPendingRotation && (await vault.hasPendingRotation());
@@ -1397,7 +1463,12 @@
         const matches = await vault.pendingRotationMatchesRecovery(opts.newRecoveryKey);
         if (!matches) throw SyncClientError('rotate_failed');
       }
-      const pendingState = await serverRotationState(meta.auth_subject, currentProof, newProof);
+      const pendingState = await serverRotationState(
+        meta.auth_subject,
+        currentProof,
+        newProof,
+        nextSubject
+      );
       const pendingSnap = await loadRotationRollback();
       if (pendingState === 'rotated') {
         if (pendingSnap && !pendingSnap.rotationId && vault.pendingRotationInfo) {
@@ -1405,7 +1476,8 @@
           if (info && info.rotationId) pendingSnap.rotationId = info.rotationId;
         }
         await finishCommittedRotation(session, opts.passphrase, pendingSnap);
-        return { ok: true, authSubject: meta.auth_subject };
+        await saveMeta(Object.assign({}, meta, { auth_subject: nextSubject }));
+        return { ok: true, authSubject: nextSubject };
       }
       if (pendingState === 'unchanged') {
         await rollbackFailedRotation(session, pendingSnap);
@@ -1492,7 +1564,8 @@
           body: {
             auth_subject: meta.auth_subject,
             auth_proof: currentProof,
-            new_auth_proof: newProof
+            new_auth_proof: newProof,
+            new_auth_subject: nextSubject
           }
         });
       } catch (netErr) {
@@ -1501,7 +1574,12 @@
       if (res && res.ok) {
         serverRotated = true;
       } else {
-        resolvedState = await serverRotationState(meta.auth_subject, currentProof, newProof);
+        resolvedState = await serverRotationState(
+          meta.auth_subject,
+          currentProof,
+          newProof,
+          nextSubject
+        );
         if (resolvedState === 'rotated') serverRotated = true;
         else if (resolvedState === 'unchanged') {
           const rejected = SyncClientError(res && res.status === 401 ? 'unauthorized' : 'rotate_failed');
@@ -1516,7 +1594,7 @@
         const state =
           resolvedState ||
           (e && e.rotationState) ||
-          (await serverRotationState(meta.auth_subject, currentProof, newProof));
+          (await serverRotationState(meta.auth_subject, currentProof, newProof, nextSubject));
         if (state === 'rotated') {
           serverRotated = true;
         } else if (state === 'unchanged') {
@@ -1529,7 +1607,9 @@
     }
     if (!serverRotated) throw SyncClientError('rotate_failed');
     await finishCommittedRotation(session, opts.passphrase, snapshot);
-    return { ok: true, authSubject: meta.auth_subject };
+    const rotatedMeta = (await loadMeta()) || meta;
+    await saveMeta(Object.assign({}, rotatedMeta, { auth_subject: nextSubject }));
+    return { ok: true, authSubject: nextSubject };
   }
 
   async function deleteRemoteKeyWrap(session, wrap) {
@@ -2098,6 +2178,11 @@
     const versions = await loadVersions();
     const bases = await loadBases();
     const tombstones = await loadTombstones();
+    const tombstonesAtStart = {};
+    const startTombstoneIds = Object.keys(tombstones);
+    for (let s = 0; s < startTombstoneIds.length; s++) {
+      tombstonesAtStart[startTombstoneIds[s]] = tombstones[startTombstoneIds[s]];
+    }
     const nonces = await loadNonces();
     const session = await requireBearer();
     async function persistStoreProgress() {
@@ -2109,10 +2194,11 @@
       const liveIds = Object.keys(liveTombstones);
       for (let t = 0; t < liveIds.length; t++) {
         const id = liveIds[t];
-        if (tombstones[id] == null) {
-          tombstones[id] = liveTombstones[id];
-          delete bases[id];
-        }
+        if (tombstones[id] != null) continue;
+        const started = tombstonesAtStart[id];
+        if (started != null && sameTombstone(started, liveTombstones[id])) continue;
+        tombstones[id] = liveTombstones[id];
+        delete bases[id];
       }
       await saveAccountMap(LOCAL_VERSIONS_KEY, versions, accountId);
       await saveAccountMap(LOCAL_BASES_KEY, bases, accountId);
@@ -2176,14 +2262,18 @@
       }
       if (remoteRow && localValue == null) {
         const tombstoned = tombstones[remoteRow.record_id] != null;
-        if (tombstoned && !remoteMatchesTombstone(tombstones[remoteRow.record_id], remoteRow)) {
-          await commitLocalStore(store.key, null, remoteRow.payload);
+        if (tombstoned && remoteRecreatedAfterDelete(tombstones[remoteRow.record_id], remoteRow)) {
+          const restored = assertSyncedPayload(store.recordType, remoteRow.payload);
+          await commitLocalStore(store.key, null, restored);
           versions[remoteRow.record_id] = remoteRow.record_version;
-          bases[remoteRow.record_id] = remoteRow.payload;
+          bases[remoteRow.record_id] = restored;
           nonces[remoteRow.record_id] = remoteRow.nonce;
           delete tombstones[remoteRow.record_id];
           await persistStoreProgress();
           continue;
+        }
+        if (tombstoned && !remoteMatchesTombstone(tombstones[remoteRow.record_id], remoteRow)) {
+          throw SyncClientError('conflict');
         }
         if (previouslySynced || bases[remoteRow.record_id] != null || tombstoned) {
           const base = bases[remoteRow.record_id];
@@ -2200,7 +2290,11 @@
           continue;
         }
         await assertStillUnlocked(startedGen);
-        await commitLocalStore(store.key, null, remoteRow.payload);
+        await commitLocalStore(
+          store.key,
+          null,
+          assertSyncedPayload(store.recordType, remoteRow.payload)
+        );
         versions[remoteRow.record_id] = remoteRow.record_version;
         bases[remoteRow.record_id] = remoteRow.payload;
         nonces[remoteRow.record_id] = remoteRow.nonce;
@@ -2230,6 +2324,7 @@
         } catch (e) {
           throw SyncClientError('conflict');
         }
+        nextPayload = assertSyncedPayload(store.recordType, nextPayload);
       }
       const uploaded = await uploadRecordWithConflictMerge({
         recordId: remoteRow.record_id,
@@ -2255,6 +2350,7 @@
         } catch (e) {
           throw SyncClientError('conflict');
         }
+        mergedAgain = assertSyncedPayload(store.recordType, mergedAgain);
         const rewritten = await uploadRecordWithConflictMerge({
           recordId: remoteRow.record_id,
           dekSlot: store.slot,

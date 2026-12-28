@@ -139,6 +139,21 @@
     );
   }
 
+  async function recoveryOpensStoredVault(stored, recoveryKey) {
+    const recWraps = ((stored && stored.umk_wraps) || [])
+      .map(deserializeUmkWrap)
+      .filter(function (w) {
+        return w.wrap_kind === 'recovery';
+      });
+    if (!recWraps.length || recoveryKey == null) return false;
+    try {
+      await sc.unwrapUmkWithRecovery(recWraps[0], recoveryKey);
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
   function storageArea(name) {
     const chrome = getChrome();
     if (!chrome || !chrome.storage || !chrome.storage[name]) return null;
@@ -902,6 +917,9 @@
         !generationUmk.length ||
         !generationIsComplete(generationDek, dekWraps, stored.slot_to_record_type)
       ) {
+        if (opts.recoveryKey != null && (await recoveryOpensStoredVault(stored, opts.recoveryKey))) {
+          return statusSnapshot();
+        }
         throw SyncVaultError('recovery_mismatch');
       }
 
@@ -928,10 +946,16 @@
           .filter(function (w) {
             return w.wrap_kind === 'recovery';
           });
-        if (!recWraps.length) throw SyncVaultError('recovery_mismatch');
+        if (!recWraps.length) {
+          if (await recoveryOpensStoredVault(stored, opts.recoveryKey)) return statusSnapshot();
+          throw SyncVaultError('recovery_mismatch');
+        }
         try {
           await sc.unwrapUmkWithRecovery(recWraps[0], opts.recoveryKey);
         } catch (e) {
+          // A newer wrap can be staged before the server accepts the new
+          // recovery proof. The still-valid old key must not fail login.
+          if (await recoveryOpensStoredVault(stored, opts.recoveryKey)) return statusSnapshot();
           throw SyncVaultError('recovery_mismatch');
         }
       }
@@ -1017,6 +1041,13 @@
       if (stored.account_id === opts.accountId) return statusSnapshot();
       if (opts.recoveryKey == null || opts.passphrase == null) {
         throw SyncVaultError('recovery_required');
+      }
+      const pendingLocal = storageArea('local');
+      if (pendingLocal) {
+        const pendingGot = await storageGet(pendingLocal, 'csi_sync_vault_pending_rotation');
+        if (pendingGot.csi_sync_vault_pending_rotation) {
+          throw SyncVaultError('rotation_pending');
+        }
       }
       await requireUnlockedRing();
 
@@ -1252,6 +1283,10 @@
       const got = await storageGet(local, 'csi_sync_vault_pending_rotation');
       const pending = got.csi_sync_vault_pending_rotation;
       if (!pending || !pending.account_id) throw SyncVaultError('not_configured');
+      const bound = await ensureMetaLoaded();
+      if (!bound || bound.account_id !== pending.account_id) {
+        throw SyncVaultError('conflict');
+      }
       if (opts.rotationId && pending.rotation_id && opts.rotationId !== pending.rotation_id) {
         throw SyncVaultError('rotation_pending');
       }
@@ -1343,6 +1378,10 @@
       const got = await storageGet(local, 'csi_sync_vault_pending_rotation');
       const pending = got.csi_sync_vault_pending_rotation;
       if (!pending || !pending.account_id) throw SyncVaultError('not_configured');
+      const bound = await ensureMetaLoaded();
+      if (!bound || bound.account_id !== pending.account_id) {
+        throw SyncVaultError('conflict');
+      }
       if (opts.rotationId && pending.rotation_id && opts.rotationId !== pending.rotation_id) {
         throw SyncVaultError('rotation_pending');
       }

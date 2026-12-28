@@ -823,12 +823,12 @@
 
   document.getElementById('add-pref').addEventListener('click', () => addPrefRow());
   document.getElementById('save').addEventListener('click', async () => {
-    await chrome.storage.local.set({ csi_taste_map: readForm() });
+    await CSI.storage.saveTasteMap(readForm());
     showStatus('Saved');
   });
   document.getElementById('reset').addEventListener('click', async () => {
     fillForm(DEFAULTS);
-    await chrome.storage.local.set({ csi_taste_map: DEFAULTS });
+    await CSI.storage.saveTasteMap(DEFAULTS);
     showStatus('Defaults restored');
   });
 

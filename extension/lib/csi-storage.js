@@ -151,20 +151,26 @@
   }
 
   async function saveCompare(list) {
-    const cleaned = (list || [])
-      .slice(0, CSI.MAX_COMPARE)
-      .map((p) => ({
-        ...p,
-        url: String(p.url || '')
-          .split(/[?#]/)[0]
-          .replace(/\/$/, '')
-      }))
-      .filter((p) => p.url);
-    await storageSetBestEffort({ [KEYS.COMPARE]: cleaned });
+    if (!syncedStoreUsesLocalQueue()) return proxySyncedStore('saveCompare', { list: list || [] });
+    return enqueueSyncedStore(KEYS.COMPARE, async () => {
+      const cleaned = (list || [])
+        .slice(0, CSI.MAX_COMPARE)
+        .map((p) => ({
+          ...p,
+          url: String(p.url || '')
+            .split(/[?#]/)[0]
+            .replace(/\/$/, '')
+        }))
+        .filter((p) => p.url);
+      await storageSetBestEffort({ [KEYS.COMPARE]: cleaned });
+    });
   }
 
   async function clearCompare() {
-    await storageRemove([KEYS.COMPARE]);
+    if (!syncedStoreUsesLocalQueue()) return proxySyncedStore('clearCompare', {});
+    return enqueueSyncedStore(KEYS.COMPARE, async () => {
+      await storageRemove([KEYS.COMPARE]);
+    });
   }
 
   async function loadTasteMap() {
@@ -199,7 +205,10 @@
   }
 
   async function saveTasteMap(map) {
-    await storageSetBestEffort({ [KEYS.TASTE]: map });
+    if (!syncedStoreUsesLocalQueue()) return proxySyncedStore('saveTaste', { map: map });
+    return enqueueSyncedStore(KEYS.TASTE, async () => {
+      await storageSetBestEffort({ [KEYS.TASTE]: map });
+    });
   }
 
   async function loadFilters() {
@@ -208,7 +217,10 @@
   }
 
   async function saveFilters(filters) {
-    await storageSetBestEffort({ [KEYS.FILTERS]: { ...DEFAULT_FILTERS, ...filters } });
+    if (!syncedStoreUsesLocalQueue()) return proxySyncedStore('saveFilters', { filters: filters });
+    return enqueueSyncedStore(KEYS.FILTERS, async () => {
+      await storageSetBestEffort({ [KEYS.FILTERS]: { ...DEFAULT_FILTERS, ...filters } });
+    });
   }
 
   function cacheKey(url) {
@@ -994,7 +1006,56 @@
     };
     if (key === KEYS.PROFILE) return enqueueTasteProfile(run);
     if (key === KEYS.SAVED_WATCH) return enqueueSavedWatch(run);
+    if (key === KEYS.TASTE || key === KEYS.FILTERS || key === KEYS.COMPARE) {
+      return enqueueSyncedStore(key, run);
+    }
     return run();
+  }
+
+  /**
+   * Content scripts and the popup each have their own JS heap. Taste map,
+   * filters, and compare writes go through the service worker so they share
+   * the queue used by sync compare-and-swap.
+   */
+  const syncedStoreWrites = Object.create(null);
+
+  function syncedStoreUsesLocalQueue() {
+    if (typeof ServiceWorkerGlobalScope !== 'undefined') return true;
+    try {
+      return !chrome.runtime?.id;
+    } catch {
+      return true;
+    }
+  }
+
+  function enqueueSyncedStore(key, mutator) {
+    const prev = syncedStoreWrites[key] || Promise.resolve();
+    const run = prev.then(mutator, mutator);
+    syncedStoreWrites[key] = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  }
+
+  function proxySyncedStore(op, payload) {
+    return new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage(
+          { type: 'CSI_SYNCED_STORE', op, payload: payload || {} },
+          (response) => {
+            const err = chrome.runtime.lastError;
+            if (err || !response) {
+              resolve();
+              return;
+            }
+            resolve(response);
+          }
+        );
+      } catch (e) {
+        resolve();
+      }
+    });
   }
 
   function enqueueSavedWatch(mutator) {

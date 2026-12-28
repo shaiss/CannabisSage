@@ -55,7 +55,7 @@ function makeStorageArea() {
       const out = {};
       const list = Array.isArray(keys) ? keys : keys == null ? Object.keys(store) : [keys];
       for (const k of list) {
-        if (Object.prototype.hasOwnProperty.call(store, k)) out[k] = store[k];
+        if (Object.prototype.hasOwnProperty.call(store, k)) out[k] = structuredClone(store[k]);
       }
       cb(out);
     },
@@ -204,6 +204,11 @@ function makeMockApi() {
       const row = state.subjects.get(body.auth_subject);
       if (!row || row.proof !== body.auth_proof) return json(401, { error: 'unauthorized' });
       row.proof = body.new_auth_proof;
+      if (body.new_auth_subject && body.new_auth_subject !== body.auth_subject) {
+        if (state.subjects.has(body.new_auth_subject)) return json(409, { error: 'conflict' });
+        state.subjects.delete(body.auth_subject);
+        state.subjects.set(body.new_auth_subject, row);
+      }
       return json(200, { ok: true });
     }
 
@@ -258,6 +263,14 @@ function makeMockApi() {
       return json(200, { ok: true });
     }
     if (path === '/api/sync/records' && method === 'PUT') {
+      const wraps = state.dekWraps.get(accountId);
+      if (wraps) {
+        for (const wrap of wraps.values()) {
+          if (wrap.dek_slot === body.dek_slot && wrap.dek_key_version > body.key_version) {
+            return json(409, { error: 'conflict' });
+          }
+        }
+      }
       if (!state.records.has(accountId)) state.records.set(accountId, new Map());
       const m = state.records.get(accountId);
       const existing = m.get(body.record_id);
@@ -1090,6 +1103,17 @@ async function main() {
     await vault.lock();
     const unlockedNew = await vault.unlockWithRecovery(newRecovery.display);
     assert(unlockedNew.unlocked, 'vault still unlocks after committed rotation');
+
+    const chromeFresh = makeChromeMock();
+    const fresh = loadClient(chromeFresh, api.fetchFn);
+    fresh.client._testOnly.setEnabled(true);
+    fresh.vault._testOnly.setEnabled(true);
+    const freshLogin = await fresh.client.login({
+      recoveryKey: newRecovery.display,
+      vaultRecoveryKey: newRecovery.display,
+      passphrase: PASSPHRASE
+    });
+    assert(freshLogin.accountId === reg.accountId, 'replacement recovery key restores the account');
   }
 
   // -----------------------------------------------------------------------
@@ -1139,6 +1163,11 @@ async function main() {
     assert(
       chrome.storage.local._store.csi_taste_profile == null,
       'sync does not restore a profile the user deleted'
+    );
+    const tombstonesAfterDelete = chrome.storage.local._store.csi_sync_client_tombstones || {};
+    assert(
+      !Object.prototype.hasOwnProperty.call(tombstonesAfterDelete, recordId),
+      'sync clears a tombstone after the remote delete finishes'
     );
 
     chrome.storage.local._store.csi_taste_profile = {
@@ -1337,6 +1366,85 @@ async function main() {
     assert(
       chrome.storage.local._store.csi_taste_profile.note === 'edited-after-sync',
       'conflict keeps the edited local profile'
+    );
+
+    const basesNow = chrome.storage.local._store.csi_sync_client_bases || {};
+    const baseProfile = (basesNow[reg.accountId] || {})[remoteRecreated.record_id];
+    assert(baseProfile, 'deletion conflict leaves the synced profile base');
+    chrome.storage.local._store.csi_taste_profile = structuredClone(baseProfile);
+    await client.syncNow();
+    assert(
+      chrome.storage.local._store.csi_taste_profile == null,
+      'matching the base applies the remote deletion'
+    );
+    chrome.storage.local._store.csi_taste_profile = {
+      schemaVersion: 2,
+      goals: ['calm'],
+      updatedAt: 20,
+      rev: 20,
+      boughtBefore: {}
+    };
+    await client.syncNow();
+    const beforeLimit = (await client.downloadAndDecryptRecords()).find(
+      (row) => row.record_type === 'taste_profile'
+    );
+    const localBought = {};
+    const remoteBought = {};
+    for (let n = 0; n < 199; n++) {
+      const url = 'https://example.com/p/' + n;
+      localBought[url] = 'fine';
+      remoteBought[url] = 'fine';
+    }
+    localBought['https://example.com/p/local'] = 'rebuy';
+    remoteBought['https://example.com/p/remote'] = 'never';
+    chrome.storage.local._store.csi_taste_profile = {
+      schemaVersion: 2,
+      goals: ['calm'],
+      updatedAt: 21,
+      rev: 21,
+      boughtBefore: localBought
+    };
+    const limitKeys = await vault.getUnlockedSyncKeys();
+    const remoteLimit = await sc.encryptRecord({
+      dek: limitKeys.deks[0],
+      accountId: reg.accountId,
+      recordId: beforeLimit.record_id,
+      dekSlot: 0,
+      keyVersion: limitKeys.dekKeyVersion,
+      recordVersion: beforeLimit.record_version + 1,
+      recordType: 'taste_profile',
+      schemaVersion: 2,
+      payload: {
+        schemaVersion: 2,
+        goals: ['calm'],
+        updatedAt: 22,
+        rev: 22,
+        boughtBefore: remoteBought
+      }
+    });
+    const limitBearer = await client._testOnly.loadBearer();
+    const limitPut = await api.fetchFn('https://cannabissage.app/api/sync/records', {
+      method: 'PUT',
+      headers: {
+        Authorization: 'Bearer ' + limitBearer.token,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        record_id: remoteLimit.record_id,
+        dek_slot: remoteLimit.dek_slot,
+        key_version: remoteLimit.key_version,
+        format_version: remoteLimit.format_version,
+        record_version: remoteLimit.record_version,
+        expected_record_version: beforeLimit.record_version,
+        nonce: b64url(remoteLimit.nonce),
+        ciphertext: b64url(remoteLimit.ciphertext)
+      })
+    });
+    assert(limitPut.ok, 'remote profile with 200 bought-before entries stored');
+    await assertRejects(() => client.syncNow(), 'merged profile over the bought-before limit conflicts');
+    assert(
+      Object.keys(chrome.storage.local._store.csi_taste_profile.boughtBefore).length === 200,
+      'limit conflict keeps the local profile'
     );
 
     const merged = client._testOnly.mergePayloads(

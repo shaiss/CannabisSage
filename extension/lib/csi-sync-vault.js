@@ -688,10 +688,11 @@
 
   function generationIsComplete(generationDek, allDekWraps, preferred) {
     const needed = {};
-    const source =
-      preferred && typeof preferred === 'object' ? preferred : DEFAULT_SLOT_TO_RECORD_TYPE;
-    const sourceKeys = Object.keys(source);
-    for (let i = 0; i < sourceKeys.length; i++) needed[sourceKeys[i]] = 1;
+    const source = preferred && typeof preferred === 'object' ? preferred : null;
+    if (source) {
+      const sourceKeys = Object.keys(source);
+      for (let i = 0; i < sourceKeys.length; i++) needed[sourceKeys[i]] = 1;
+    }
     for (let i = 0; i < allDekWraps.length; i++) {
       needed[String(allDekWraps[i].dek_slot)] = 1;
     }
@@ -763,6 +764,19 @@
         });
         if (!generationUmk.length || !generationDek.length) continue;
         if (!generationIsComplete(generationDek, dekWraps, opts.slotToRecordType)) continue;
+        if (opts.recoveryKey != null) {
+          const recWraps = generationUmk
+            .map(deserializeUmkWrap)
+            .filter(function (w) {
+              return w.wrap_kind === 'recovery';
+            });
+          if (!recWraps.length) continue;
+          try {
+            await sc.unwrapUmkWithRecovery(recWraps[0], opts.recoveryKey);
+          } catch (e) {
+            continue;
+          }
+        }
         try {
           let umk = null;
           if (opts.passphrase) {
@@ -889,6 +903,19 @@
           } catch (e) {
             umk = null;
           }
+        }
+      }
+      if (opts.recoveryKey != null) {
+        const recWraps = generationUmk
+          .map(deserializeUmkWrap)
+          .filter(function (w) {
+            return w.wrap_kind === 'recovery';
+          });
+        if (!recWraps.length) return statusSnapshot();
+        try {
+          await sc.unwrapUmkWithRecovery(recWraps[0], opts.recoveryKey);
+        } catch (e) {
+          return statusSnapshot();
         }
       }
       if (!umk) {
@@ -1227,7 +1254,7 @@
       meta = record;
       const stillUnlocked = !!(ring && !ring.isLocked() && stagedLockEpoch === lockEpoch);
       if (!stillUnlocked) {
-        lockedReason = lockedReason === 'never_configured' ? 'locked' : lockedReason || 'locked';
+        await dropRing(lockedReason === 'never_configured' ? 'locked' : lockedReason || 'locked');
         return statusSnapshot();
       }
       return unlockWithUmk(umk, record, lockEpoch);
@@ -1264,7 +1291,17 @@
       return {
         rotationId: pending.rotation_id || null,
         dekKeyVersion: pending.dek_key_version,
-        umkKeyVersion: pending.umk_key_version
+        umkKeyVersion: pending.umk_key_version,
+        umkWraps: (pending.umk_wraps || []).map(function (wrap) {
+          return { wrap_id: wrap.wrap_id, key_version: wrap.key_version };
+        }),
+        dekWraps: (pending.dek_wraps || []).map(function (wrap) {
+          return {
+            dek_slot: wrap.dek_slot,
+            umk_key_version: wrap.umk_key_version,
+            dek_key_version: wrap.dek_key_version
+          };
+        })
       };
     });
   }
@@ -1826,7 +1863,7 @@
     }
   }
 
-  function clearSensitiveInputs(root) {
+  function clearSensitiveInputs(root, opts) {
     if (!root || !root.querySelectorAll) return;
     const nodes = root.querySelectorAll(
       'input[type="password"], input[data-csi-sensitive="1"]'
@@ -1834,6 +1871,7 @@
     for (let i = 0; i < nodes.length; i++) {
       nodes[i].value = '';
     }
+    if (opts && opts.keepRecoveryDisplay) return;
     const displays = root.querySelectorAll
       ? root.querySelectorAll('#csi-vault-recovery-display')
       : [];
@@ -1950,7 +1988,8 @@
         },
         function (resp) {
           void (chrome.runtime && chrome.runtime.lastError);
-          clearSensitiveInputs(section);
+          const setupPending = !!recoveryDisplay.textContent;
+          clearSensitiveInputs(section, { keepRecoveryDisplay: setupPending });
           if (!resp || resp.ok !== true) {
             statusEl.textContent =
               'Vault: unlock failed' +
@@ -1969,8 +2008,11 @@
         { type: 'CSI_SYNC_VAULT', op: 'lock' },
         function (resp) {
           void (chrome.runtime && chrome.runtime.lastError);
-          clearSensitiveInputs(section);
-          if (doc.querySelectorAll) clearSensitiveInputs(doc);
+          const setupPending = !!recoveryDisplay.textContent;
+          clearSensitiveInputs(section, { keepRecoveryDisplay: setupPending });
+          if (doc.querySelectorAll) {
+            clearSensitiveInputs(doc, { keepRecoveryDisplay: setupPending });
+          }
           if (!resp || resp.ok !== true) {
             const lockedNow =
               resp && resp.status && resp.status.unlocked === false;
@@ -2020,15 +2062,16 @@
         },
         function (resp) {
           void (chrome.runtime && chrome.runtime.lastError);
-          clearSensitiveInputs(section);
-          recoveryDisplay.textContent = '';
+          const failed = !resp || resp.ok !== true;
+          clearSensitiveInputs(section, { keepRecoveryDisplay: failed });
           savedInput.checked = false;
-          if (!resp || resp.ok !== true) {
+          if (failed) {
             statusEl.textContent =
               'Vault: setup failed' +
               (resp && resp.error ? ' (' + String(resp.error) + ')' : '');
             return;
           }
+          recoveryDisplay.textContent = '';
           refreshPopupStatus(statusEl);
         }
       );

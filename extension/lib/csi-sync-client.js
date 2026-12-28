@@ -23,6 +23,7 @@
   const BEARER_SESSION_KEY = 'csi_sync_client_bearer';
   const LOCAL_VERSIONS_KEY = 'csi_sync_client_versions';
   const LOCAL_BASES_KEY = 'csi_sync_client_bases';
+  const LOCAL_TOMBSTONES_KEY = 'csi_sync_client_tombstones';
   const ROTATION_ROLLBACK_KEY = 'csi_sync_client_rotation_rollback';
   const LOGOUT_TIMEOUT_MS = 4000;
   const DEFAULT_PAGE_LIMIT = 50;
@@ -184,7 +185,12 @@
   async function clearMeta() {
     const local = storageArea('local');
     if (!local) return;
-    await storageRemove(local, [META_KEY, LOCAL_VERSIONS_KEY, LOCAL_BASES_KEY]);
+    await storageRemove(local, [
+      META_KEY,
+      LOCAL_VERSIONS_KEY,
+      LOCAL_BASES_KEY,
+      LOCAL_TOMBSTONES_KEY
+    ]);
   }
 
   async function currentAccountId() {
@@ -229,6 +235,14 @@
 
   async function saveBases(map) {
     await saveAccountMap(LOCAL_BASES_KEY, map);
+  }
+
+  async function loadTombstones() {
+    return loadAccountMap(LOCAL_TOMBSTONES_KEY);
+  }
+
+  async function saveTombstones(map) {
+    await saveAccountMap(LOCAL_TOMBSTONES_KEY, map);
   }
 
   function payloadCanonical(value) {
@@ -330,6 +344,13 @@
       } else {
         throw SyncClientError('conflict');
       }
+    }
+    if (out.rev != null || fieldPresent(localPayload, 'rev') || fieldPresent(remotePayload, 'rev')) {
+      const localRev = typeof localPayload.rev === 'number' ? localPayload.rev : 0;
+      const remoteRev = typeof remotePayload.rev === 'number' ? remotePayload.rev : 0;
+      const baseRev = typeof base.rev === 'number' ? base.rev : 0;
+      const floor = Math.max(localRev, remoteRev, baseRev);
+      if (typeof out.rev !== 'number' || out.rev <= floor) out.rev = floor + 1;
     }
     return { payload: out, merged: true };
   }
@@ -581,6 +602,7 @@
       }
     }
     if (remoteVersion <= localVersion) return;
+    if (vault.hasPendingRotation && (await vault.hasPendingRotation())) return;
     if (!opts.passphrase && !(opts.vaultRecoveryKey || opts.recoveryKey)) {
       throw SyncClientError('recovery_required');
     }
@@ -835,12 +857,28 @@
     });
   }
 
+  function idbTransactionDone(tx) {
+    return new Promise(function (resolve, reject) {
+      tx.oncomplete = function () {
+        resolve();
+      };
+      tx.onabort = function () {
+        reject(SyncClientError());
+      };
+      tx.onerror = function () {
+        reject(SyncClientError());
+      };
+    });
+  }
+
   async function loadRotationRollback() {
     const db = await openRollbackDb();
     if (db) {
       try {
         const tx = db.transaction('journal', 'readonly');
+        const done = idbTransactionDone(tx);
         const row = await idbRequest(tx.objectStore('journal').get(ROTATION_ROLLBACK_KEY));
+        await done;
         if (row && typeof row === 'object') return row;
       } finally {
         db.close();
@@ -858,7 +896,9 @@
     if (db) {
       try {
         const tx = db.transaction('journal', 'readwrite');
-        await idbRequest(tx.objectStore('journal').put(snapshot, ROTATION_ROLLBACK_KEY));
+        const done = idbTransactionDone(tx);
+        tx.objectStore('journal').put(snapshot, ROTATION_ROLLBACK_KEY);
+        await done;
       } finally {
         db.close();
       }
@@ -876,7 +916,9 @@
     if (db) {
       try {
         const tx = db.transaction('journal', 'readwrite');
-        await idbRequest(tx.objectStore('journal').delete(ROTATION_ROLLBACK_KEY));
+        const done = idbTransactionDone(tx);
+        tx.objectStore('journal').delete(ROTATION_ROLLBACK_KEY);
+        await done;
       } finally {
         db.close();
       }
@@ -1001,6 +1043,9 @@
       if (remote.record_version !== newer.record_version) {
         throw SyncClientError('rotate_failed');
       }
+      if (!newer.nonce || wrapNonce(remote) !== newer.nonce) {
+        throw SyncClientError('rotate_failed');
+      }
       const dek = keys.deks[older.dek_slot];
       if (!dek) throw SyncClientError('missing_dek');
       const plain = await sc.decryptRecord(older, dek, {
@@ -1045,10 +1090,34 @@
   }
 
   async function rollbackFailedRotation(session, snapshot) {
+    if (!snapshot) {
+      const info = vault.pendingRotationInfo ? await vault.pendingRotationInfo() : null;
+      if (info && info.dekKeyVersion != null) {
+        const rows = await downloadRecords();
+        for (let i = 0; i < rows.length; i++) {
+          if (rows[i].key_version >= info.dekKeyVersion) {
+            throw SyncClientError('rotate_failed');
+          }
+        }
+        const umkWraps = Array.isArray(info.umkWraps) ? info.umkWraps : [];
+        for (let i = 0; i < umkWraps.length; i++) {
+          await deleteRemoteKeyWrap(session, umkWraps[i]);
+        }
+        const dekWraps = Array.isArray(info.dekWraps) ? info.dekWraps : [];
+        for (let i = 0; i < dekWraps.length; i++) {
+          await deleteRemoteDekWrap(session, dekWraps[i]);
+        }
+      }
+      await vault.rollbackRecoveryRotation({
+        rotationId: info && info.rotationId
+      });
+      await clearRotationRollback();
+      return;
+    }
     await restorePreRotationRecords(session, snapshot);
     await deleteUploadedRotationWraps(session, snapshot);
     await vault.rollbackRecoveryRotation({
-      rotationId: snapshot && snapshot.rotationId
+      rotationId: snapshot.rotationId
     });
     await clearRotationRollback();
   }
@@ -1085,6 +1154,23 @@
   }
 
   async function finishCommittedRotation(session, passphrase, snapshot) {
+    if (!snapshot) {
+      const info = vault.pendingRotationInfo ? await vault.pendingRotationInfo() : null;
+      const stored = await vault.getStoredWraps();
+      snapshot = {
+        rotationId: info && info.rotationId,
+        previousUmkWraps: (stored.umkWraps || []).map(function (wrap) {
+          return { wrap_id: wrap.wrap_id, key_version: wrap.key_version };
+        }),
+        previousDekWraps: (stored.dekWraps || []).map(function (wrap) {
+          return {
+            dek_slot: wrap.dek_slot,
+            umk_key_version: wrap.umk_key_version,
+            dek_key_version: wrap.dek_key_version
+          };
+        })
+      };
+    }
     await migrateRecordsOntoPendingRotation(session, passphrase, snapshot);
     await vault.commitRecoveryRotation({
       passphrase: passphrase,
@@ -1133,7 +1219,15 @@
     const newProof = await deriveProofB64(opts.newRecoveryKey);
     if (currentProof === newProof) throw SyncClientError('rotate_failed');
 
-    if (vault.hasPendingRotation && (await vault.hasPendingRotation())) {
+    const pendingRotation = vault.hasPendingRotation && (await vault.hasPendingRotation());
+    if (!pendingRotation) {
+      const currentProofState = await probeAuthProof(meta.auth_subject, currentProof);
+      if (currentProofState !== 'ok') {
+        throw SyncClientError(currentProofState === 'unauthorized' ? 'unauthorized' : 'rotate_failed');
+      }
+    }
+
+    if (pendingRotation) {
       if (vault.pendingRotationMatchesRecovery) {
         const matches = await vault.pendingRotationMatchesRecovery(opts.newRecoveryKey);
         if (!matches) throw SyncClientError('rotate_failed');
@@ -1210,7 +1304,8 @@
         const row = newRecords[i];
         snapshot.uploaded.push({
           record_id: row.record_id,
-          record_version: row.record_version
+          record_version: row.record_version,
+          nonce: wrapNonce(row)
         });
         await saveRotationRollback(snapshot);
         const put = await putRecordOnce(session, {
@@ -1698,12 +1793,12 @@
         schema_version: envelope.schema_version,
         payload: envelope.payload
       });
-      versions[row.record_id] = row.record_version;
       const store = SYNC_STORES.filter(function (item) {
         return item.recordType === envelope.record_type;
       })[0];
       const localValue = store ? await readLocalStore(store.key) : null;
       if (localValue != null && payloadsEqual(localValue, envelope.payload)) {
+        versions[row.record_id] = row.record_version;
         bases[row.record_id] = envelope.payload;
       }
     }
@@ -1768,6 +1863,10 @@
       delete bases[recordId];
       await saveBases(bases);
     }
+    const versions = await loadVersions();
+    const tombstones = await loadTombstones();
+    tombstones[recordId] = versions[recordId] != null ? versions[recordId] : 0;
+    await saveTombstones(tombstones);
     return { ok: true };
   }
 
@@ -1806,20 +1905,49 @@
     }
     const versions = await loadVersions();
     const bases = await loadBases();
+    const tombstones = await loadTombstones();
     const session = await requireBearer();
+    async function persistStoreProgress() {
+      await saveVersions(versions);
+      await saveBases(bases);
+      await saveTombstones(tombstones);
+      const latest = await loadMeta();
+      if (!latest || !accountId || latest.account_id !== accountId) {
+        throw SyncClientError('not_configured');
+      }
+      latest.record_ids = recordIds;
+      await saveMeta(latest);
+    }
     for (let i = 0; i < SYNC_STORES.length; i++) {
       await assertStillUnlocked(startedGen);
       const store = SYNC_STORES[i];
       const localValue = await readLocalStore(store.key);
       const remoteRow = remoteByType[store.recordType];
       const knownId = recordIds[store.recordType];
-      const previouslySynced = !!(knownId && (versions[knownId] != null || bases[knownId] != null));
-      if (!remoteRow && localValue == null) continue;
+      const previouslySynced = !!(
+        knownId &&
+        (versions[knownId] != null || bases[knownId] != null || tombstones[knownId] != null)
+      );
+      if (!remoteRow && localValue == null) {
+        if (knownId) {
+          delete versions[knownId];
+          delete bases[knownId];
+          delete tombstones[knownId];
+          await persistStoreProgress();
+        }
+        continue;
+      }
       if (!remoteRow && localValue != null) {
         if (previouslySynced) {
+          const base = knownId ? bases[knownId] : undefined;
+          if (base === undefined || !payloadsEqual(localValue, base)) {
+            throw SyncClientError('conflict');
+          }
           await clearLocalStore(store.key);
           delete versions[knownId];
           delete bases[knownId];
+          delete tombstones[knownId];
+          await persistStoreProgress();
           continue;
         }
         const recordId =
@@ -1834,34 +1962,59 @@
           payload: localValue,
           expectedRecordVersion: 0
         });
+        await assertStillUnlocked(startedGen);
         versions[recordId] = uploaded.recordVersion;
         bases[recordId] = uploaded.payload !== undefined ? uploaded.payload : localValue;
+        delete tombstones[recordId];
+        await persistStoreProgress();
         continue;
       }
       if (remoteRow && localValue == null) {
-        if (previouslySynced || bases[remoteRow.record_id] != null) {
+        const tombstoned = tombstones[remoteRow.record_id] != null;
+        if (previouslySynced || bases[remoteRow.record_id] != null || tombstoned) {
+          const base = bases[remoteRow.record_id];
+          const knownVersion = versions[remoteRow.record_id];
+          const remoteUnchanged =
+            (base !== undefined && payloadsEqual(remoteRow.payload, base)) ||
+            (tombstoned && knownVersion != null && remoteRow.record_version === knownVersion);
+          if (!remoteUnchanged) throw SyncClientError('conflict');
           await deleteRemoteRecord(session, remoteRow.record_id, remoteRow.record_version);
           delete versions[remoteRow.record_id];
           delete bases[remoteRow.record_id];
+          delete tombstones[remoteRow.record_id];
+          await persistStoreProgress();
           continue;
         }
         await assertStillUnlocked(startedGen);
         await writeLocalStore(store.key, remoteRow.payload);
         versions[remoteRow.record_id] = remoteRow.record_version;
         bases[remoteRow.record_id] = remoteRow.payload;
+        delete tombstones[remoteRow.record_id];
+        await persistStoreProgress();
         continue;
       }
       if (payloadsEqual(localValue, remoteRow.payload)) {
         versions[remoteRow.record_id] = remoteRow.record_version;
         bases[remoteRow.record_id] = remoteRow.payload;
+        delete tombstones[remoteRow.record_id];
+        await persistStoreProgress();
         continue;
       }
-      const base = bases[remoteRow.record_id];
+      const tombstoned = tombstones[remoteRow.record_id] != null;
       let nextPayload;
-      try {
-        nextPayload = mergePayloads(base, localValue, remoteRow.payload).payload;
-      } catch (e) {
-        throw SyncClientError('conflict');
+      if (tombstoned && bases[remoteRow.record_id] === undefined) {
+        const knownVersion = versions[remoteRow.record_id];
+        if (knownVersion == null || remoteRow.record_version !== knownVersion) {
+          throw SyncClientError('conflict');
+        }
+        nextPayload = localValue;
+      } else {
+        const base = bases[remoteRow.record_id];
+        try {
+          nextPayload = mergePayloads(base, localValue, remoteRow.payload).payload;
+        } catch (e) {
+          throw SyncClientError('conflict');
+        }
       }
       const uploaded = await uploadRecordWithConflictMerge({
         recordId: remoteRow.record_id,
@@ -1869,7 +2022,7 @@
         recordType: store.recordType,
         schemaVersion: remoteRow.schema_version || 1,
         payload: nextPayload,
-        localPayload: localValue,
+        localPayload: tombstoned ? nextPayload : localValue,
         expectedRecordVersion: remoteRow.record_version,
         persistBase: false
       });
@@ -1878,16 +2031,11 @@
       await writeLocalStore(store.key, uploadedPayload);
       versions[remoteRow.record_id] = uploaded.recordVersion;
       bases[remoteRow.record_id] = uploadedPayload;
+      delete tombstones[remoteRow.record_id];
+      await persistStoreProgress();
     }
     await assertStillUnlocked(startedGen);
-    const latest = await loadMeta();
-    if (!latest || !accountId || latest.account_id !== accountId) {
-      throw SyncClientError('not_configured');
-    }
-    await saveVersions(versions);
-    await saveBases(bases);
-    latest.record_ids = recordIds;
-    await saveMeta(latest);
+    await persistStoreProgress();
     return { ok: true, records: remote.length };
   }
 

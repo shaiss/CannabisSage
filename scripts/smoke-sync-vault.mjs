@@ -1027,17 +1027,47 @@ async function main() {
     const chromeB = makeChromeMock();
     const vaultB = loadVault(chromeB);
     vaultB._testOnly.setEnabled(true);
+    const nextGen = await vault._testOnly.__sc.generateRecoveryKey();
+    const stagedPreview = await vault.rotateRecoveryKey({
+      currentRecoveryKey: prep.recoveryDisplay,
+      newRecoveryKey: nextGen.display,
+      passphrase: PASSPHRASE,
+      records: []
+    });
+    await vault.rollbackRecoveryRotation({ rotationId: stagedPreview.rotationId });
     await assertRejects(async () => {
       await vaultB.restoreFromWraps({
         accountId: stored.accountId,
-        umkWraps: stored.umkWraps,
-        dekWraps: partialDeks,
+        umkWraps: stored.umkWraps.concat(stagedPreview.umkWraps),
+        dekWraps: stored.dekWraps.concat(stagedPreview.dekWraps.slice(0, 1)),
         passphrase: PASSPHRASE,
-        recoveryKey: prep.recoveryDisplay
+        recoveryKey: nextGen.display
       });
     }, 'restore rejects an incomplete DEK generation');
     const stB = await vaultB.status();
     assert(stB.configured !== true, 'incomplete restore leaves the device unconfigured');
+    const subsetChrome = makeChromeMock();
+    const subsetVault = loadVault(subsetChrome);
+    subsetVault._testOnly.setEnabled(true);
+    const subsetPrep = await subsetVault.prepareSetup();
+    await subsetVault.completeSetup({
+      passphrase: PASSPHRASE,
+      recoveryKeySavedConfirmed: true,
+      recoveryConfirm: subsetPrep.recoveryDisplay,
+      slotToRecordType: { '0': 'taste_profile', '1': 'taste_map' }
+    });
+    const subsetWraps = await subsetVault.getStoredWraps();
+    const subsetChromeB = makeChromeMock();
+    const subsetVaultB = loadVault(subsetChromeB);
+    subsetVaultB._testOnly.setEnabled(true);
+    const subsetRestored = await subsetVaultB.restoreFromWraps({
+      accountId: subsetWraps.accountId,
+      umkWraps: subsetWraps.umkWraps,
+      dekWraps: subsetWraps.dekWraps,
+      passphrase: PASSPHRASE,
+      recoveryKey: subsetPrep.recoveryDisplay
+    });
+    assert(subsetRestored.unlocked, 'restore accepts a vault configured with a subset of slots');
 
     const next = await vault._testOnly.__sc.generateRecoveryKey();
     const staged = await vault.rotateRecoveryKey({
@@ -1063,6 +1093,32 @@ async function main() {
     assert(committed.unlocked === false, 'commit after lock leaves the vault locked');
     const reopened = await vault.unlockWithRecovery(next.display);
     assert(reopened.unlocked, 'committed wraps unlock with the new recovery key');
+  }
+
+  // -----------------------------------------------------------------------
+  // Commit after lock and unlock drops the old key ring
+  // -----------------------------------------------------------------------
+  {
+    const chrome = makeChromeMock();
+    const vault = loadVault(chrome);
+    const prep = await setupUnlocked(vault);
+    const next = await vault._testOnly.__sc.generateRecoveryKey();
+    const staged = await vault.rotateRecoveryKey({
+      currentRecoveryKey: prep.recoveryDisplay,
+      newRecoveryKey: next.display,
+      passphrase: PASSPHRASE,
+      records: []
+    });
+    await vault.lock();
+    const unlockedOld = await vault.unlockWithPassphrase(PASSPHRASE);
+    assert(unlockedOld.unlocked, 'old vault unlocks before commit');
+    const committed = await vault.commitRecoveryRotation({
+      passphrase: PASSPHRASE,
+      rotationId: staged.rotationId
+    });
+    assert(committed.unlocked === false, 'commit after lock and unlock drops the old ring');
+    const reopened = await vault.unlockWithRecovery(next.display);
+    assert(reopened.unlocked, 'new recovery key unlocks after the dropped commit');
   }
 
   console.log('smoke-sync-vault: OK');

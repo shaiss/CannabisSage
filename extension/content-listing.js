@@ -71,7 +71,7 @@
   async function clearCompareSelection() {
     return enqueueCompare(async () => {
       const confirmed = await confirmCompareState();
-      if (confirmed !== 'ready') return false;
+      if (confirmed === 'failed') return false;
       const previous = state.selection.slice();
       state.selection = [];
       return persist(previous);

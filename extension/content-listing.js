@@ -27,8 +27,8 @@
   let storageListener = null;
   let active = false;
   let compareWrite = Promise.resolve();
-  let compareStateKnown = true;
-  let filtersStateKnown = true;
+  let compareStateKnown = false;
+  let filtersStateKnown = false;
 
   function getSelection() {
     return state.selection;
@@ -1221,7 +1221,14 @@
     if ((window.scrollY || 0) >= SOFT_UNLOCK_SCROLL_PX) noteBrowseEngagement();
 
     await CSI.storage.pruneExpiredCache();
-    state.selection = await CSI.storage.loadCompare();
+    try {
+      state.selection = await CSI.storage.loadCompareStrict();
+      compareStateKnown = true;
+    } catch (e) {
+      CSI.warn?.('loadCompare failed during listing init', e);
+      state.selection = [];
+      compareStateKnown = false;
+    }
     await refreshSavedUrls();
     await refreshDigestBadge();
     try {
@@ -1231,7 +1238,14 @@
       state.profile = { enabled: false };
     }
     await refreshTasteMap();
-    state.filters = await CSI.storage.loadFilters();
+    try {
+      state.filters = await CSI.storage.loadFiltersStrict();
+      filtersStateKnown = true;
+    } catch (e) {
+      CSI.warn?.('loadFilters failed during listing init', e);
+      state.filters = { ...CSI.storage.DEFAULT_FILTERS };
+      filtersStateKnown = false;
+    }
     await CSI.glossary.ensureGlossary();
 
     if (!tray) {

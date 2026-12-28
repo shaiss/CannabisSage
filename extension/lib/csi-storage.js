@@ -162,7 +162,7 @@
             .replace(/\/$/, '')
         }))
         .filter((p) => p.url);
-      await storageSetBestEffort({ [KEYS.COMPARE]: cleaned });
+      await storageSet({ [KEYS.COMPARE]: cleaned });
     });
   }
 
@@ -207,7 +207,7 @@
   async function saveTasteMap(map) {
     if (!syncedStoreUsesLocalQueue()) return proxySyncedStore('saveTaste', { map: map });
     return enqueueSyncedStore(KEYS.TASTE, async () => {
-      await storageSetBestEffort({ [KEYS.TASTE]: map });
+      await storageSet({ [KEYS.TASTE]: map });
     });
   }
 
@@ -219,7 +219,7 @@
   async function saveFilters(filters) {
     if (!syncedStoreUsesLocalQueue()) return proxySyncedStore('saveFilters', { filters: filters });
     return enqueueSyncedStore(KEYS.FILTERS, async () => {
-      await storageSetBestEffort({ [KEYS.FILTERS]: { ...DEFAULT_FILTERS, ...filters } });
+      await storageSet({ [KEYS.FILTERS]: { ...DEFAULT_FILTERS, ...filters } });
     });
   }
 

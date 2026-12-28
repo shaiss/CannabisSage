@@ -1323,6 +1323,29 @@
     });
   }
 
+  function pendingRotationMatchesRecovery(recoveryKey) {
+    return enqueueOp(async function () {
+      assertEnabled();
+      const local = storageArea('local');
+      if (!local) return false;
+      const got = await storageGet(local, 'csi_sync_vault_pending_rotation');
+      const pending = got.csi_sync_vault_pending_rotation;
+      if (!pending || !pending.account_id || recoveryKey == null) return false;
+      const wraps = (pending.umk_wraps || [])
+        .map(deserializeUmkWrap)
+        .filter(function (w) {
+          return w.wrap_kind === 'recovery';
+        });
+      if (!wraps.length) return false;
+      try {
+        await sc.unwrapUmkWithRecovery(wraps[0], recoveryKey);
+        return true;
+      } catch (e) {
+        return false;
+      }
+    });
+  }
+
   function hasPendingRotation() {
     return enqueueOp(async function () {
       const local = storageArea('local');
@@ -2056,6 +2079,7 @@
     commitRecoveryRotation: commitRecoveryRotation,
     rollbackRecoveryRotation: rollbackRecoveryRotation,
     hasPendingRotation: hasPendingRotation,
+    pendingRotationMatchesRecovery: pendingRotationMatchesRecovery,
     pendingRotationInfo: pendingRotationInfo,
     reencryptRecordsForPendingRotation: reencryptRecordsForPendingRotation,
     getUnlockedSyncKeys: getUnlockedSyncKeys,

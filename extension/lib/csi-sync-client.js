@@ -800,7 +800,52 @@
     return { ok: true };
   }
 
+  function openRollbackDb() {
+    const idb = global.indexedDB;
+    if (!idb || typeof idb.open !== 'function') return Promise.resolve(null);
+    return new Promise(function (resolve, reject) {
+      let req;
+      try {
+        req = idb.open('csi_sync_rotation_journal', 1);
+      } catch (e) {
+        resolve(null);
+        return;
+      }
+      req.onupgradeneeded = function () {
+        const db = req.result;
+        if (!db.objectStoreNames.contains('journal')) db.createObjectStore('journal');
+      };
+      req.onsuccess = function () {
+        resolve(req.result);
+      };
+      req.onerror = function () {
+        reject(SyncClientError());
+      };
+    });
+  }
+
+  function idbRequest(req) {
+    return new Promise(function (resolve, reject) {
+      req.onsuccess = function () {
+        resolve(req.result);
+      };
+      req.onerror = function () {
+        reject(SyncClientError());
+      };
+    });
+  }
+
   async function loadRotationRollback() {
+    const db = await openRollbackDb();
+    if (db) {
+      try {
+        const tx = db.transaction('journal', 'readonly');
+        const row = await idbRequest(tx.objectStore('journal').get(ROTATION_ROLLBACK_KEY));
+        if (row && typeof row === 'object') return row;
+      } finally {
+        db.close();
+      }
+    }
     const local = storageArea('local');
     if (!local) return null;
     const got = await storageGet(local, [ROTATION_ROLLBACK_KEY]);
@@ -809,12 +854,33 @@
   }
 
   async function saveRotationRollback(snapshot) {
+    const db = await openRollbackDb();
+    if (db) {
+      try {
+        const tx = db.transaction('journal', 'readwrite');
+        await idbRequest(tx.objectStore('journal').put(snapshot, ROTATION_ROLLBACK_KEY));
+      } finally {
+        db.close();
+      }
+      const local = storageArea('local');
+      if (local) await storageRemove(local, [ROTATION_ROLLBACK_KEY]);
+      return;
+    }
     const local = storageArea('local');
     if (!local) throw SyncClientError();
     await storageSet(local, { [ROTATION_ROLLBACK_KEY]: snapshot });
   }
 
   async function clearRotationRollback() {
+    const db = await openRollbackDb();
+    if (db) {
+      try {
+        const tx = db.transaction('journal', 'readwrite');
+        await idbRequest(tx.objectStore('journal').delete(ROTATION_ROLLBACK_KEY));
+      } finally {
+        db.close();
+      }
+    }
     const local = storageArea('local');
     if (!local) return;
     await storageRemove(local, [ROTATION_ROLLBACK_KEY]);
@@ -847,20 +913,59 @@
 
   async function serverRotationState(authSubject, currentProof, newProof) {
     const next = await probeAuthProof(authSubject, newProof);
+    if (currentProof && newProof && currentProof === newProof) return 'unknown';
     if (next === 'ok') return 'rotated';
     if (next !== 'unauthorized') return 'unknown';
     const prev = await probeAuthProof(authSubject, currentProof);
     if (prev === 'ok') return 'unchanged';
-    if (prev === 'unauthorized') return 'unchanged';
     return 'unknown';
   }
 
+  function wrapNonce(wrap) {
+    if (!wrap) return '';
+    return typeof wrap.nonce === 'string' ? wrap.nonce : bytesToBase64Url(wrap.nonce);
+  }
+
+  async function reconcileUploadedRotationWraps(session, snapshot) {
+    const remoteKeys = await downloadKeyWraps();
+    const remoteDeks = await downloadDekWraps();
+    snapshot.uploadedUmkWraps = [];
+    snapshot.uploadedDekWraps = [];
+    const intendedKeys = snapshot.newUmkWraps || [];
+    for (let i = 0; i < intendedKeys.length; i++) {
+      const intended = intendedKeys[i];
+      const hit = remoteKeys.filter(function (row) {
+        return row.wrap_id === intended.wrap_id && row.key_version === intended.key_version;
+      })[0];
+      if (hit && (!intended.nonce || wrapNonce(hit) === intended.nonce)) {
+        snapshot.uploadedUmkWraps.push(intended);
+      }
+    }
+    const intendedDeks = snapshot.newDekWraps || [];
+    for (let i = 0; i < intendedDeks.length; i++) {
+      const intended = intendedDeks[i];
+      const hit = remoteDeks.filter(function (row) {
+        return (
+          row.dek_slot === intended.dek_slot &&
+          row.umk_key_version === intended.umk_key_version &&
+          row.dek_key_version === intended.dek_key_version
+        );
+      })[0];
+      if (hit && intended.nonce && wrapNonce(hit) === intended.nonce) {
+        snapshot.uploadedDekWraps.push(intended);
+      }
+    }
+  }
+
   async function deleteUploadedRotationWraps(session, snapshot) {
-    const umkWraps = snapshot && Array.isArray(snapshot.newUmkWraps) ? snapshot.newUmkWraps : [];
+    await reconcileUploadedRotationWraps(session, snapshot);
+    const umkWraps =
+      snapshot && Array.isArray(snapshot.uploadedUmkWraps) ? snapshot.uploadedUmkWraps : [];
     for (let i = 0; i < umkWraps.length; i++) {
       await deleteRemoteKeyWrap(session, umkWraps[i]);
     }
-    const dekWraps = snapshot && Array.isArray(snapshot.newDekWraps) ? snapshot.newDekWraps : [];
+    const dekWraps =
+      snapshot && Array.isArray(snapshot.uploadedDekWraps) ? snapshot.uploadedDekWraps : [];
     for (let i = 0; i < dekWraps.length; i++) {
       await deleteRemoteDekWrap(session, dekWraps[i]);
     }
@@ -878,6 +983,24 @@
       })[0];
       if (!olderWire) continue;
       const older = normalizeRecordRow(olderWire);
+      const remote = await findRemoteRecord(session, newer.record_id);
+      if (!remote) continue;
+      if (remote.record_version === older.record_version) continue;
+      if (remote.record_version > newer.record_version) {
+        const dek = keys.deks[remote.dek_slot];
+        if (!dek) throw SyncClientError('missing_dek');
+        try {
+          await sc.decryptRecord(normalizeRecordRow(remote), dek, {
+            slotToRecordType: keys.slotToRecordType
+          });
+          continue;
+        } catch (e) {
+          throw SyncClientError('rotate_failed');
+        }
+      }
+      if (remote.record_version !== newer.record_version) {
+        throw SyncClientError('rotate_failed');
+      }
       const dek = keys.deks[older.dek_slot];
       if (!dek) throw SyncClientError('missing_dek');
       const plain = await sc.decryptRecord(older, dek, {
@@ -904,7 +1027,20 @@
         nonce: restored.nonce,
         ciphertext: restored.ciphertext
       });
-      if (!put.ok) throw SyncClientError('rotate_failed');
+      if (!put.ok) {
+        const again = await findRemoteRecord(session, newer.record_id);
+        if (again && again.record_version > newer.record_version) {
+          try {
+            await sc.decryptRecord(normalizeRecordRow(again), dek, {
+              slotToRecordType: keys.slotToRecordType
+            });
+            continue;
+          } catch (e) {
+            throw SyncClientError('rotate_failed');
+          }
+        }
+        throw SyncClientError('rotate_failed');
+      }
     }
   }
 
@@ -995,8 +1131,13 @@
     const vaultRecovery = opts.vaultRecoveryKey || opts.currentRecoveryKey;
     const currentProof = await deriveProofB64(opts.currentRecoveryKey);
     const newProof = await deriveProofB64(opts.newRecoveryKey);
+    if (currentProof === newProof) throw SyncClientError('rotate_failed');
 
     if (vault.hasPendingRotation && (await vault.hasPendingRotation())) {
+      if (vault.pendingRotationMatchesRecovery) {
+        const matches = await vault.pendingRotationMatchesRecovery(opts.newRecoveryKey);
+        if (!matches) throw SyncClientError('rotate_failed');
+      }
       const pendingState = await serverRotationState(meta.auth_subject, currentProof, newProof);
       const pendingSnap = await loadRotationRollback();
       if (pendingState === 'rotated') {
@@ -1031,15 +1172,22 @@
       records: remoteRows,
       uploaded: [],
       newUmkWraps: (rotated.umkWraps || []).map(function (wrap) {
-        return { wrap_id: wrap.wrap_id, key_version: wrap.key_version };
+        return {
+          wrap_id: wrap.wrap_id,
+          key_version: wrap.key_version,
+          nonce: wrapNonce(wrap)
+        };
       }),
       newDekWraps: (rotated.dekWraps || []).map(function (wrap) {
         return {
           dek_slot: wrap.dek_slot,
           umk_key_version: wrap.umk_key_version,
-          dek_key_version: wrap.dek_key_version
+          dek_key_version: wrap.dek_key_version,
+          nonce: wrapNonce(wrap)
         };
       }),
+      uploadedUmkWraps: [],
+      uploadedDekWraps: [],
       previousUmkWraps: (rotated.previous || []).map(function (wrap) {
         return { wrap_id: wrap.wrap_id, key_version: wrap.key_version };
       }),
@@ -1053,12 +1201,18 @@
     };
     await saveRotationRollback(snapshot);
     let serverRotated = false;
+    let resolvedState = null;
     try {
       await uploadKeyWraps(rotated.umkWraps || [rotated.current]);
       await uploadDekWraps(rotated.dekWraps || []);
       const newRecords = rotated.records || [];
       for (let i = 0; i < newRecords.length; i++) {
         const row = newRecords[i];
+        snapshot.uploaded.push({
+          record_id: row.record_id,
+          record_version: row.record_version
+        });
+        await saveRotationRollback(snapshot);
         const put = await putRecordOnce(session, {
           record_id: row.record_id,
           dek_slot: row.dek_slot,
@@ -1070,11 +1224,6 @@
           ciphertext: row.ciphertext
         });
         if (!put.ok) throw SyncClientError('rotate_failed');
-        snapshot.uploaded.push({
-          record_id: row.record_id,
-          record_version: row.record_version
-        });
-        await saveRotationRollback(snapshot);
       }
       let res;
       try {
@@ -1092,17 +1241,22 @@
       if (res && res.ok) {
         serverRotated = true;
       } else {
-        const state = await serverRotationState(meta.auth_subject, currentProof, newProof);
-        if (state === 'rotated') serverRotated = true;
-        else if (state === 'unchanged') {
-          throw SyncClientError(res && res.status === 401 ? 'unauthorized' : 'rotate_failed');
+        resolvedState = await serverRotationState(meta.auth_subject, currentProof, newProof);
+        if (resolvedState === 'rotated') serverRotated = true;
+        else if (resolvedState === 'unchanged') {
+          const rejected = SyncClientError(res && res.status === 401 ? 'unauthorized' : 'rotate_failed');
+          rejected.rotationState = resolvedState;
+          throw rejected;
         } else {
           throw SyncClientError('rotate_failed');
         }
       }
     } catch (e) {
       if (!serverRotated) {
-        const state = await serverRotationState(meta.auth_subject, currentProof, newProof);
+        const state =
+          resolvedState ||
+          (e && e.rotationState) ||
+          (await serverRotationState(meta.auth_subject, currentProof, newProof));
         if (state === 'rotated') {
           serverRotated = true;
         } else if (state === 'unchanged') {
@@ -1355,9 +1509,11 @@
         const saved = await loadVersions();
         saved[opts.recordId] = recordVersion;
         await saveVersions(saved);
-        const bases = await loadBases();
-        bases[opts.recordId] = payload;
-        await saveBases(bases);
+        if (opts.persistBase !== false) {
+          const bases = await loadBases();
+          bases[opts.recordId] = payload;
+          await saveBases(bases);
+        }
         return {
           ok: true,
           record: res.body && res.body.record,
@@ -1714,7 +1870,8 @@
         schemaVersion: remoteRow.schema_version || 1,
         payload: nextPayload,
         localPayload: localValue,
-        expectedRecordVersion: remoteRow.record_version
+        expectedRecordVersion: remoteRow.record_version,
+        persistBase: false
       });
       const uploadedPayload = uploaded.payload !== undefined ? uploaded.payload : nextPayload;
       await assertStillUnlocked(startedGen);

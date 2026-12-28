@@ -988,6 +988,14 @@ async function main() {
       await client.rotateAuthProof({
         currentRecoveryKey: recovery.display,
         vaultRecoveryKey: prepared.recoveryDisplay,
+        newRecoveryKey: recovery.display,
+        passphrase: PASSPHRASE
+      });
+    }, 'rotation rejects an unchanged recovery key');
+    await assertRejects(async () => {
+      await client.rotateAuthProof({
+        currentRecoveryKey: recovery.display,
+        vaultRecoveryKey: prepared.recoveryDisplay,
         newRecoveryKey: newRecovery.display,
         passphrase: 'wrong horse battery staple!!'
       });

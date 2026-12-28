@@ -918,6 +918,21 @@
       filterBar.querySelector('#csi-sort').value = state.filters.sortBy || 'default';
     };
     syncInputs();
+    const readFilterInputs = () => ({
+      minThc: filterBar.querySelector('#csi-min-thc').value,
+      mustIncludeTerpene: filterBar.querySelector('#csi-must-terp').value.trim(),
+      excludeTerpene: filterBar.querySelector('#csi-excl-terp').value.trim(),
+      maxDollarsPerMg: filterBar.querySelector('#csi-max-dpm').value,
+      sortBy: filterBar.querySelector('#csi-sort').value
+    });
+    let filterFallbackInputs = filtersStateKnown ? null : readFilterInputs();
+    const filterInputsUnchanged = (current, previous) =>
+      !!previous &&
+      current.minThc === previous.minThc &&
+      current.mustIncludeTerpene === previous.mustIncludeTerpene &&
+      current.excludeTerpene === previous.excludeTerpene &&
+      current.maxDollarsPerMg === previous.maxDollarsPerMg &&
+      current.sortBy === previous.sortBy;
 
     const filterStatus = filterBar.querySelector('#csi-filter-status');
     const applyBtn = filterBar.querySelector('#csi-apply-filters');
@@ -940,6 +955,7 @@
       try {
         state.filters = await CSI.storage.loadFiltersStrict();
         filtersStateKnown = true;
+        filterFallbackInputs = null;
         syncInputs();
         applyFiltersAndSort();
       } catch (e) {
@@ -953,8 +969,13 @@
       try {
         state.filters = await CSI.storage.loadFiltersStrict();
         filtersStateKnown = true;
-        syncInputs();
-        applyFiltersAndSort();
+        const pending = readFilterInputs();
+        const keepEdits = filterFallbackInputs && !filterInputsUnchanged(pending, filterFallbackInputs);
+        filterFallbackInputs = null;
+        if (!keepEdits) {
+          syncInputs();
+          applyFiltersAndSort();
+        }
         return 'refreshed';
       } catch (e) {
         CSI.warn?.('loadFilters failed', e);
@@ -962,13 +983,7 @@
       }
     };
     applyBtn.addEventListener('click', async () => {
-      const next = {
-        minThc: filterBar.querySelector('#csi-min-thc').value,
-        mustIncludeTerpene: filterBar.querySelector('#csi-must-terp').value.trim(),
-        excludeTerpene: filterBar.querySelector('#csi-excl-terp').value.trim(),
-        maxDollarsPerMg: filterBar.querySelector('#csi-max-dpm').value,
-        sortBy: filterBar.querySelector('#csi-sort').value
-      };
+      const next = readFilterInputs();
       applyBtn.disabled = true;
       resetBtn.disabled = true;
       await enqueueFilterWrite(async () => {
@@ -985,6 +1000,7 @@
           await CSI.storage.saveFilters(next);
           state.filters = next;
           filtersStateKnown = true;
+          filterFallbackInputs = null;
           showFilterStatus('');
           syncInputs();
           applyFiltersAndSort();
@@ -1014,6 +1030,7 @@
           await CSI.storage.saveFilters(next);
           state.filters = next;
           filtersStateKnown = true;
+          filterFallbackInputs = null;
           showFilterStatus('');
           syncInputs();
           applyFiltersAndSort();

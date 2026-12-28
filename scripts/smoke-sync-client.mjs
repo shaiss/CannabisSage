@@ -98,6 +98,7 @@ async function unlockVault(vault) {
     recoveryConfirm: prepared.recoveryDisplay
   });
   assert(setup.unlocked, 'vault unlocked');
+  setup.recoveryDisplay = prepared.recoveryDisplay;
   return setup;
 }
 
@@ -223,8 +224,15 @@ function makeMockApi() {
       return json(200, { wrap: Object.assign({ account_id: accountId }, body) });
     }
     if (path === '/api/sync/key-wraps' && method === 'GET') {
-      const items = [...(state.keyWraps.get(accountId)?.values() || [])];
+      const items = [...(state.keyWraps.get(accountId)?.values() || [])].map((row) =>
+        Object.assign({ account_id: accountId }, row)
+      );
       return json(200, { wraps: items, next_cursor: null });
+    }
+    if (path === '/api/sync/key-wraps' && method === 'DELETE') {
+      const m = state.keyWraps.get(accountId);
+      if (m) m.delete(body.wrap_id);
+      return json(200, { ok: true });
     }
     if (path === '/api/sync/dek-wraps' && method === 'PUT') {
       if (!state.dekWraps.has(accountId)) state.dekWraps.set(accountId, new Map());
@@ -233,8 +241,21 @@ function makeMockApi() {
       return json(200, { wrap: Object.assign({ account_id: accountId }, body) });
     }
     if (path === '/api/sync/dek-wraps' && method === 'GET') {
-      const items = [...(state.dekWraps.get(accountId)?.values() || [])];
+      const items = [...(state.dekWraps.get(accountId)?.values() || [])].map((row) =>
+        Object.assign({ account_id: accountId }, row)
+      );
       return json(200, { wraps: items, next_cursor: null });
+    }
+    if (path === '/api/sync/dek-wraps' && method === 'DELETE') {
+      const key = `${body.dek_slot}:${body.umk_key_version}:${body.dek_key_version}`;
+      const m = state.dekWraps.get(accountId);
+      if (m) m.delete(key);
+      return json(200, { ok: true });
+    }
+    if (path === '/api/sync/records' && method === 'DELETE') {
+      const m = state.records.get(accountId);
+      if (m) m.delete(body.record_id);
+      return json(200, { ok: true });
     }
     if (path === '/api/sync/records' && method === 'PUT') {
       if (!state.records.has(accountId)) state.records.set(accountId, new Map());
@@ -330,11 +351,13 @@ async function main() {
     const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
     client._testOnly.setEnabled(true);
     vault._testOnly.setEnabled(true);
-    await unlockVault(vault);
+    const unlocked = await unlockVault(vault);
 
     const recovery = await sc.generateRecoveryKey();
     const enabled = await client.enableAndRegister({
       recoveryKey: recovery.display,
+      vaultRecoveryKey: unlocked.recoveryDisplay,
+      passphrase: PASSPHRASE,
       authSubject: '0123456789abcdef0123456789abcdef'
     });
     assert(enabled.accountId, 'register returns accountId');
@@ -362,7 +385,9 @@ async function main() {
 
     const loggedIn = await client.login({
       authSubject: '0123456789abcdef0123456789abcdef',
-      recoveryKey: recovery.display
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: unlocked.recoveryDisplay,
+      passphrase: PASSPHRASE
     });
     assert(loggedIn.accountId === enabled.accountId, 'login same account');
 
@@ -398,6 +423,8 @@ async function main() {
     const rec = await sc.generateRecoveryKey();
     await client.enableAndRegister({
       recoveryKey: rec.display,
+      vaultRecoveryKey: prepared.recoveryDisplay,
+      passphrase: PASSPHRASE,
       authSubject: 'cccccccccccccccccccccccccccccccc'
     });
     assert((await client._testOnly.loadBearer()) != null, 'bearer present before idle');
@@ -430,15 +457,24 @@ async function main() {
     // this smoke so deriveAuthProof is exercised explicitly.
     const reg = await client.enableAndRegister({
       recoveryKey: recovery.display,
+      vaultRecoveryKey: prepared.recoveryDisplay,
+      passphrase: PASSPHRASE,
       authSubject: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
     });
 
     const meta = vault._testOnly.getMeta();
+    assert(meta.account_id === reg.accountId, 'vault wraps rebound to server account');
     const slotMap = meta.slot_to_record_type;
     await client.uploadKeyWraps(meta.umk_wraps);
     await client.uploadDekWraps(meta.dek_wraps);
     assert(api.state.keyWraps.get(reg.accountId).size >= 1, 'key wraps uploaded');
     assert(api.state.dekWraps.get(reg.accountId).size >= 1, 'dek wraps uploaded');
+
+    const downloaded = await client.downloadKeyWraps();
+    assert(downloaded[0].nonce instanceof Uint8Array, 'downloaded wrap nonce decoded');
+    const recWrap = downloaded.find((w) => w.wrap_kind === 'recovery');
+    const opened = await sc.unwrapUmkWithRecovery(recWrap, prepared.recoveryDisplay);
+    assert(opened, 'downloaded recovery wrap unwraps under server account');
 
     const ring = vault._testOnly.getRing();
     const dek = ring.getDek(0);
@@ -490,6 +526,55 @@ async function main() {
     });
     assert(conflicted.ok, 'conflict merge retries succeed');
     assert(conflicted.recordVersion === 3, 'conflict merge bumps past remote');
+    assert(conflicted.merged === true, 'conflict merge reports preserved local edit');
+    const mergedRow = api.state.records.get(reg.accountId).get(recordId);
+    const mergedPlain = await sc.decryptRecord(
+      {
+        account_id: accountId,
+        record_id: recordId,
+        dek_slot: 0,
+        key_version: mergedRow.key_version,
+        record_version: mergedRow.record_version,
+        format_version: mergedRow.format_version,
+        nonce: Buffer.from(mergedRow.nonce, 'base64url'),
+        ciphertext: Buffer.from(mergedRow.ciphertext, 'base64url')
+      },
+      dek,
+      { slotToRecordType: slotMap }
+    );
+    assert(
+      mergedPlain.payload.goals && mergedPlain.payload.goals[0] === 'local',
+      'conflict merge keeps the local edit'
+    );
+
+    const goneId = webcrypto.randomUUID();
+    await client.uploadRecordWithConflictMerge({
+      dek,
+      accountId,
+      recordId: goneId,
+      dekSlot: 0,
+      keyVersion: 1,
+      expectedRecordVersion: 0,
+      recordType: 'taste_profile',
+      schemaVersion: 2,
+      payload: { gone: true },
+      slotToRecordType: slotMap
+    });
+    api.state.records.get(reg.accountId).delete(goneId);
+    await assertRejects(async () => {
+      await client.uploadRecordWithConflictMerge({
+        dek,
+        accountId,
+        recordId: goneId,
+        dekSlot: 0,
+        keyVersion: 1,
+        expectedRecordVersion: 1,
+        recordType: 'taste_profile',
+        schemaVersion: 2,
+        payload: { gone: false },
+        slotToRecordType: slotMap
+      });
+    }, 'deleted remote record is not recreated');
 
     for (let i = 0; i < 3; i++) {
       await client.uploadRecordWithConflictMerge({
@@ -534,10 +619,12 @@ async function main() {
     const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
     client._testOnly.setEnabled(true);
     vault._testOnly.setEnabled(true);
-    await unlockVault(vault);
+    const unlockedExport = await unlockVault(vault);
     const rec = await sc.generateRecoveryKey();
     await client.enableAndRegister({
       recoveryKey: rec.display,
+      vaultRecoveryKey: unlockedExport.recoveryDisplay,
+      passphrase: PASSPHRASE,
       authSubject: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
     });
 
@@ -638,6 +725,138 @@ async function main() {
       passwords.every((el) => el.attrs.autocomplete === 'off'),
       'password inputs autocomplete=off'
     );
+  }
+
+
+  // -----------------------------------------------------------------------
+  // Runtime messages resolve vault keys; expiry and lock races drop bearer
+  // -----------------------------------------------------------------------
+  {
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const prepared = await vault.prepareSetup();
+    await vault.completeSetup({
+      passphrase: PASSPHRASE,
+      recoveryKeySavedConfirmed: true,
+      recoveryConfirm: prepared.recoveryDisplay
+    });
+    const recovery = await sc.generateRecoveryKey();
+    const reg = await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: prepared.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    assert(reg.authSubject.length === 32, 'derived auth subject length');
+    const again = await sc.deriveAuthSubject(await sc.decodeRecoveryKey(recovery.display));
+    assert(again === reg.authSubject, 'auth subject recoverable from recovery key');
+
+    const meta = vault._testOnly.getMeta();
+    await client.uploadKeyWraps(meta.umk_wraps);
+    await client.uploadDekWraps(meta.dek_wraps);
+    const recordId = webcrypto.randomUUID();
+    const sender = { id: RUNTIME_ID };
+    const uploaded = await client.handleRuntimeMessage(
+      {
+        type: 'CSI_SYNC_CLIENT',
+        op: 'uploadRecord',
+        payload: {
+          recordId,
+          dekSlot: 0,
+          recordType: 'taste_profile',
+          schemaVersion: 2,
+          payload: { goals: ['runtime'] }
+        }
+      },
+      sender
+    );
+    assert(uploaded && uploaded.ok, 'runtime upload resolves vault DEK');
+
+    const downloaded = await client.handleRuntimeMessage(
+      { type: 'CSI_SYNC_CLIENT', op: 'downloadAndDecryptRecords', payload: {} },
+      sender
+    );
+    assert(downloaded && downloaded.ok && downloaded.records.length >= 1, 'runtime decrypt uses vault DEKs');
+
+    const bearer = await client._testOnly.loadBearer();
+    bearer.expires_at = new Date(Date.now() - 1000).toISOString();
+    chrome.storage.session._store[client.BEARER_SESSION_KEY] = bearer;
+    const expired = await client.status();
+    assert(expired.loggedIn === false, 'expired bearer reports logged out');
+  }
+
+  {
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    let release;
+    let holdLogin = false;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    const { client, vault, crypto: sc } = loadClient(chrome, async (url, init) => {
+      if (holdLogin && String(url).includes('/api/sync/auth/login')) await gate;
+      return api.fetchFn(url, init);
+    });
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const unlockedRace = await unlockVault(vault);
+    const recovery = await sc.generateRecoveryKey();
+    await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: unlockedRace.recoveryDisplay,
+      passphrase: PASSPHRASE,
+      authSubject: 'dddddddddddddddddddddddddddddddd'
+    });
+    await client.logout();
+    holdLogin = true;
+    const pending = client.login({
+      authSubject: 'dddddddddddddddddddddddddddddddd',
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: unlockedRace.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    await vault.lock();
+    release();
+    await assertRejects(() => pending, 'login finishing after lock is rejected');
+    assert((await client._testOnly.loadBearer()) == null, 'lock race stores no bearer');
+  }
+
+  // -----------------------------------------------------------------------
+  // Fresh device can log in and restore wraps with recovery + passphrase
+  // -----------------------------------------------------------------------
+  {
+    const api = makeMockApi();
+    const chromeA = makeChromeMock();
+    const a = loadClient(chromeA, api.fetchFn);
+    a.client._testOnly.setEnabled(true);
+    a.vault._testOnly.setEnabled(true);
+    const unlocked = await unlockVault(a.vault);
+    const recovery = await a.crypto.generateRecoveryKey();
+    const reg = await a.client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: unlocked.recoveryDisplay,
+      passphrase: PASSPHRASE,
+      authSubject: 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'
+    });
+    const meta = a.vault._testOnly.getMeta();
+    await a.client.uploadKeyWraps(meta.umk_wraps);
+    await a.client.uploadDekWraps(meta.dek_wraps);
+
+    const chromeB = makeChromeMock();
+    const b = loadClient(chromeB, api.fetchFn);
+    b.client._testOnly.setEnabled(true);
+    b.vault._testOnly.setEnabled(true);
+    const restored = await b.client.login({
+      authSubject: reg.authSubject,
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: unlocked.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    assert(restored.accountId === reg.accountId, 'fresh device login restores account');
+    const st = await b.vault.status();
+    assert(st.configured && st.unlocked, 'fresh device vault restored and unlocked');
   }
 
   console.log(`smoke-sync-client: OK (${checks} checks)`);

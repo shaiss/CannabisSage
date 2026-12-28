@@ -21,8 +21,9 @@ import {
   isCanonicalUuid,
   parseByteField,
   parseDekSlot,
-  parseListLimit,
   parseUuidListCursor,
+  parseRecordListLimit,
+  fitRecordPageBytes,
   parseNonNegativeInt,
   parsePgInt,
   parsePositiveInt
@@ -30,15 +31,15 @@ import {
 
 export const dynamic = 'force-dynamic';
 
-function rateLimited(
-  req: NextRequest,
-  accountId: string,
-  action: string
-): Response | null {
+function ipRateLimited(req: NextRequest, action: string): Response | null {
   const ip = clientIp(req);
   if (!getCrudIpRateLimiter().check(`${action}:ip:${ip}`)) {
     return noStoreJson(SyncAuthErrors.tooMany, 429);
   }
+  return null;
+}
+
+function accountRateLimited(accountId: string, action: string): Response | null {
   if (!getCrudSubjectRateLimiter().check(`${action}:account:${accountId}`)) {
     return noStoreJson(SyncAuthErrors.tooMany, 429);
   }
@@ -54,13 +55,16 @@ export async function GET(req: NextRequest) {
   }
 
   try {
+    const ipLimited = ipRateLimited(req, 'records');
+    if (ipLimited) return ipLimited;
+
     const auth = await requireActiveSession(req);
     if (!auth.ok) return auth.response;
 
-    const limited = rateLimited(req, auth.session.accountId, 'records');
+    const limited = accountRateLimited(auth.session.accountId, 'records');
     if (limited) return limited;
 
-    const limit = parseListLimit(req.nextUrl.searchParams.get('limit'));
+    const limit = parseRecordListLimit(req.nextUrl.searchParams.get('limit'));
     const parsedCursor = parseUuidListCursor(req.nextUrl.searchParams.get('cursor'));
     if (!parsedCursor.ok) {
       return noStoreJson(SyncAuthErrors.badRequest, 400);
@@ -71,9 +75,13 @@ export async function GET(req: NextRequest) {
       limit,
       cursor: parsedCursor.cursor
     });
+    const fitted = fitRecordPageBytes(
+      page.items.map(encodeRecord),
+      page.nextCursor
+    );
     return noStoreJson({
-      records: page.items.map(encodeRecord),
-      next_cursor: page.nextCursor
+      records: fitted.records,
+      next_cursor: fitted.next_cursor
     });
   } catch {
     return noStoreJson(SyncAuthErrors.server, 500);
@@ -86,10 +94,13 @@ export async function PUT(req: NextRequest) {
   }
 
   try {
+    const ipLimited = ipRateLimited(req, 'records');
+    if (ipLimited) return ipLimited;
+
     const auth = await requireActiveSession(req);
     if (!auth.ok) return auth.response;
 
-    const limited = rateLimited(req, auth.session.accountId, 'records');
+    const limited = accountRateLimited(auth.session.accountId, 'records');
     if (limited) return limited;
 
     const body = await readJsonBody(req, MAX_SYNC_DATA_BODY_BYTES);
@@ -146,10 +157,13 @@ export async function DELETE(req: NextRequest) {
   }
 
   try {
+    const ipLimited = ipRateLimited(req, 'records');
+    if (ipLimited) return ipLimited;
+
     const auth = await requireActiveSession(req);
     if (!auth.ok) return auth.response;
 
-    const limited = rateLimited(req, auth.session.accountId, 'records');
+    const limited = accountRateLimited(auth.session.accountId, 'records');
     if (limited) return limited;
 
     const body = await readJsonBody(req, MAX_SYNC_DATA_BODY_BYTES);

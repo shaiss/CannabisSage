@@ -28,15 +28,15 @@ import {
 
 export const dynamic = 'force-dynamic';
 
-function rateLimited(
-  req: NextRequest,
-  accountId: string,
-  action: string
-): Response | null {
+function ipRateLimited(req: NextRequest, action: string): Response | null {
   const ip = clientIp(req);
   if (!getCrudIpRateLimiter().check(`${action}:ip:${ip}`)) {
     return noStoreJson(SyncAuthErrors.tooMany, 429);
   }
+  return null;
+}
+
+function accountRateLimited(accountId: string, action: string): Response | null {
   if (!getCrudSubjectRateLimiter().check(`${action}:account:${accountId}`)) {
     return noStoreJson(SyncAuthErrors.tooMany, 429);
   }
@@ -52,10 +52,13 @@ export async function GET(req: NextRequest) {
   }
 
   try {
+    const ipLimited = ipRateLimited(req, 'dek-wraps');
+    if (ipLimited) return ipLimited;
+
     const auth = await requireActiveSession(req);
     if (!auth.ok) return auth.response;
 
-    const limited = rateLimited(req, auth.session.accountId, 'dek-wraps');
+    const limited = accountRateLimited(auth.session.accountId, 'dek-wraps');
     if (limited) return limited;
 
     const limit = parseListLimit(req.nextUrl.searchParams.get('limit'));
@@ -84,10 +87,13 @@ export async function PUT(req: NextRequest) {
   }
 
   try {
+    const ipLimited = ipRateLimited(req, 'dek-wraps');
+    if (ipLimited) return ipLimited;
+
     const auth = await requireActiveSession(req);
     if (!auth.ok) return auth.response;
 
-    const limited = rateLimited(req, auth.session.accountId, 'dek-wraps');
+    const limited = accountRateLimited(auth.session.accountId, 'dek-wraps');
     if (limited) return limited;
 
     const body = await readJsonBody(req, MAX_SYNC_DATA_BODY_BYTES);
@@ -138,10 +144,13 @@ export async function DELETE(req: NextRequest) {
   }
 
   try {
+    const ipLimited = ipRateLimited(req, 'dek-wraps');
+    if (ipLimited) return ipLimited;
+
     const auth = await requireActiveSession(req);
     if (!auth.ok) return auth.response;
 
-    const limited = rateLimited(req, auth.session.accountId, 'dek-wraps');
+    const limited = accountRateLimited(auth.session.accountId, 'dek-wraps');
     if (limited) return limited;
 
     const body = await readJsonBody(req, MAX_SYNC_DATA_BODY_BYTES);

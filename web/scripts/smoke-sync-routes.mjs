@@ -1024,6 +1024,35 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
   eq(capped.body.records.length, 5, 'limit capped; all fit in one page');
   eq(capped.body.next_cursor, null, 'capped full page next_cursor null');
 
+  const bigIds = [];
+  for (let i = 0; i < 34; i++) {
+    const id = crypto.randomUUID();
+    bigIds.push(id);
+    const put = await routes.records.PUT(
+      bearerReq(token, {
+        record_id: id,
+        dek_slot: 0,
+        key_version: 1,
+        format_version: 1,
+        record_version: 1,
+        expected_record_version: 0,
+        nonce: b64url(opaqueNonce()),
+        ciphertext: b64url(crypto.randomBytes(65536))
+      })
+    );
+    eq(put.status, 200, `byte-budget seed ${i}`);
+  }
+  const budgetPage = await routes.records.GET(
+    bearerReq(token, undefined, { query: { limit: '100' } })
+  );
+  eq(budgetPage.status, 200, 'byte-budget page 200');
+  ok(budgetPage.body.records.length <= 32, 'record page capped at 32 rows');
+  ok(
+    Buffer.byteLength(JSON.stringify(budgetPage.body), 'utf8') <= Math.floor(2.5 * 1024 * 1024),
+    'record page stays within 2.5 MB'
+  );
+  ok(budgetPage.body.next_cursor, 'byte-budget page exposes next_cursor');
+
   const badRecordCursor = await routes.records.GET(
     bearerReq(token, undefined, { query: { cursor: 'not-a-uuid' } })
   );
@@ -1163,6 +1192,10 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
     bearerReq(token, undefined, { headers: { 'x-forwarded-for': '203.0.113.50' } })
   );
   eq(second.status, 429, 'second records GET same IP rate limited');
+  const unauth = await records.GET(
+    makeRequest({ headers: { 'x-forwarded-for': '203.0.113.50' } })
+  );
+  eq(unauth.status, 429, 'IP limit runs before session lookup');
 });
 
 console.log(`smoke-sync-routes: OK (${checks} checks)`);

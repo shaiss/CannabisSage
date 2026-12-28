@@ -579,8 +579,378 @@
       configured: !!(meta && meta.account_id),
       unlocked: unlocked,
       lockedReason: unlocked ? null : lockedReason,
-      idleTimeoutMs: idleTimeoutOrDefault(meta && meta.idle_timeout_ms)
+      idleTimeoutMs: idleTimeoutOrDefault(meta && meta.idle_timeout_ms),
+      lockGeneration: lockEpoch,
+      accountId: meta && meta.account_id ? meta.account_id : null
     };
+  }
+
+  async function requireUnlockedRing() {
+    await ensureMetaLoaded();
+    if (lockedReason !== 'manual' && lockedReason !== 'idle') {
+      await tryRestoreFromSession();
+    }
+    if (!ring || ring.isLocked()) throw SyncVaultError('locked');
+  }
+
+  /**
+   * Service-worker only. Returns live CryptoKeys for the unlocked vault.
+   * Callers must not send these keys across chrome.runtime messaging.
+   */
+  function getUnlockedSyncKeys() {
+    return enqueueOp(async function () {
+      assertEnabled();
+      await requireUnlockedRing();
+      const slotMap =
+        (meta && meta.slot_to_record_type) || DEFAULT_SLOT_TO_RECORD_TYPE;
+      const deks = {};
+      const slotKeys = Object.keys(slotMap);
+      for (let i = 0; i < slotKeys.length; i++) {
+        const slot = Number(slotKeys[i]);
+        deks[slot] = ring.getDek(slot);
+      }
+      return {
+        accountId: meta.account_id,
+        deks: deks,
+        slotToRecordType: slotMap,
+        umkKeyVersion: meta.umk_key_version,
+        dekKeyVersion: meta.dek_key_version,
+        lockGeneration: lockEpoch
+      };
+    });
+  }
+
+  function touchUnlocked() {
+    return enqueueOp(async function () {
+      assertEnabled();
+      await requireUnlockedRing();
+      ring.touch();
+      const slotMap =
+        (meta && meta.slot_to_record_type) || DEFAULT_SLOT_TO_RECORD_TYPE;
+      const deks = {};
+      const slotKeys = Object.keys(slotMap);
+      for (let i = 0; i < slotKeys.length; i++) {
+        const slot = Number(slotKeys[i]);
+        deks[slot] = ring.getDek(slot);
+      }
+      await persistSessionKeys({
+        accountId: meta.account_id,
+        umk: ring.getUmk(),
+        deks: deks,
+        umkKeyVersion: meta.umk_key_version,
+        dekKeyVersion: meta.dek_key_version,
+        idleTimeoutMs: idleTimeoutOrDefault(meta.idle_timeout_ms),
+        lastTouch: nowFn()
+      });
+      return true;
+    });
+  }
+
+  function asStoredUmkWrap(row) {
+    if (!row) throw SyncVaultError();
+    if (typeof row.nonce === 'string' && typeof row.wrapped_umk === 'string') {
+      return {
+        account_id: row.account_id,
+        wrap_id: row.wrap_id,
+        wrap_kind: row.wrap_kind,
+        kdf_params: row.kdf_params,
+        format_version: row.format_version,
+        key_version: row.key_version,
+        nonce: row.nonce,
+        wrapped_umk: row.wrapped_umk
+      };
+    }
+    return serializeUmkWrap(row);
+  }
+
+  function asStoredDekWrap(row) {
+    if (!row) throw SyncVaultError();
+    if (typeof row.nonce === 'string' && typeof row.wrapped_dek === 'string') {
+      return {
+        account_id: row.account_id,
+        dek_slot: row.dek_slot,
+        umk_key_version: row.umk_key_version,
+        dek_key_version: row.dek_key_version,
+        format_version: row.format_version,
+        kdf_params: row.kdf_params,
+        nonce: row.nonce,
+        wrapped_dek: row.wrapped_dek
+      };
+    }
+    return serializeDekWrap(row);
+  }
+
+  /**
+   * Fresh-device restore: persist downloaded wraps and unlock with the
+   * passphrase or recovery key. Refuses to overwrite an existing vault.
+   */
+  function restoreFromWraps(opts) {
+    return enqueueOp(async function () {
+      assertEnabled();
+      opts = opts || {};
+      const existing = await ensureMetaLoaded();
+      if (existing) throw SyncVaultError('already_configured');
+      if (typeof opts.accountId !== 'string' || !opts.accountId) {
+        throw SyncVaultError();
+      }
+      const umkWraps = Array.isArray(opts.umkWraps) ? opts.umkWraps.map(asStoredUmkWrap) : [];
+      const dekWraps = Array.isArray(opts.dekWraps) ? opts.dekWraps.map(asStoredDekWrap) : [];
+      if (!umkWraps.length || !dekWraps.length) throw SyncVaultError();
+      const record = {
+        format_version: FORMAT_VERSION,
+        account_id: opts.accountId,
+        umk_key_version: umkWraps.reduce(function (m, w) {
+          return w.key_version > m ? w.key_version : m;
+        }, 0),
+        dek_key_version: dekWraps.reduce(function (m, w) {
+          return w.dek_key_version > m ? w.dek_key_version : m;
+        }, 0),
+        idle_timeout_ms: DEFAULT_IDLE_LOCK_MS,
+        slot_to_record_type: DEFAULT_SLOT_TO_RECORD_TYPE,
+        umk_wraps: umkWraps,
+        dek_wraps: dekWraps
+      };
+      await saveStoredVault(record);
+      meta = record;
+      lockedReason = 'locked';
+      if (opts.passphrase) {
+        const wraps = umkWraps
+          .map(deserializeUmkWrap)
+          .filter(function (w) {
+            return w.wrap_kind === 'passphrase';
+          });
+        if (!wraps.length) throw SyncVaultError();
+        const startedLockEpoch = lockEpoch;
+        const umk = await sc.unwrapUmkWithPassphrase(wraps[0], opts.passphrase);
+        return unlockWithUmk(umk, record, startedLockEpoch);
+      }
+      if (opts.recoveryKey == null) throw SyncVaultError('recovery_required');
+      const wraps = umkWraps
+        .map(deserializeUmkWrap)
+        .filter(function (w) {
+          return w.wrap_kind === 'recovery';
+        });
+      if (!wraps.length) throw SyncVaultError();
+      const startedLockEpoch = lockEpoch;
+      const umk = await sc.unwrapUmkWithRecovery(wraps[0], opts.recoveryKey);
+      return unlockWithUmk(umk, record, startedLockEpoch);
+    });
+  }
+
+  function getStoredWraps() {
+    return enqueueOp(async function () {
+      assertEnabled();
+      const stored = await ensureMetaLoaded();
+      if (!stored) throw SyncVaultError('not_configured');
+      return {
+        accountId: stored.account_id,
+        umkWraps: (stored.umk_wraps || []).slice(),
+        dekWraps: (stored.dek_wraps || []).slice()
+      };
+    });
+  }
+
+  /**
+   * Rewrap local UMK/DEK wraps so AAD uses the server-issued account id.
+   * Requires the recovery key and passphrase; keys stay inside the vault.
+   */
+  function rebindAccountId(opts) {
+    return enqueueOp(async function () {
+      assertEnabled();
+      opts = opts || {};
+      const stored = await ensureMetaLoaded();
+      if (!stored) throw SyncVaultError('not_configured');
+      if (typeof opts.accountId !== 'string' || !opts.accountId) {
+        throw SyncVaultError();
+      }
+      if (stored.account_id === opts.accountId) return statusSnapshot();
+      if (opts.recoveryKey == null || opts.passphrase == null) {
+        throw SyncVaultError('recovery_required');
+      }
+      await requireUnlockedRing();
+
+      const recWraps = (stored.umk_wraps || [])
+        .map(deserializeUmkWrap)
+        .filter(function (w) {
+          return w.wrap_kind === 'recovery';
+        });
+      const passWraps = (stored.umk_wraps || [])
+        .map(deserializeUmkWrap)
+        .filter(function (w) {
+          return w.wrap_kind === 'passphrase';
+        });
+      if (!recWraps.length || !passWraps.length) throw SyncVaultError();
+
+      let umkRaw = null;
+      let recoveryBytes = null;
+      const dekRaws = [];
+      try {
+        umkRaw = await sc.unwrapUmkRawWithRecovery(recWraps[0], opts.recoveryKey);
+        const passCheck = await sc.unwrapUmkRawWithPassphrase(
+          passWraps[0],
+          opts.passphrase
+        );
+        passCheck.fill(0);
+        if (typeof opts.recoveryKey === 'string') {
+          recoveryBytes = await sc.decodeRecoveryKey(opts.recoveryKey);
+        } else {
+          recoveryBytes = new Uint8Array(opts.recoveryKey);
+        }
+
+        const umk = await global.crypto.subtle.importKey(
+          'raw',
+          umkRaw,
+          'HKDF',
+          false,
+          ['deriveKey']
+        );
+        const passWrap = await sc.wrapUmkWithPassphrase({
+          umkRaw: umkRaw,
+          passphrase: opts.passphrase,
+          accountId: opts.accountId,
+          wrapId: passWraps[0].wrap_id,
+          keyVersion: passWraps[0].key_version
+        });
+        const recWrap = await sc.wrapUmkWithRecovery({
+          umkRaw: umkRaw,
+          recoveryBytes: recoveryBytes,
+          accountId: opts.accountId,
+          wrapId: recWraps[0].wrap_id,
+          keyVersion: recWraps[0].key_version
+        });
+
+        const dekWraps = [];
+        const deks = {};
+        const oldDekWraps = (stored.dek_wraps || []).map(deserializeDekWrap);
+        for (let i = 0; i < oldDekWraps.length; i++) {
+          const old = oldDekWraps[i];
+          const dekRaw = await sc.unwrapDekRaw(old, umk);
+          dekRaws.push(dekRaw);
+          deks[old.dek_slot] = await global.crypto.subtle.importKey(
+            'raw',
+            dekRaw,
+            { name: 'AES-GCM', length: 256 },
+            false,
+            ['encrypt', 'decrypt']
+          );
+          dekWraps.push(
+            await sc.wrapDek({
+              dekRaw: dekRaw,
+              umk: umk,
+              accountId: opts.accountId,
+              dekSlot: old.dek_slot,
+              umkKeyVersion: old.umk_key_version,
+              dekKeyVersion: old.dek_key_version
+            })
+          );
+        }
+
+        const record = {
+          format_version: FORMAT_VERSION,
+          account_id: opts.accountId,
+          umk_key_version: stored.umk_key_version,
+          dek_key_version: stored.dek_key_version,
+          idle_timeout_ms: idleTimeoutOrDefault(stored.idle_timeout_ms),
+          slot_to_record_type:
+            stored.slot_to_record_type || DEFAULT_SLOT_TO_RECORD_TYPE,
+          umk_wraps: [serializeUmkWrap(passWrap), serializeUmkWrap(recWrap)],
+          dek_wraps: dekWraps.map(serializeDekWrap)
+        };
+        const startedLockEpoch = lockEpoch;
+        await saveStoredVault(record);
+        if (startedLockEpoch !== lockEpoch) {
+          await dropRing('manual');
+          throw SyncVaultError('locked');
+        }
+        meta = record;
+        const lastTouch = nowFn();
+        ring = sc.createKeyRing({
+          idleMs: record.idle_timeout_ms,
+          now: nowFn
+        });
+        ring.unlock({ umk: umk, deks: deks, lastTouch: lastTouch });
+        lockedReason = null;
+        await persistSessionKeys({
+          accountId: record.account_id,
+          umk: umk,
+          deks: deks,
+          umkKeyVersion: record.umk_key_version,
+          dekKeyVersion: record.dek_key_version,
+          idleTimeoutMs: record.idle_timeout_ms,
+          lastTouch: lastTouch
+        });
+        return statusSnapshot();
+      } finally {
+        if (umkRaw && umkRaw.fill) umkRaw.fill(0);
+        if (recoveryBytes && recoveryBytes.fill) recoveryBytes.fill(0);
+        for (let i = 0; i < dekRaws.length; i++) dekRaws[i].fill(0);
+      }
+    });
+  }
+
+  function rotateRecoveryKey(opts) {
+    return enqueueOp(async function () {
+      assertEnabled();
+      opts = opts || {};
+      const stored = await ensureMetaLoaded();
+      if (!stored) throw SyncVaultError('not_configured');
+      if (opts.currentRecoveryKey == null || opts.newRecoveryKey == null) {
+        throw SyncVaultError('recovery_required');
+      }
+      await requireUnlockedRing();
+      const recWraps = (stored.umk_wraps || [])
+        .map(deserializeUmkWrap)
+        .filter(function (w) {
+          return w.wrap_kind === 'recovery';
+        });
+      if (!recWraps.length) throw SyncVaultError();
+
+      let umkRaw = null;
+      let newRecoveryBytes = null;
+      try {
+        umkRaw = await sc.unwrapUmkRawWithRecovery(
+          recWraps[0],
+          opts.currentRecoveryKey
+        );
+        if (typeof opts.newRecoveryKey === 'string') {
+          newRecoveryBytes = await sc.decodeRecoveryKey(opts.newRecoveryKey);
+        } else {
+          newRecoveryBytes = new Uint8Array(opts.newRecoveryKey);
+        }
+        const nextVersion = recWraps[0].key_version + 1;
+        const newWrap = await sc.wrapUmkWithRecovery({
+          umkRaw: umkRaw,
+          recoveryBytes: newRecoveryBytes,
+          accountId: stored.account_id,
+          wrapId: randomUuid(),
+          keyVersion: nextVersion
+        });
+        const kept = (stored.umk_wraps || []).filter(function (w) {
+          return w.wrap_kind !== 'recovery';
+        });
+        kept.push(serializeUmkWrap(newWrap));
+        const record = {
+          format_version: stored.format_version,
+          account_id: stored.account_id,
+          umk_key_version: stored.umk_key_version,
+          dek_key_version: stored.dek_key_version,
+          idle_timeout_ms: idleTimeoutOrDefault(stored.idle_timeout_ms),
+          slot_to_record_type:
+            stored.slot_to_record_type || DEFAULT_SLOT_TO_RECORD_TYPE,
+          umk_wraps: kept,
+          dek_wraps: (stored.dek_wraps || []).slice()
+        };
+        await saveStoredVault(record);
+        meta = record;
+        return {
+          previous: recWraps.map(serializeUmkWrap),
+          current: serializeUmkWrap(newWrap)
+        };
+      } finally {
+        if (umkRaw && umkRaw.fill) umkRaw.fill(0);
+        if (newRecoveryBytes && newRecoveryBytes.fill) newRecoveryBytes.fill(0);
+      }
+    });
   }
 
   async function ensureMetaLoaded() {
@@ -1014,6 +1384,12 @@
       if (op === 'changePassphrase') {
         return { ok: true, status: await changePassphrase(payload) };
       }
+      if (op === 'rebindAccountId') {
+        return { ok: true, status: await rebindAccountId(payload) };
+      }
+      if (op === 'rotateRecoveryKey') {
+        return { ok: true, result: await rotateRecoveryKey(payload) };
+      }
       return { ok: false, error: 'unknown_op' };
     } catch (e) {
       const code =
@@ -1113,9 +1489,15 @@
           op: 'unlockPassphrase',
           payload: { passphrase: passphrase }
         },
-        function () {
+        function (resp) {
           void (chrome.runtime && chrome.runtime.lastError);
           clearSensitiveInputs(section);
+          if (!resp || resp.ok !== true) {
+            statusEl.textContent =
+              'Vault: unlock failed' +
+              (resp && resp.error ? ' (' + String(resp.error) + ')' : '');
+            return;
+          }
           refreshPopupStatus(statusEl);
         }
       );
@@ -1126,9 +1508,14 @@
       if (!chrome || !chrome.runtime || !chrome.runtime.sendMessage) return;
       chrome.runtime.sendMessage(
         { type: 'CSI_SYNC_VAULT', op: 'lock' },
-        function () {
+        function (resp) {
           void (chrome.runtime && chrome.runtime.lastError);
           clearSensitiveInputs(section);
+          if (doc.querySelectorAll) clearSensitiveInputs(doc);
+          if (!resp || resp.ok !== true) {
+            statusEl.textContent = 'Vault: lock failed';
+            return;
+          }
           refreshPopupStatus(statusEl);
         }
       );
@@ -1174,6 +1561,12 @@
     unlockWithRecovery: unlockWithRecovery,
     lock: lock,
     changePassphrase: changePassphrase,
+    rebindAccountId: rebindAccountId,
+    rotateRecoveryKey: rotateRecoveryKey,
+    getUnlockedSyncKeys: getUnlockedSyncKeys,
+    getStoredWraps: getStoredWraps,
+    touchUnlocked: touchUnlocked,
+    restoreFromWraps: restoreFromWraps,
     handleRuntimeMessage: handleRuntimeMessage,
     isExtensionInternalSender: isExtensionInternalSender,
     mountPopupUi: mountPopupUi,

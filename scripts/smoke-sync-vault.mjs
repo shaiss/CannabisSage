@@ -937,7 +937,15 @@ async function main() {
     const keys = Object.keys(st).sort();
     assert(
       JSON.stringify(keys) ===
-        JSON.stringify(['configured', 'enabled', 'idleTimeoutMs', 'lockedReason', 'unlocked']),
+        JSON.stringify([
+          'accountId',
+          'configured',
+          'enabled',
+          'idleTimeoutMs',
+          'lockGeneration',
+          'lockedReason',
+          'unlocked'
+        ]),
       'status keys exact'
     );
     assert(st.lockedReason === null, 'unlocked lockedReason null');

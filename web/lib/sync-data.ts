@@ -15,6 +15,9 @@ export const MIN_CIPHERTEXT_BYTES = 1040;
 /** Cursor list pages: default 50, hard cap 100 (keeps responses under host body limits). */
 export const DEFAULT_LIST_LIMIT = 50;
 export const MAX_LIST_LIMIT = 100;
+/** Record pages stay small enough for Vercel's 4.5 MB response cap. */
+export const MAX_RECORD_LIST_LIMIT = 32;
+export const MAX_RECORD_PAGE_BYTES = Math.floor(2.5 * 1024 * 1024);
 export const PBKDF2_MIN_ITERATIONS = 600000;
 export const PBKDF2_MAX_ITERATIONS = 10000000;
 export const SALT_B64URL_LENGTH = 22; // 16 bytes base64url-unpadded
@@ -268,6 +271,45 @@ export function parseListLimit(value: unknown): number {
         : NaN;
   if (!Number.isInteger(n) || n < 1) return DEFAULT_LIST_LIMIT;
   return Math.min(n, MAX_LIST_LIMIT);
+}
+
+export function parseRecordListLimit(value: unknown): number {
+  if (value === undefined || value === null || value === '') {
+    return MAX_RECORD_LIST_LIMIT;
+  }
+  const n =
+    typeof value === 'number'
+      ? value
+      : typeof value === 'string'
+        ? Number(value)
+        : NaN;
+  if (!Number.isInteger(n) || n < 1) return MAX_RECORD_LIST_LIMIT;
+  return Math.min(n, MAX_RECORD_LIST_LIMIT);
+}
+
+/**
+ * Trim an already row-capped record page so the encoded JSON stays within
+ * MAX_RECORD_PAGE_BYTES. Always keeps at least one row when the page is non-empty.
+ */
+export function fitRecordPageBytes(
+  records: Array<Record<string, unknown>>,
+  storeNextCursor: string | null
+): { records: Array<Record<string, unknown>>; next_cursor: string | null } {
+  const kept: Array<Record<string, unknown>> = [];
+  let bytes = 64;
+  for (let i = 0; i < records.length; i++) {
+    const size = Buffer.byteLength(JSON.stringify(records[i]), 'utf8') + 1;
+    if (kept.length > 0 && bytes + size > MAX_RECORD_PAGE_BYTES) {
+      const last = kept[kept.length - 1];
+      return {
+        records: kept,
+        next_cursor: typeof last.record_id === 'string' ? last.record_id : storeNextCursor
+      };
+    }
+    kept.push(records[i]);
+    bytes += size;
+  }
+  return { records: kept, next_cursor: storeNextCursor };
 }
 
 export function parseListCursor(value: unknown): string | null {

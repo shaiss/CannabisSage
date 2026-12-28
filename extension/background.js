@@ -681,7 +681,12 @@ chrome.runtime.onMessage.addListener(
           try {
             await self.CSI.syncClient.clearSessionBearer();
           } catch (e) {
-            // Best-effort; vault lock already succeeded.
+            sendResponse({
+              ok: false,
+              error: 'error',
+              status: result && result.status ? result.status : undefined
+            });
+            return;
           }
         }
         sendResponse(result || { ok: false, error: 'error' });

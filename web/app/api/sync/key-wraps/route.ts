@@ -2,9 +2,9 @@ import { NextRequest } from 'next/server';
 import {
   SyncAuthErrors,
   clientIp,
-  getGlobalRateLimiter,
-  getIpRateLimiter,
-  getSubjectRateLimiter,
+  getCrudGlobalRateLimiter,
+  getCrudIpRateLimiter,
+  getCrudSubjectRateLimiter,
   isSyncApiEnabled,
   noStoreJson,
   readJsonBody,
@@ -21,8 +21,8 @@ import {
   isCanonicalUuid,
   parseByteField,
   parseKdfParams,
-  parseListCursor,
   parseListLimit,
+  parseUuidListCursor,
   parsePgInt,
   parseWrapKind
 } from '@/lib/sync-data';
@@ -35,13 +35,13 @@ function rateLimited(
   action: string
 ): Response | null {
   const ip = clientIp(req);
-  if (!getIpRateLimiter().check(`${action}:ip:${ip}`)) {
+  if (!getCrudIpRateLimiter().check(`${action}:ip:${ip}`)) {
     return noStoreJson(SyncAuthErrors.tooMany, 429);
   }
-  if (!getSubjectRateLimiter().check(`${action}:account:${accountId}`)) {
+  if (!getCrudSubjectRateLimiter().check(`${action}:account:${accountId}`)) {
     return noStoreJson(SyncAuthErrors.tooMany, 429);
   }
-  if (!getGlobalRateLimiter().check(`${action}:global`)) {
+  if (!getCrudGlobalRateLimiter().check(`${action}:global`)) {
     return noStoreJson(SyncAuthErrors.tooMany, 429);
   }
   return null;
@@ -60,12 +60,15 @@ export async function GET(req: NextRequest) {
     if (limited) return limited;
 
     const limit = parseListLimit(req.nextUrl.searchParams.get('limit'));
-    const cursor = parseListCursor(req.nextUrl.searchParams.get('cursor'));
+    const parsedCursor = parseUuidListCursor(req.nextUrl.searchParams.get('cursor'));
+    if (!parsedCursor.ok) {
+      return noStoreJson(SyncAuthErrors.badRequest, 400);
+    }
 
     const store = getSyncDataStore();
     const page = await store.listKeyWraps(auth.session.accountId, {
       limit,
-      cursor
+      cursor: parsedCursor.cursor
     });
     return noStoreJson({
       wraps: page.items.map(encodeKeyWrap),

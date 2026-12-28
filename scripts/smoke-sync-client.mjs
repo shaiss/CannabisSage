@@ -90,6 +90,17 @@ function b64url(u8) {
   return Buffer.from(u8).toString('base64url');
 }
 
+async function unlockVault(vault) {
+  const prepared = await vault.prepareSetup();
+  const setup = await vault.completeSetup({
+    passphrase: PASSPHRASE,
+    recoveryKeySavedConfirmed: true,
+    recoveryConfirm: prepared.recoveryDisplay
+  });
+  assert(setup.unlocked, 'vault unlocked');
+  return setup;
+}
+
 function loadClient(chrome, fetchFn) {
   const sandbox = {
     console,
@@ -319,6 +330,7 @@ async function main() {
     const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
     client._testOnly.setEnabled(true);
     vault._testOnly.setEnabled(true);
+    await unlockVault(vault);
 
     const recovery = await sc.generateRecoveryKey();
     const enabled = await client.enableAndRegister({
@@ -353,6 +365,46 @@ async function main() {
       recoveryKey: recovery.display
     });
     assert(loggedIn.accountId === enabled.accountId, 'login same account');
+
+    await vault.lock();
+    const afterLock = await client.status();
+    assert(afterLock.loggedIn === false, 'lock clears logged-in status');
+    assert((await client._testOnly.loadBearer()) == null, 'lock clears bearer');
+    await assertRejects(async () => {
+      await client.uploadKeyWraps([]);
+    }, 'locked vault rejects sync upload');
+  }
+
+  // -----------------------------------------------------------------------
+  // Idle lock drops the session bearer without an explicit lock message
+  // -----------------------------------------------------------------------
+  {
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    let now = 1_000_000;
+    vault._testOnly.setNow(function () {
+      return now;
+    });
+    const prepared = await vault.prepareSetup();
+    await vault.completeSetup({
+      passphrase: PASSPHRASE,
+      recoveryKeySavedConfirmed: true,
+      recoveryConfirm: prepared.recoveryDisplay,
+      idleTimeoutMs: 1000
+    });
+    const rec = await sc.generateRecoveryKey();
+    await client.enableAndRegister({
+      recoveryKey: rec.display,
+      authSubject: 'cccccccccccccccccccccccccccccccc'
+    });
+    assert((await client._testOnly.loadBearer()) != null, 'bearer present before idle');
+    now += 1001;
+    const idleStatus = await client.status();
+    assert(idleStatus.loggedIn === false, 'idle lock reports logged out');
+    assert((await client._testOnly.loadBearer()) == null, 'idle lock clears bearer');
   }
 
   // -----------------------------------------------------------------------
@@ -479,8 +531,10 @@ async function main() {
   {
     const api = makeMockApi();
     const chrome = makeChromeMock();
-    const { client, crypto: sc } = loadClient(chrome, api.fetchFn);
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
     client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    await unlockVault(vault);
     const rec = await sc.generateRecoveryKey();
     await client.enableAndRegister({
       recoveryKey: rec.display,

@@ -671,13 +671,13 @@ chrome.runtime.onMessage.addListener(
           return;
         }
         const result = await self.CSI.syncVault.handleRuntimeMessage(message, sender);
-        // Lock drops the sync bearer so a locked vault never keeps a live session token.
-        if (
-          message.op === 'lock' &&
-          result &&
-          result.ok &&
-          self.CSI?.syncClient?.clearSessionBearer
-        ) {
+        // Any locked vault state drops the sync bearer, including idle expiry
+        // and failed session restore discovered by status/unlock paths.
+        const vaultLocked =
+          (result && result.status && result.status.unlocked === false) ||
+          (result && result.ok === false && result.error === 'locked') ||
+          (message.op === 'lock' && result && result.ok);
+        if (vaultLocked && self.CSI?.syncClient?.clearSessionBearer) {
           try {
             await self.CSI.syncClient.clearSessionBearer();
           } catch (e) {

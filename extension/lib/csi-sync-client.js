@@ -270,7 +270,23 @@
     return { status: res.status, body: body, ok: res.ok };
   }
 
+  async function requireVaultUnlocked() {
+    let snap;
+    try {
+      snap = await vault.status();
+    } catch (e) {
+      await clearBearer();
+      throw SyncClientError('locked');
+    }
+    if (!snap || snap.unlocked !== true) {
+      await clearBearer();
+      throw SyncClientError('locked');
+    }
+  }
+
   async function requireBearer() {
+    // Locked vault (manual, idle, or failed restore) must not keep a live bearer.
+    await requireVaultUnlocked();
     const session = await loadBearer();
     if (!session || !session.token) throw SyncClientError('not_logged_in');
     return session;
@@ -282,6 +298,7 @@
    */
   async function enableAndRegister(opts) {
     assertEnabled();
+    await requireVaultUnlocked();
     opts = opts || {};
     const recoveryKey = opts.recoveryKey;
     if (!recoveryKey) throw SyncClientError('recovery_required');
@@ -327,6 +344,7 @@
 
   async function login(opts) {
     assertEnabled();
+    await requireVaultUnlocked();
     opts = opts || {};
     const meta = (await loadMeta()) || {};
     const authSubject = opts.authSubject || meta.auth_subject;
@@ -664,6 +682,7 @@
    */
   async function exportPlaintextBundle(opts) {
     assertEnabled();
+    await requireVaultUnlocked();
     opts = opts || {};
     const records = Array.isArray(opts.records) ? opts.records : [];
     return {
@@ -721,7 +740,17 @@
       };
     }
     const meta = await loadMeta();
-    const bearer = await loadBearer();
+    let unlocked = false;
+    try {
+      const snap = await vault.status();
+      unlocked = !!(snap && snap.unlocked);
+    } catch (e) {
+      unlocked = false;
+    }
+    if (!unlocked) {
+      await clearBearer();
+    }
+    const bearer = unlocked ? await loadBearer() : null;
     return {
       enabled: true,
       configured: !!(meta && meta.auth_subject && meta.account_id),

@@ -375,6 +375,11 @@ function loadRoutes(authStore, dataStore) {
     subject: makeLimiter(),
     global: makeLimiter()
   });
+  syncAuth.setCrudRateLimitersForTests({
+    ip: makeLimiter(),
+    subject: makeLimiter(),
+    global: makeLimiter()
+  });
 
   const syncDb = harness.load('lib/sync-db.ts');
   syncDb.setSyncDbForTests({
@@ -469,6 +474,9 @@ const routeFiles = [
 
   const dataSrcEarly = fs.readFileSync(path.join(webRoot, 'lib/sync-data.ts'), 'utf8');
   ok(dataSrcEarly.includes('parseListLimit'), 'pagination limit helper present');
+  ok(dataSrcEarly.includes('parseUuidListCursor'), 'uuid list cursor helper present');
+  ok(dataSrcEarly.includes('parseDekListCursor'), 'dek list cursor helper present');
+  ok(dataSrcEarly.includes('dekSlotLock'), 'dek slot advisory lock helper present');
   ok(dataSrcEarly.includes('MAX_LIST_LIMIT'), 'list limit cap present');
   ok(dataSrcEarly.includes('PBKDF2_MIN_ITERATIONS'), 'strict kdf iterations bound');
   ok(/parseKdfParams\([\s\S]*kind/.test(dataSrcEarly), 'parseKdfParams is kind-aware');
@@ -480,6 +488,10 @@ const routeFiles = [
     'app/api/sync/account/route.ts'
   ]) {
     const src = fs.readFileSync(path.join(webRoot, rel), 'utf8');
+    ok(src.includes('getCrudIpRateLimiter'), `${rel} uses CRUD IP limiter`);
+    ok(src.includes('getCrudSubjectRateLimiter'), `${rel} uses CRUD account limiter`);
+    ok(src.includes('getCrudGlobalRateLimiter'), `${rel} uses CRUD global limiter`);
+    ok(!src.includes('getIpRateLimiter('), `${rel} does not reuse login IP limiter`);
     // Gate must appear before requireActiveSession / store access in each handler.
     const handlers = ['GET', 'PUT', 'DELETE', 'POST']
       .map((m) => {
@@ -1011,6 +1023,22 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
   );
   eq(capped.body.records.length, 5, 'limit capped; all fit in one page');
   eq(capped.body.next_cursor, null, 'capped full page next_cursor null');
+
+  const badRecordCursor = await routes.records.GET(
+    bearerReq(token, undefined, { query: { cursor: 'not-a-uuid' } })
+  );
+  eq(badRecordCursor.status, 400, 'malformed record cursor -> 400');
+  eq(headerCache(badRecordCursor), 'no-store', 'malformed record cursor Cache-Control');
+
+  const badWrapCursor = await routes.keyWraps.GET(
+    bearerReq(token, undefined, { query: { cursor: 'not-a-uuid' } })
+  );
+  eq(badWrapCursor.status, 400, 'malformed key-wrap cursor -> 400');
+
+  const badDekCursor = await routes.dekWraps.GET(
+    bearerReq(token, undefined, { query: { cursor: 'not-a-cursor' } })
+  );
+  eq(badDekCursor.status, 400, 'malformed dek-wrap cursor -> 400');
 });
 
 // ---------------------------------------------------------------------------
@@ -1108,7 +1136,7 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
   const ipLimiter = syncAuth.createFixedWindowLimiter({ windowMs: 60_000, max: 1 });
   const accountLimiter = syncAuth.createFixedWindowLimiter({ windowMs: 60_000, max: 100 });
   const globalLimiter = syncAuth.createFixedWindowLimiter({ windowMs: 60_000, max: 100 });
-  syncAuth.setRateLimitersForTests({
+  syncAuth.setCrudRateLimitersForTests({
     ip: ipLimiter,
     subject: accountLimiter,
     global: globalLimiter

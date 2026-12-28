@@ -319,6 +319,11 @@ async function main() {
     assert(background.includes('csi-sync-client.js'), 'background loads sync client');
     assert(background.includes('CSI_SYNC_VAULT'), 'background handles vault messages');
     assert(background.includes('CSI_SYNC_CLIENT'), 'background handles sync client messages');
+    assert(
+      background.includes('unlocked === false') &&
+        background.includes('clearSessionBearer'),
+      'background clears bearer when vault reports locked'
+    );
 
     const popupHtml = fs.readFileSync(path.join(ext, 'popup/popup.html'), 'utf8');
     assert(popupHtml.includes('csi-sync-crypto.js'), 'popup loads crypto');

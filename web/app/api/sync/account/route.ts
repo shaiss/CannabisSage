@@ -3,9 +3,9 @@ import {
   SyncAuthErrors,
   clientIp,
   getAuthStore,
-  getGlobalRateLimiter,
-  getIpRateLimiter,
-  getSubjectRateLimiter,
+  getCrudGlobalRateLimiter,
+  getCrudIpRateLimiter,
+  getCrudSubjectRateLimiter,
   isSyncApiEnabled,
   isValidAuthSubject,
   noStoreJson,
@@ -32,17 +32,17 @@ export async function DELETE(req: NextRequest) {
 
   try {
     const ip = clientIp(req);
-    if (!getIpRateLimiter().check(`account:ip:${ip}`)) {
+    if (!getCrudIpRateLimiter().check(`account:ip:${ip}`)) {
       return noStoreJson(SyncAuthErrors.tooMany, 429);
     }
 
     const auth = await requireActiveSession(req);
     if (!auth.ok) return auth.response;
 
-    if (!getSubjectRateLimiter().check(`account:account:${auth.session.accountId}`)) {
+    if (!getCrudSubjectRateLimiter().check(`account:account:${auth.session.accountId}`)) {
       return noStoreJson(SyncAuthErrors.tooMany, 429);
     }
-    if (!getGlobalRateLimiter().check('account:global')) {
+    if (!getCrudGlobalRateLimiter().check('account:global')) {
       return noStoreJson(SyncAuthErrors.tooMany, 429);
     }
 

@@ -183,6 +183,18 @@ function recordLock(
   return sql`SELECT pg_advisory_xact_lock(hashtext(${accountId}), hashtext(${recordId}))`;
 }
 
+function dekSlotLock(
+  sql: SyncSql,
+  accountId: string,
+  dekSlot: number
+): ReturnType<SyncSql> {
+  // Serialize DEK wrap writes for one slot. Distinct version tuples use
+  // different primary keys, so NOT EXISTS alone cannot stop a concurrent
+  // lower-version insert from committing beside a higher version.
+  const slotKey = 'dek-slot:' + String(dekSlot);
+  return sql`SELECT pg_advisory_xact_lock(hashtext(${accountId}), hashtext(${slotKey}))`;
+}
+
 export function parseDekSlot(value: unknown): number | null {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 32767) {
     return null;
@@ -263,6 +275,44 @@ export function parseListCursor(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   if (value.length > 200) return null;
   return value;
+}
+
+/** UUID list cursor for key-wraps and records. Absent cursor is ok. */
+export function parseUuidListCursor(
+  value: unknown
+): { ok: true; cursor: string | null } | { ok: false } {
+  if (value === undefined || value === null || value === '') {
+    return { ok: true, cursor: null };
+  }
+  if (!isCanonicalUuid(value)) return { ok: false };
+  return { ok: true, cursor: value };
+}
+
+const DEK_CURSOR_PART_RE = /^(0|[1-9][0-9]*)$/;
+
+/** Composite dek_slot:umk_key_version:dek_key_version cursor. Absent cursor is ok. */
+export function parseDekListCursor(
+  value: unknown
+): { ok: true; cursor: string | null } | { ok: false } {
+  if (value === undefined || value === null || value === '') {
+    return { ok: true, cursor: null };
+  }
+  if (typeof value !== 'string' || value.length > 200) return { ok: false };
+  const parts = value.split(':');
+  if (parts.length !== 3) return { ok: false };
+  if (
+    !DEK_CURSOR_PART_RE.test(parts[0]) ||
+    !DEK_CURSOR_PART_RE.test(parts[1]) ||
+    !DEK_CURSOR_PART_RE.test(parts[2])
+  ) {
+    return { ok: false };
+  }
+  const slot = Number(parts[0]);
+  const umk = Number(parts[1]);
+  const dek = Number(parts[2]);
+  if (parseDekSlot(slot) === null) return { ok: false };
+  if (parsePgInt(umk) === null || parsePgInt(dek) === null) return { ok: false };
+  return { ok: true, cursor: value };
 }
 
 export function parseByteField(
@@ -404,6 +454,9 @@ function createDbSyncDataStore(): SyncDataStore {
         MAX_LIST_LIMIT
       );
       const cursor = opts?.cursor || null;
+      if (cursor && !isCanonicalUuid(cursor)) {
+        return { items: [], nextCursor: null };
+      }
       const results = await tenantTransaction(accountId, (sql) => [
         cursor
           ? sql`
@@ -508,26 +561,23 @@ function createDbSyncDataStore(): SyncDataStore {
         Math.max(opts?.limit ?? DEFAULT_LIST_LIMIT, 1),
         MAX_LIST_LIMIT
       );
-      const cursor = opts?.cursor || null;
+      const parsedCursor = parseDekListCursor(opts?.cursor ?? null);
+      if (!parsedCursor.ok) {
+        return { items: [], nextCursor: null };
+      }
+      const cursor = parsedCursor.cursor;
       // Cursor encodes dek_slot:umk_key_version:dek_key_version
       let cursorSlot: number | null = null;
       let cursorUmk: number | null = null;
       let cursorDek: number | null = null;
       if (cursor) {
         const parts = cursor.split(':');
-        if (parts.length === 3) {
-          cursorSlot = Number(parts[0]);
-          cursorUmk = Number(parts[1]);
-          cursorDek = Number(parts[2]);
-        }
+        cursorSlot = Number(parts[0]);
+        cursorUmk = Number(parts[1]);
+        cursorDek = Number(parts[2]);
       }
       const useCursor =
-        cursorSlot !== null &&
-        cursorUmk !== null &&
-        cursorDek !== null &&
-        Number.isInteger(cursorSlot) &&
-        Number.isInteger(cursorUmk) &&
-        Number.isInteger(cursorDek);
+        cursorSlot !== null && cursorUmk !== null && cursorDek !== null;
 
       const results = await tenantTransaction(accountId, (sql) => [
         useCursor
@@ -569,8 +619,10 @@ function createDbSyncDataStore(): SyncDataStore {
 
     async putDekWrap(accountId, row) {
       // Reject inserting a lower version for a slot when a higher one exists.
-      // Exact (slot, umk, dek) upserts are allowed.
+      // Exact (slot, umk, dek) upserts are allowed. Advisory lock serializes
+      // concurrent inserts of different version tuples for the same slot.
       const results = await tenantTransaction(accountId, (sql) => [
+        dekSlotLock(sql, accountId, row.dekSlot),
         sql`
           INSERT INTO sync_dek_wraps (
             account_id, dek_slot, umk_key_version, dek_key_version,
@@ -609,7 +661,7 @@ function createDbSyncDataStore(): SyncDataStore {
                     format_version, kdf_params, nonce, wrapped_dek
         `
       ]);
-      const rows = results[0] as Array<Record<string, unknown>>;
+      const rows = results[1] as Array<Record<string, unknown>>;
       const out = rows?.[0];
       if (!out) return { ok: false as const, conflict: true as const };
       return { ok: true as const, row: mapDekWrapRow(out) };
@@ -636,6 +688,9 @@ function createDbSyncDataStore(): SyncDataStore {
         MAX_LIST_LIMIT
       );
       const cursor = opts?.cursor || null;
+      if (cursor && !isCanonicalUuid(cursor)) {
+        return { items: [], nextCursor: null };
+      }
       const results = await tenantTransaction(accountId, (sql) => [
         cursor
           ? sql`

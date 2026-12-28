@@ -1022,7 +1022,7 @@
       if (accountId !== keys.accountId) throw SyncClientError('not_configured');
       dek = dek || keys.deks[opts.dekSlot];
       if (!opts.slotToRecordType) slotToRecordType = keys.slotToRecordType;
-      if (opts.keyVersion == null) opts.keyVersion = keys.umkKeyVersion;
+      if (opts.keyVersion == null) opts.keyVersion = keys.dekKeyVersion;
     }
     const dekSlotFixed = opts.dekSlot;
     if (!dek || !accountId || !opts.recordId) throw SyncClientError();

@@ -837,11 +837,18 @@ async function main() {
     const chrome = makeChromeMock();
     let release;
     let holdLogin = false;
+    let entered;
     const gate = new Promise((resolve) => {
       release = resolve;
     });
+    const loginHeld = new Promise((resolve) => {
+      entered = resolve;
+    });
     const { client, vault, crypto: sc } = loadClient(chrome, async (url, init) => {
-      if (holdLogin && String(url).includes('/api/sync/auth/login')) await gate;
+      if (holdLogin && String(url).includes('/api/sync/auth/login')) {
+        entered();
+        await gate;
+      }
       return api.fetchFn(url, init);
     });
     client._testOnly.setEnabled(true);
@@ -862,6 +869,7 @@ async function main() {
       vaultRecoveryKey: unlockedRace.recoveryDisplay,
       passphrase: PASSPHRASE
     });
+    await loginHeld;
     await vault.lock();
     release();
     await assertRejects(() => pending, 'login finishing after lock is rejected');

@@ -1074,6 +1074,161 @@ async function main() {
     assert(unlockedNew.unlocked, 'vault still unlocks after committed rotation');
   }
 
+  // -----------------------------------------------------------------------
+  // Profile metadata merge, deletion propagation, and read-only download bases
+  // -----------------------------------------------------------------------
+  {
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const prepared = await vault.prepareSetup();
+    await vault.completeSetup({
+      passphrase: PASSPHRASE,
+      recoveryKeySavedConfirmed: true,
+      recoveryConfirm: prepared.recoveryDisplay
+    });
+    const recovery = await sc.generateRecoveryKey();
+    const reg = await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: prepared.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'base',
+      updatedAt: 1,
+      rev: 1
+    };
+    const synced = await client.syncNow();
+    assert(synced.ok, 'initial profile sync uploads');
+    const remoteAfterUpload = await client.downloadRecords();
+    assert(remoteAfterUpload.length === 1, 'first sync creates one profile record');
+    const recordId = remoteAfterUpload[0].record_id;
+
+    delete chrome.storage.local._store.csi_taste_profile;
+    await client.forgetRecordType('taste_profile');
+    const basesAfterDelete = chrome.storage.local._store.csi_sync_client_bases;
+    const baseDump = JSON.stringify(basesAfterDelete || {});
+    assert(baseDump.indexOf('calm') === -1, 'deleted profile is cleared from merge bases');
+    await client.syncNow();
+    const remoteAfterDelete = await client.downloadRecords();
+    assert(
+      !remoteAfterDelete.some((row) => row.record_id === recordId),
+      'sync deletes the remote profile after a local delete'
+    );
+    assert(
+      chrome.storage.local._store.csi_taste_profile == null,
+      'sync does not restore a profile the user deleted'
+    );
+
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'base',
+      updatedAt: 2,
+      rev: 2
+    };
+    await client.syncNow();
+    const uploaded = (await client.downloadAndDecryptRecords()).find(
+      (row) => row.record_type === 'taste_profile'
+    );
+    assert(uploaded && uploaded.payload.goals[0] === 'calm', 'profile uploads again after delete');
+
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['local-edit'],
+      note: 'base',
+      updatedAt: 3,
+      rev: 3
+    };
+    const keys = await vault.getUnlockedSyncKeys();
+    const remoteEdit = await sc.encryptRecord({
+      dek: keys.deks[0],
+      accountId: reg.accountId,
+      recordId: uploaded.record_id,
+      dekSlot: 0,
+      keyVersion: keys.dekKeyVersion,
+      recordVersion: uploaded.record_version + 1,
+      recordType: 'taste_profile',
+      schemaVersion: uploaded.schema_version || 1,
+      payload: { goals: ['calm'], note: 'remote-edit', updatedAt: 4, rev: 4 }
+    });
+    const bearer = await client._testOnly.loadBearer();
+    const put = await api.fetchFn('https://cannabissage.app/api/sync/records', {
+      method: 'PUT',
+      headers: {
+        Authorization: 'Bearer ' + bearer.token,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        record_id: remoteEdit.record_id,
+        dek_slot: remoteEdit.dek_slot,
+        key_version: remoteEdit.key_version,
+        format_version: remoteEdit.format_version,
+        record_version: remoteEdit.record_version,
+        expected_record_version: uploaded.record_version,
+        nonce: b64url(remoteEdit.nonce),
+        ciphertext: b64url(remoteEdit.ciphertext)
+      })
+    });
+    assert(put.ok, 'remote profile edit stored');
+    await client.syncNow();
+    const mergedProfile = chrome.storage.local._store.csi_taste_profile;
+    assert(mergedProfile.goals[0] === 'local-edit', 'sync keeps the local profile edit');
+    assert(mergedProfile.note === 'remote-edit', 'sync keeps the remote profile edit');
+    assert(mergedProfile.updatedAt === 4 && mergedProfile.rev === 4, 'sync keeps the newer profile revision');
+
+    const beforeDownload = {
+      goals: ['local-edit'],
+      note: 'remote-edit',
+      updatedAt: 4,
+      rev: 4
+    };
+    chrome.storage.local._store.csi_taste_profile = beforeDownload;
+    const later = (await client.downloadAndDecryptRecords()).find(
+      (row) => row.record_type === 'taste_profile'
+    );
+    const remoteAgain = await sc.encryptRecord({
+      dek: keys.deks[0],
+      accountId: reg.accountId,
+      recordId: later.record_id,
+      dekSlot: 0,
+      keyVersion: keys.dekKeyVersion,
+      recordVersion: later.record_version + 1,
+      recordType: 'taste_profile',
+      schemaVersion: later.schema_version || 1,
+      payload: { goals: ['local-edit'], note: 'remote-again', updatedAt: 6, rev: 6 }
+    });
+    const putAgain = await api.fetchFn('https://cannabissage.app/api/sync/records', {
+      method: 'PUT',
+      headers: {
+        Authorization: 'Bearer ' + bearer.token,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        record_id: remoteAgain.record_id,
+        dek_slot: remoteAgain.dek_slot,
+        key_version: remoteAgain.key_version,
+        format_version: remoteAgain.format_version,
+        record_version: remoteAgain.record_version,
+        expected_record_version: later.record_version,
+        nonce: b64url(remoteAgain.nonce),
+        ciphertext: b64url(remoteAgain.ciphertext)
+      })
+    });
+    assert(putAgain.ok, 'second remote profile edit stored');
+    await client.downloadAndDecryptRecords();
+    assert(
+      chrome.storage.local._store.csi_taste_profile.note === 'remote-edit',
+      'read-only download leaves the local profile unchanged'
+    );
+    await client.syncNow();
+    assert(
+      chrome.storage.local._store.csi_taste_profile.note === 'remote-again',
+      'read-only download does not turn a stale local profile into an overwrite'
+    );
+  }
+
   console.log(`smoke-sync-client: OK (${checks} checks)`);
 }
 

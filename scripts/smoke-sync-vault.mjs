@@ -1015,6 +1015,56 @@ async function main() {
     assert(unlocked.unlocked, 'original passphrase still unlocks');
   }
 
+  // -----------------------------------------------------------------------
+  // Incomplete generations, overlapping rotation, and lock during commit
+  // -----------------------------------------------------------------------
+  {
+    const chrome = makeChromeMock();
+    const vault = loadVault(chrome);
+    const prep = await setupUnlocked(vault);
+    const stored = await vault.getStoredWraps();
+    const partialDeks = stored.dekWraps.slice(0, 1);
+    const chromeB = makeChromeMock();
+    const vaultB = loadVault(chromeB);
+    vaultB._testOnly.setEnabled(true);
+    await assertRejects(async () => {
+      await vaultB.restoreFromWraps({
+        accountId: stored.accountId,
+        umkWraps: stored.umkWraps,
+        dekWraps: partialDeks,
+        passphrase: PASSPHRASE,
+        recoveryKey: prep.recoveryDisplay
+      });
+    }, 'restore rejects an incomplete DEK generation');
+    const stB = await vaultB.status();
+    assert(stB.configured !== true, 'incomplete restore leaves the device unconfigured');
+
+    const next = await vault._testOnly.__sc.generateRecoveryKey();
+    const staged = await vault.rotateRecoveryKey({
+      currentRecoveryKey: prep.recoveryDisplay,
+      newRecoveryKey: next.display,
+      passphrase: PASSPHRASE,
+      records: []
+    });
+    const next2 = await vault._testOnly.__sc.generateRecoveryKey();
+    await assertRejects(async () => {
+      await vault.rotateRecoveryKey({
+        currentRecoveryKey: prep.recoveryDisplay,
+        newRecoveryKey: next2.display,
+        passphrase: PASSPHRASE,
+        records: []
+      });
+    }, 'second rotation cannot replace a pending rotation');
+    await vault.lock();
+    const committed = await vault.commitRecoveryRotation({
+      passphrase: PASSPHRASE,
+      rotationId: staged.rotationId
+    });
+    assert(committed.unlocked === false, 'commit after lock leaves the vault locked');
+    const reopened = await vault.unlockWithRecovery(next.display);
+    assert(reopened.unlocked, 'committed wraps unlock with the new recovery key');
+  }
+
   console.log('smoke-sync-vault: OK');
 }
 

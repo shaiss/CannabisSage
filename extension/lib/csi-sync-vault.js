@@ -686,6 +686,27 @@
     return serializeDekWrap(row);
   }
 
+  function generationIsComplete(generationDek, allDekWraps, preferred) {
+    const needed = {};
+    const source =
+      preferred && typeof preferred === 'object' ? preferred : DEFAULT_SLOT_TO_RECORD_TYPE;
+    const sourceKeys = Object.keys(source);
+    for (let i = 0; i < sourceKeys.length; i++) needed[sourceKeys[i]] = 1;
+    for (let i = 0; i < allDekWraps.length; i++) {
+      needed[String(allDekWraps[i].dek_slot)] = 1;
+    }
+    const have = {};
+    for (let i = 0; i < generationDek.length; i++) {
+      have[String(generationDek[i].dek_slot)] = 1;
+    }
+    const keys = Object.keys(needed);
+    if (!keys.length) return false;
+    for (let i = 0; i < keys.length; i++) {
+      if (!have[keys[i]]) return false;
+    }
+    return true;
+  }
+
   function slotMapForDekWraps(dekWraps, preferred) {
     const source = preferred && typeof preferred === 'object' ? preferred : DEFAULT_SLOT_TO_RECORD_TYPE;
     const map = {};
@@ -741,6 +762,7 @@
           return w.umk_key_version === umkVersion;
         });
         if (!generationUmk.length || !generationDek.length) continue;
+        if (!generationIsComplete(generationDek, dekWraps, opts.slotToRecordType)) continue;
         try {
           let umk = null;
           if (opts.passphrase) {
@@ -811,6 +833,105 @@
         lockedReason = 'never_configured';
         throw e;
       }
+    });
+  }
+
+  /**
+   * Replace an already configured vault with a newer complete remote generation.
+   * Used when another device rotated wraps and this device still has the old set.
+   */
+  function adoptRemoteGeneration(opts) {
+    return enqueueOp(async function () {
+      assertEnabled();
+      opts = opts || {};
+      const stored = await ensureMetaLoaded();
+      if (!stored) throw SyncVaultError('not_configured');
+      if (typeof opts.accountId !== 'string' || opts.accountId !== stored.account_id) {
+        throw SyncVaultError();
+      }
+      await requireUnlockedRing();
+      const startedLockEpoch = lockEpoch;
+      const umkWraps = Array.isArray(opts.umkWraps) ? opts.umkWraps.map(asStoredUmkWrap) : [];
+      const dekWraps = Array.isArray(opts.dekWraps) ? opts.dekWraps.map(asStoredDekWrap) : [];
+      if (!umkWraps.length || !dekWraps.length) throw SyncVaultError();
+
+      let remoteVersion = 0;
+      for (let i = 0; i < umkWraps.length; i++) {
+        if (umkWraps[i].key_version > remoteVersion) remoteVersion = umkWraps[i].key_version;
+      }
+      if (remoteVersion <= stored.umk_key_version) return statusSnapshot();
+
+      const generationUmk = umkWraps.filter(function (w) {
+        return w.key_version === remoteVersion;
+      });
+      const generationDek = dekWraps.filter(function (w) {
+        return w.umk_key_version === remoteVersion;
+      });
+      if (
+        !generationUmk.length ||
+        !generationIsComplete(generationDek, dekWraps, stored.slot_to_record_type)
+      ) {
+        throw SyncVaultError('recovery_mismatch');
+      }
+
+      let umk = null;
+      let openedWithPassphrase = false;
+      if (opts.passphrase) {
+        const wraps = generationUmk
+          .map(deserializeUmkWrap)
+          .filter(function (w) {
+            return w.wrap_kind === 'passphrase';
+          });
+        if (wraps.length) {
+          try {
+            umk = await sc.unwrapUmkWithPassphrase(wraps[0], opts.passphrase);
+            openedWithPassphrase = true;
+          } catch (e) {
+            umk = null;
+          }
+        }
+      }
+      if (!umk) {
+        if (opts.recoveryKey == null) {
+          throw SyncVaultError(openedWithPassphrase ? 'recovery_mismatch' : 'recovery_required');
+        }
+        const wraps = generationUmk
+          .map(deserializeUmkWrap)
+          .filter(function (w) {
+            return w.wrap_kind === 'recovery';
+          });
+        if (!wraps.length) throw SyncVaultError();
+        umk = await sc.unwrapUmkWithRecovery(wraps[0], opts.recoveryKey);
+      }
+      const opened = generationDek.map(deserializeDekWrap);
+      for (let i = 0; i < opened.length; i++) {
+        await sc.unwrapDek(opened[i], umk);
+      }
+      if (startedLockEpoch !== lockEpoch) throw SyncVaultError('locked');
+
+      const previous = stored;
+      const record = {
+        format_version: FORMAT_VERSION,
+        account_id: stored.account_id,
+        umk_key_version: remoteVersion,
+        dek_key_version: generationDek.reduce(function (m, w) {
+          return w.dek_key_version > m ? w.dek_key_version : m;
+        }, 0),
+        idle_timeout_ms: idleTimeoutOrDefault(stored.idle_timeout_ms),
+        slot_to_record_type: slotMapForDekWraps(generationDek, stored.slot_to_record_type),
+        umk_wraps: generationUmk,
+        dek_wraps: generationDek
+      };
+      await saveStoredVault(record);
+      if (startedLockEpoch !== lockEpoch) {
+        await saveStoredVault(previous);
+        meta = previous;
+        await dropRing('manual');
+        throw SyncVaultError('locked');
+      }
+      meta = record;
+      lockedReason = 'locked';
+      return unlockWithUmk(umk, record, startedLockEpoch);
     });
   }
 
@@ -976,6 +1097,10 @@
       }
       if (opts.passphrase == null) throw SyncVaultError('recovery_required');
       await requireUnlockedRing();
+      const localPending = storageArea('local');
+      if (!localPending) throw SyncVaultError();
+      const pendingGot = await storageGet(localPending, 'csi_sync_vault_pending_rotation');
+      if (pendingGot.csi_sync_vault_pending_rotation) throw SyncVaultError('rotation_pending');
       const recWraps = (stored.umk_wraps || [])
         .map(deserializeUmkWrap)
         .filter(function (w) {
@@ -1032,6 +1157,7 @@
           slots: slots,
           slotToRecordType: slotMap
         });
+        const rotationId = randomUuid();
         const pending = {
           format_version: FORMAT_VERSION,
           account_id: stored.account_id,
@@ -1040,12 +1166,15 @@
           idle_timeout_ms: idleTimeoutOrDefault(stored.idle_timeout_ms),
           slot_to_record_type: slotMap,
           umk_wraps: rotated.umkWraps.map(serializeUmkWrap),
-          dek_wraps: rotated.dekWraps.map(serializeDekWrap)
+          dek_wraps: rotated.dekWraps.map(serializeDekWrap),
+          rotation_id: rotationId,
+          staged_lock_epoch: lockEpoch
         };
         const local = storageArea('local');
         if (!local) throw SyncVaultError();
         await storageSet(local, { csi_sync_vault_pending_rotation: pending });
         return {
+          rotationId: rotationId,
           previous: recWraps.map(serializeUmkWrap),
           previousDekWraps: (stored.dek_wraps || []).slice(),
           current: pending.umk_wraps.filter(function (w) {
@@ -1070,6 +1199,9 @@
       const got = await storageGet(local, 'csi_sync_vault_pending_rotation');
       const pending = got.csi_sync_vault_pending_rotation;
       if (!pending || !pending.account_id) throw SyncVaultError('not_configured');
+      if (opts.rotationId && pending.rotation_id && opts.rotationId !== pending.rotation_id) {
+        throw SyncVaultError('rotation_pending');
+      }
       if (opts.passphrase == null) throw SyncVaultError('recovery_required');
       const passWraps = (pending.umk_wraps || [])
         .map(deserializeUmkWrap)
@@ -1077,21 +1209,117 @@
           return w.wrap_kind === 'passphrase';
         });
       if (!passWraps.length) throw SyncVaultError();
-      const startedLockEpoch = lockEpoch;
+      const stagedLockEpoch =
+        typeof pending.staged_lock_epoch === 'number' ? pending.staged_lock_epoch : lockEpoch;
       const umk = await sc.unwrapUmkWithPassphrase(passWraps[0], opts.passphrase);
-      await saveStoredVault(pending);
+      const record = {
+        format_version: pending.format_version,
+        account_id: pending.account_id,
+        umk_key_version: pending.umk_key_version,
+        dek_key_version: pending.dek_key_version,
+        idle_timeout_ms: pending.idle_timeout_ms,
+        slot_to_record_type: pending.slot_to_record_type,
+        umk_wraps: pending.umk_wraps,
+        dek_wraps: pending.dek_wraps
+      };
+      await saveStoredVault(record);
       await storageRemove(local, 'csi_sync_vault_pending_rotation');
-      meta = pending;
-      return unlockWithUmk(umk, pending, startedLockEpoch);
+      meta = record;
+      const stillUnlocked = !!(ring && !ring.isLocked() && stagedLockEpoch === lockEpoch);
+      if (!stillUnlocked) {
+        lockedReason = lockedReason === 'never_configured' ? 'locked' : lockedReason || 'locked';
+        return statusSnapshot();
+      }
+      return unlockWithUmk(umk, record, lockEpoch);
     });
   }
 
-  function rollbackRecoveryRotation() {
+  function rollbackRecoveryRotation(opts) {
     return enqueueOp(async function () {
+      opts = opts || {};
       const local = storageArea('local');
       if (!local) return { ok: true };
+      const got = await storageGet(local, 'csi_sync_vault_pending_rotation');
+      const pending = got.csi_sync_vault_pending_rotation;
+      if (
+        opts.rotationId &&
+        pending &&
+        pending.rotation_id &&
+        pending.rotation_id !== opts.rotationId
+      ) {
+        throw SyncVaultError('rotation_pending');
+      }
       await storageRemove(local, 'csi_sync_vault_pending_rotation');
       return { ok: true };
+    });
+  }
+
+  function pendingRotationInfo() {
+    return enqueueOp(async function () {
+      const local = storageArea('local');
+      if (!local) return null;
+      const got = await storageGet(local, 'csi_sync_vault_pending_rotation');
+      const pending = got.csi_sync_vault_pending_rotation;
+      if (!pending || !pending.account_id) return null;
+      return {
+        rotationId: pending.rotation_id || null,
+        dekKeyVersion: pending.dek_key_version,
+        umkKeyVersion: pending.umk_key_version
+      };
+    });
+  }
+
+  function reencryptRecordsForPendingRotation(opts) {
+    return enqueueOp(async function () {
+      assertEnabled();
+      opts = opts || {};
+      await requireUnlockedRing();
+      const local = storageArea('local');
+      if (!local) throw SyncVaultError();
+      const got = await storageGet(local, 'csi_sync_vault_pending_rotation');
+      const pending = got.csi_sync_vault_pending_rotation;
+      if (!pending || !pending.account_id) throw SyncVaultError('not_configured');
+      if (opts.rotationId && pending.rotation_id && opts.rotationId !== pending.rotation_id) {
+        throw SyncVaultError('rotation_pending');
+      }
+      if (opts.passphrase == null) throw SyncVaultError('recovery_required');
+      const passWraps = (pending.umk_wraps || [])
+        .map(deserializeUmkWrap)
+        .filter(function (w) {
+          return w.wrap_kind === 'passphrase';
+        });
+      if (!passWraps.length) throw SyncVaultError();
+      const umk = await sc.unwrapUmkWithPassphrase(passWraps[0], opts.passphrase);
+      const dekWraps = (pending.dek_wraps || []).map(deserializeDekWrap);
+      const newDeks = {};
+      for (let i = 0; i < dekWraps.length; i++) {
+        newDeks[dekWraps[i].dek_slot] = await sc.unwrapDek(dekWraps[i], umk);
+      }
+      const slotMap = pending.slot_to_record_type || DEFAULT_SLOT_TO_RECORD_TYPE;
+      const incoming = Array.isArray(opts.records) ? opts.records : [];
+      const out = [];
+      for (let i = 0; i < incoming.length; i++) {
+        const row = incoming[i];
+        if (!row || row.key_version >= pending.dek_key_version) continue;
+        const oldDek = ring.getDek(row.dek_slot);
+        const newDek = newDeks[row.dek_slot];
+        if (!oldDek || !newDek) throw SyncVaultError();
+        const plain = await sc.decryptRecord(row, oldDek, { slotToRecordType: slotMap });
+        out.push(
+          await sc.encryptRecord({
+            dek: newDek,
+            accountId: pending.account_id,
+            recordId: row.record_id,
+            dekSlot: row.dek_slot,
+            keyVersion: pending.dek_key_version,
+            recordVersion: row.record_version + 1,
+            recordType: plain.record_type,
+            schemaVersion: plain.schema_version,
+            payload: plain.payload
+          })
+        );
+      }
+      return out;
     });
   }
 
@@ -1345,6 +1573,10 @@
     return enqueueOp(async function () {
       assertEnabled();
       await ensureMetaLoaded();
+      if (pendingSetup && pendingSetup.recoveryBytes) {
+        pendingSetup.recoveryBytes.fill(0);
+      }
+      pendingSetup = null;
       await dropRing('manual');
       return statusSnapshot();
     });
@@ -1564,6 +1796,7 @@
         recovery_required: 1,
         recovery_mismatch: 1,
         unauthorized: 1,
+        rotation_pending: 1,
         unknown_op: 1
       };
       return { ok: false, error: safe[code] ? code : 'error' };
@@ -1578,6 +1811,13 @@
     for (let i = 0; i < nodes.length; i++) {
       nodes[i].value = '';
     }
+    const displays = root.querySelectorAll
+      ? root.querySelectorAll('#csi-vault-recovery-display')
+      : [];
+    for (let i = 0; i < displays.length; i++) {
+      displays[i].textContent = '';
+    }
+    if (root.id === 'csi-vault-recovery-display') root.textContent = '';
   }
 
   /**
@@ -1662,6 +1902,12 @@
     savedLabel.appendChild(savedText);
     section.appendChild(savedLabel);
 
+    const confirmBtn = doc.createElement('button');
+    confirmBtn.type = 'button';
+    confirmBtn.id = 'csi-vault-setup-confirm';
+    confirmBtn.textContent = 'Confirm setup';
+    section.appendChild(confirmBtn);
+
     const actions = doc.querySelector('.actions');
     if (actions && actions.parentNode) {
       actions.parentNode.insertBefore(section, actions);
@@ -1733,7 +1979,7 @@
       );
     });
 
-    confirmInput.addEventListener('change', function () {
+    confirmBtn.addEventListener('click', function () {
       const chrome = getChrome();
       if (!chrome || !chrome.runtime || !chrome.runtime.sendMessage) return;
       const passphrase = passInput.value;
@@ -1810,10 +2056,13 @@
     commitRecoveryRotation: commitRecoveryRotation,
     rollbackRecoveryRotation: rollbackRecoveryRotation,
     hasPendingRotation: hasPendingRotation,
+    pendingRotationInfo: pendingRotationInfo,
+    reencryptRecordsForPendingRotation: reencryptRecordsForPendingRotation,
     getUnlockedSyncKeys: getUnlockedSyncKeys,
     getStoredWraps: getStoredWraps,
     touchUnlocked: touchUnlocked,
     restoreFromWraps: restoreFromWraps,
+    adoptRemoteGeneration: adoptRemoteGeneration,
     handleRuntimeMessage: handleRuntimeMessage,
     isExtensionInternalSender: isExtensionInternalSender,
     mountPopupUi: mountPopupUi,

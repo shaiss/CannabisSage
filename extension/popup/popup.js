@@ -601,6 +601,13 @@
       showStatus(deleted.error || 'Delete failed');
       return;
     }
+    if (CSI.syncClient && typeof CSI.syncClient.forgetRecordType === 'function' && CSI.syncClient.isEnabled()) {
+      try {
+        await CSI.syncClient.forgetRecordType('taste_profile');
+      } catch (e) {
+        /* profile delete already succeeded; merge-base cleanup is best-effort */
+      }
+    }
     document.getElementById('profile-export-out').hidden = true;
     hideImportPreview();
     await loadProfileUi();

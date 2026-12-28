@@ -1203,7 +1203,13 @@
             return;
           }
           updateTrayButton();
+          const selected = new Set(
+            (state.getSelection() || []).map((item) => item && item.url).filter(Boolean)
+          );
           document.querySelectorAll('.cannabis-sage-select-btn.is-selected').forEach((btn) => {
+            const card = btn.closest('[data-csi-url]');
+            const url = card && card.dataset ? card.dataset.csiUrl : '';
+            if (url && selected.has(url)) return;
             btn.classList.remove('is-selected');
             btn.textContent = 'Compare Select';
           });

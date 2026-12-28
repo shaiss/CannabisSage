@@ -27,8 +27,6 @@
   let storageListener = null;
   let active = false;
   let compareWrite = Promise.resolve();
-  let compareBusy = 0;
-  let compareReloadPending = false;
 
   function getSelection() {
     return state.selection;
@@ -37,25 +35,18 @@
     state.selection = list.slice(0, CSI.MAX_COMPARE);
   }
   function enqueueCompare(task) {
-    const run = compareWrite.then(async () => {
-      compareBusy += 1;
-      try {
-        return await task();
-      } finally {
-        compareBusy -= 1;
-        if (compareBusy === 0 && compareReloadPending) {
-          compareReloadPending = false;
-          const list = await CSI.storage.loadCompare();
-          state.selection = list;
-          refreshCompareButtons();
-        }
-      }
-    });
+    const run = compareWrite.then(task, task);
     compareWrite = run.then(
       () => undefined,
       () => undefined
     );
     return run;
+  }
+  function reloadCompareFromStorage() {
+    return enqueueCompare(async () => {
+      state.selection = await CSI.storage.loadCompare();
+      refreshCompareButtons();
+    });
   }
   async function clearCompareSelection() {
     return enqueueCompare(async () => {
@@ -1240,14 +1231,7 @@
           refreshSavedUrls();
         }
         if (changes.csi_compare) {
-          if (compareBusy) {
-            compareReloadPending = true;
-            return;
-          }
-          CSI.storage.loadCompare().then((list) => {
-            state.selection = list;
-            refreshCompareButtons();
-          });
+          reloadCompareFromStorage();
         }
       };
       chrome.storage.onChanged.addListener(storageListener);

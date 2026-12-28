@@ -1008,6 +1008,7 @@
         const list = await CSI.storage.loadCompare();
         if (list.some((p) => p.url === product.url)) {
           compareBtn.textContent = 'Already selected';
+          compareBtn.disabled = false;
           return;
         }
         if (list.length >= CSI.MAX_COMPARE) {
@@ -1033,6 +1034,7 @@
           return;
         }
         compareBtn.textContent = 'Added ✓';
+        compareBtn.disabled = false;
       } catch (e) {
         CSI.warn?.('loadCompare failed', e);
         compareBtn.textContent = 'Could not add';

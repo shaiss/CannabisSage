@@ -26,6 +26,9 @@
   let filterBar = null;
   let storageListener = null;
   let active = false;
+  let compareWrite = Promise.resolve();
+  let compareBusy = 0;
+  let compareReloadPending = false;
 
   function getSelection() {
     return state.selection;
@@ -33,12 +36,45 @@
   function setSelection(list) {
     state.selection = list.slice(0, CSI.MAX_COMPARE);
   }
+  function enqueueCompare(task) {
+    const run = compareWrite.then(async () => {
+      compareBusy += 1;
+      try {
+        return await task();
+      } finally {
+        compareBusy -= 1;
+        if (compareBusy === 0 && compareReloadPending) {
+          compareReloadPending = false;
+          const list = await CSI.storage.loadCompare();
+          state.selection = list;
+          refreshCompareButtons();
+        }
+      }
+    });
+    compareWrite = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  }
+  async function clearCompareSelection() {
+    return enqueueCompare(async () => {
+      state.selection = [];
+      return persist();
+    });
+  }
+  function refreshCompareButtons() {
+    findProductCards().forEach((card) => syncSelectButtonForCard(card));
+    tray?.updateTrayButton();
+  }
   async function persist() {
     try {
       await CSI.storage.saveCompare(state.selection);
       return true;
     } catch (e) {
       CSI.warn?.('saveCompare failed', e);
+      state.selection = await CSI.storage.loadCompare();
+      refreshCompareButtons();
       return false;
     }
   }
@@ -544,40 +580,41 @@
       if (!CSI.hasCannabinoidInfo(product.cannabinoids)) {
         product = (await enrichCard(cardEl)) || product;
       }
-      btn.disabled = false;
       if (!url) {
+        btn.disabled = false;
         btn.textContent = 'Unavailable';
         setTimeout(syncLabel, 1500);
         return;
       }
 
-      const norm = normalizeCompareUrl(url);
-      const previous = state.selection.slice();
-      const index = state.selection.findIndex((p) => normalizeCompareUrl(p.url) === norm);
-      if (index > -1) {
-        state.selection.splice(index, 1);
-      } else {
-        if (state.selection.length >= CSI.MAX_COMPARE) {
-          alert(`Maximum ${CSI.MAX_COMPARE} products can be selected for comparison`);
-          syncLabel();
-          return;
+      await enqueueCompare(async () => {
+        const norm = normalizeCompareUrl(url);
+        const index = state.selection.findIndex((p) => normalizeCompareUrl(p.url) === norm);
+        if (index > -1) {
+          state.selection.splice(index, 1);
+        } else {
+          if (state.selection.length >= CSI.MAX_COMPARE) {
+            alert(`Maximum ${CSI.MAX_COMPARE} products can be selected for comparison`);
+            syncLabel();
+            return;
+          }
+          state.selection.push({
+            url: normalizeCompareUrl(url) || url,
+            name: product.name || (cardEl.textContent || '').trim().split('\n').filter(Boolean)[0] || 'Product',
+            cannabinoids: product.cannabinoids,
+            terpenes: product.terpenes,
+            price: product.price,
+            onSale: product.onSale,
+            matchScore: product.matchScore
+          });
         }
-        state.selection.push({
-          url: normalizeCompareUrl(url) || url,
-          name: product.name || (cardEl.textContent || '').trim().split('\n').filter(Boolean)[0] || 'Product',
-          cannabinoids: product.cannabinoids,
-          terpenes: product.terpenes,
-          price: product.price,
-          onSale: product.onSale,
-          matchScore: product.matchScore
-        });
-      }
-      if (!(await persist())) {
-        state.selection = previous;
-        alert('Could not update compare selection');
-      }
-      syncLabel();
-      tray?.updateTrayButton();
+        if (!(await persist())) {
+          alert('Could not update compare selection');
+        }
+        syncLabel();
+        tray?.updateTrayButton();
+      });
+      btn.disabled = false;
     });
 
     row.appendChild(btn);
@@ -851,47 +888,69 @@
     syncInputs();
 
     const filterStatus = filterBar.querySelector('#csi-filter-status');
+    const applyBtn = filterBar.querySelector('#csi-apply-filters');
+    const resetBtn = filterBar.querySelector('#csi-reset-filters');
+    let filterWrite = Promise.resolve();
     const showFilterStatus = (msg) => {
       if (!filterStatus) return;
       filterStatus.hidden = !msg;
       filterStatus.textContent = msg || '';
     };
-    filterBar.querySelector('#csi-apply-filters').addEventListener('click', async () => {
-      const previous = { ...state.filters };
-      state.filters = {
+    const enqueueFilterWrite = (task) => {
+      const run = filterWrite.then(task, task);
+      filterWrite = run.then(
+        () => undefined,
+        () => undefined
+      );
+      return run;
+    };
+    const restoreSavedFilters = async () => {
+      state.filters = await CSI.storage.loadFilters();
+      syncInputs();
+      applyFiltersAndSort();
+      showFilterStatus('Could not save filters');
+    };
+    applyBtn.addEventListener('click', async () => {
+      const next = {
         minThc: filterBar.querySelector('#csi-min-thc').value,
         mustIncludeTerpene: filterBar.querySelector('#csi-must-terp').value.trim(),
         excludeTerpene: filterBar.querySelector('#csi-excl-terp').value.trim(),
         maxDollarsPerMg: filterBar.querySelector('#csi-max-dpm').value,
         sortBy: filterBar.querySelector('#csi-sort').value
       };
-      try {
-        await CSI.storage.saveFilters(state.filters);
-        showFilterStatus('');
-      } catch (e) {
-        CSI.warn?.('saveFilters failed', e);
-        state.filters = previous;
-        syncInputs();
-        showFilterStatus('Could not save filters');
-        return;
-      }
-      applyFiltersAndSort();
+      applyBtn.disabled = true;
+      resetBtn.disabled = true;
+      await enqueueFilterWrite(async () => {
+        state.filters = next;
+        try {
+          await CSI.storage.saveFilters(state.filters);
+          showFilterStatus('');
+          applyFiltersAndSort();
+        } catch (e) {
+          CSI.warn?.('saveFilters failed', e);
+          await restoreSavedFilters();
+        }
+      });
+      applyBtn.disabled = false;
+      resetBtn.disabled = false;
     });
-    filterBar.querySelector('#csi-reset-filters').addEventListener('click', async () => {
-      const previous = { ...state.filters };
-      state.filters = { ...CSI.storage.DEFAULT_FILTERS };
-      try {
-        await CSI.storage.saveFilters(state.filters);
-        showFilterStatus('');
-      } catch (e) {
-        CSI.warn?.('saveFilters failed', e);
-        state.filters = previous;
-        syncInputs();
-        showFilterStatus('Could not save filters');
-        return;
-      }
-      syncInputs();
-      applyFiltersAndSort();
+    resetBtn.addEventListener('click', async () => {
+      applyBtn.disabled = true;
+      resetBtn.disabled = true;
+      await enqueueFilterWrite(async () => {
+        state.filters = { ...CSI.storage.DEFAULT_FILTERS };
+        try {
+          await CSI.storage.saveFilters(state.filters);
+          showFilterStatus('');
+          syncInputs();
+          applyFiltersAndSort();
+        } catch (e) {
+          CSI.warn?.('saveFilters failed', e);
+          await restoreSavedFilters();
+        }
+      });
+      applyBtn.disabled = false;
+      resetBtn.disabled = false;
     });
   }
 
@@ -1126,7 +1185,8 @@
       tray = CSI.ui.createCompareTrayController({
         getSelection,
         setSelection,
-        persist,
+        persist: () => enqueueCompare(() => persist()),
+        clearSelection: clearCompareSelection,
         get tasteMap() {
           return state.tasteMap;
         }
@@ -1179,9 +1239,13 @@
           refreshSavedUrls();
         }
         if (changes.csi_compare) {
+          if (compareBusy) {
+            compareReloadPending = true;
+            return;
+          }
           CSI.storage.loadCompare().then((list) => {
             state.selection = list;
-            tray?.updateTrayButton();
+            refreshCompareButtons();
           });
         }
       };

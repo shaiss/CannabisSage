@@ -1001,32 +1001,43 @@
       renderPanel(product);
     });
     panel.querySelector('.csi-pdp-compare').addEventListener('click', async () => {
-      const list = await CSI.storage.loadCompare();
-      if (list.some((p) => p.url === product.url)) {
-        panel.querySelector('.csi-pdp-compare').textContent = 'Already selected';
-        return;
-      }
-      if (list.length >= CSI.MAX_COMPARE) {
-        alert(`Maximum ${CSI.MAX_COMPARE} products in compare tray`);
-        return;
-      }
-      list.push({
-        url: product.url,
-        name: product.name,
-        cannabinoids: product.cannabinoids,
-        terpenes: product.terpenes,
-        price: product.price,
-        onSale: product.onSale,
-        matchScore: product.matchScore
-      });
+      const compareBtn = panel.querySelector('.csi-pdp-compare');
+      if (compareBtn.disabled) return;
+      compareBtn.disabled = true;
       try {
-        await CSI.storage.saveCompare(list);
+        const list = await CSI.storage.loadCompare();
+        if (list.some((p) => p.url === product.url)) {
+          compareBtn.textContent = 'Already selected';
+          return;
+        }
+        if (list.length >= CSI.MAX_COMPARE) {
+          alert(`Maximum ${CSI.MAX_COMPARE} products in compare tray`);
+          compareBtn.disabled = false;
+          return;
+        }
+        list.push({
+          url: product.url,
+          name: product.name,
+          cannabinoids: product.cannabinoids,
+          terpenes: product.terpenes,
+          price: product.price,
+          onSale: product.onSale,
+          matchScore: product.matchScore
+        });
+        try {
+          await CSI.storage.saveCompare(list);
+        } catch (e) {
+          CSI.warn?.('saveCompare failed', e);
+          compareBtn.textContent = 'Could not add';
+          compareBtn.disabled = false;
+          return;
+        }
+        compareBtn.textContent = 'Added ✓';
       } catch (e) {
-        CSI.warn?.('saveCompare failed', e);
-        panel.querySelector('.csi-pdp-compare').textContent = 'Could not add';
-        return;
+        CSI.warn?.('loadCompare failed', e);
+        compareBtn.textContent = 'Could not add';
+        compareBtn.disabled = false;
       }
-      panel.querySelector('.csi-pdp-compare').textContent = 'Added ✓';
     });
     const saveBtn = panel.querySelector('.csi-pdp-save');
     if (saveBtn && CSI.digest && CSI.storage?.toggleSavedItem) {

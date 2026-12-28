@@ -1191,11 +1191,13 @@
         document.body.appendChild(trayBtn);
         trayBtn.querySelector('.csi-tray-compare').addEventListener('click', () => showSidebar());
         trayBtn.querySelector('.csi-tray-clear').addEventListener('click', async () => {
-          const previous = state.getSelection();
-          state.setSelection([]);
-          const saved = await state.persist();
+          const saved = state.clearSelection
+            ? await state.clearSelection()
+            : await (async () => {
+                state.setSelection([]);
+                return state.persist();
+              })();
           if (saved === false) {
-            state.setSelection(previous);
             updateTrayButton();
             alert('Could not clear compare selection');
             return;

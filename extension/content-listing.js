@@ -921,9 +921,9 @@
       applyBtn.disabled = true;
       resetBtn.disabled = true;
       await enqueueFilterWrite(async () => {
-        state.filters = next;
         try {
-          await CSI.storage.saveFilters(state.filters);
+          await CSI.storage.saveFilters(next);
+          state.filters = next;
           showFilterStatus('');
           applyFiltersAndSort();
         } catch (e) {
@@ -938,9 +938,10 @@
       applyBtn.disabled = true;
       resetBtn.disabled = true;
       await enqueueFilterWrite(async () => {
-        state.filters = { ...CSI.storage.DEFAULT_FILTERS };
+        const next = { ...CSI.storage.DEFAULT_FILTERS };
         try {
-          await CSI.storage.saveFilters(state.filters);
+          await CSI.storage.saveFilters(next);
+          state.filters = next;
           showFilterStatus('');
           syncInputs();
           applyFiltersAndSort();

@@ -1039,21 +1039,27 @@
   }
 
   function proxySyncedStore(op, payload) {
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       try {
         chrome.runtime.sendMessage(
           { type: 'CSI_SYNCED_STORE', op, payload: payload || {} },
           (response) => {
             const err = chrome.runtime.lastError;
-            if (err || !response) {
-              resolve();
+            if (err || !response || response.ok === false) {
+              reject(
+                new Error(
+                  (err && err.message) ||
+                    (response && response.error) ||
+                    'store update failed'
+                )
+              );
               return;
             }
             resolve(response);
           }
         );
       } catch (e) {
-        resolve();
+        reject(e);
       }
     });
   }

@@ -861,7 +861,7 @@
     const startedGen = await vaultLockGeneration();
     const meta = (await loadMeta()) || {};
     if (!opts.recoveryKey) throw SyncClientError('recovery_required');
-    const authSubject =
+    let authSubject =
       opts.authSubject ||
       meta.auth_subject ||
       meta.pending_auth_subject ||
@@ -2437,13 +2437,32 @@
     const meta = await loadMeta();
     if (!meta || !meta.auth_subject) throw SyncClientError('not_configured');
     const authProof = await deriveProofB64(opts.recoveryKey);
-    const res = await apiRequest('DELETE', '/api/sync/account', {
+    let authSubject = meta.auth_subject;
+    let res = await apiRequest('DELETE', '/api/sync/account', {
       bearer: session.token,
       body: {
-        auth_subject: meta.auth_subject,
+        auth_subject: authSubject,
         auth_proof: authProof
       }
     });
+    if (!res.ok && res.status === 401) {
+      const derived = await deriveSubjectFromRecovery(opts.recoveryKey);
+      if (derived && derived !== authSubject) {
+        const retry = await apiRequest('DELETE', '/api/sync/account', {
+          bearer: session.token,
+          body: {
+            auth_subject: derived,
+            auth_proof: authProof
+          }
+        });
+        if (retry.ok) {
+          res = retry;
+          authSubject = derived;
+        } else {
+          res = retry;
+        }
+      }
+    }
     if (!res.ok) {
       throw SyncClientError(res.status === 401 ? 'unauthorized' : 'delete_failed');
     }

@@ -1114,6 +1114,28 @@ async function main() {
       passphrase: PASSPHRASE
     });
     assert(freshLogin.accountId === reg.accountId, 'replacement recovery key restores the account');
+
+    const staleSubject = await sc.deriveAuthSubject(
+      await sc.decodeRecoveryKey(recovery.display)
+    );
+    const chromeStale = makeChromeMock();
+    chromeStale.storage.local._store.csi_sync_client_meta = {
+      account_id: reg.accountId,
+      auth_subject: staleSubject,
+      enabled_at: Date.now()
+    };
+    const stale = loadClient(chromeStale, api.fetchFn);
+    stale.client._testOnly.setEnabled(true);
+    stale.vault._testOnly.setEnabled(true);
+    const staleLogin = await stale.client.login({
+      recoveryKey: newRecovery.display,
+      vaultRecoveryKey: newRecovery.display,
+      passphrase: PASSPHRASE
+    });
+    assert(staleLogin.accountId === reg.accountId, 'login retries the derived subject after a stale subject');
+    chromeStale.storage.local._store.csi_sync_client_meta.auth_subject = staleSubject;
+    const staleDelete = await stale.client.deleteSyncedData({ recoveryKey: newRecovery.display });
+    assert(staleDelete.ok, 'delete retries the derived subject after a stale subject');
   }
 
   // -----------------------------------------------------------------------

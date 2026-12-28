@@ -1008,7 +1008,12 @@
         const list = CSI.storage.loadCompareStrict
           ? await CSI.storage.loadCompareStrict()
           : await CSI.storage.loadCompare();
-        if (list.some((p) => p.url === product.url)) {
+        const compareUrl =
+          CSI.normalizeMenuUrl?.(product.url || location.href, location.origin) ||
+          String(product.url || '')
+            .split(/[?#]/)[0]
+            .replace(/\/$/, '');
+        if (list.some((p) => p.url === compareUrl)) {
           compareBtn.textContent = 'Already selected';
           compareBtn.disabled = false;
           return;
@@ -1019,7 +1024,7 @@
           return;
         }
         list.push({
-          url: product.url,
+          url: compareUrl,
           name: product.name,
           cannabinoids: product.cannabinoids,
           terpenes: product.terpenes,

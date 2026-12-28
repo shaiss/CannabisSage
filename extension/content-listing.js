@@ -36,8 +36,10 @@
   async function persist() {
     try {
       await CSI.storage.saveCompare(state.selection);
+      return true;
     } catch (e) {
       CSI.warn?.('saveCompare failed', e);
+      return false;
     }
   }
 
@@ -550,6 +552,7 @@
       }
 
       const norm = normalizeCompareUrl(url);
+      const previous = state.selection.slice();
       const index = state.selection.findIndex((p) => normalizeCompareUrl(p.url) === norm);
       if (index > -1) {
         state.selection.splice(index, 1);
@@ -569,7 +572,10 @@
           matchScore: product.matchScore
         });
       }
-      await persist();
+      if (!(await persist())) {
+        state.selection = previous;
+        alert('Could not update compare selection');
+      }
       syncLabel();
       tray?.updateTrayButton();
     });
@@ -823,6 +829,7 @@
       </label>
       <button type="button" id="csi-apply-filters">Apply</button>
       <button type="button" id="csi-reset-filters">Reset</button>
+      <span id="csi-filter-status" hidden></span>
       <datalist id="csi-terp-list">
         ${CSI.TERPENE_CANON.map((t) => `<option value="${t.name}"></option>`).join('')}
       </datalist>`
@@ -843,7 +850,14 @@
     };
     syncInputs();
 
+    const filterStatus = filterBar.querySelector('#csi-filter-status');
+    const showFilterStatus = (msg) => {
+      if (!filterStatus) return;
+      filterStatus.hidden = !msg;
+      filterStatus.textContent = msg || '';
+    };
     filterBar.querySelector('#csi-apply-filters').addEventListener('click', async () => {
+      const previous = { ...state.filters };
       state.filters = {
         minThc: filterBar.querySelector('#csi-min-thc').value,
         mustIncludeTerpene: filterBar.querySelector('#csi-must-terp').value.trim(),
@@ -853,17 +867,28 @@
       };
       try {
         await CSI.storage.saveFilters(state.filters);
+        showFilterStatus('');
       } catch (e) {
         CSI.warn?.('saveFilters failed', e);
+        state.filters = previous;
+        syncInputs();
+        showFilterStatus('Could not save filters');
+        return;
       }
       applyFiltersAndSort();
     });
     filterBar.querySelector('#csi-reset-filters').addEventListener('click', async () => {
+      const previous = { ...state.filters };
       state.filters = { ...CSI.storage.DEFAULT_FILTERS };
       try {
         await CSI.storage.saveFilters(state.filters);
+        showFilterStatus('');
       } catch (e) {
         CSI.warn?.('saveFilters failed', e);
+        state.filters = previous;
+        syncInputs();
+        showFilterStatus('Could not save filters');
+        return;
       }
       syncInputs();
       applyFiltersAndSort();

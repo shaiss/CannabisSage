@@ -1023,6 +1023,7 @@
         await CSI.storage.saveCompare(list);
       } catch (e) {
         CSI.warn?.('saveCompare failed', e);
+        panel.querySelector('.csi-pdp-compare').textContent = 'Could not add';
         return;
       }
       panel.querySelector('.csi-pdp-compare').textContent = 'Added ✓';

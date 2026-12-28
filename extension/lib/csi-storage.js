@@ -946,6 +946,57 @@
     });
   }
 
+  function syncedCanonical(value) {
+    if (value === null || typeof value !== 'object') return JSON.stringify(value);
+    if (Array.isArray(value)) {
+      return '[' + value.map(syncedCanonical).join(',') + ']';
+    }
+    const keys = Object.keys(value).sort();
+    return (
+      '{' +
+      keys
+        .map(function (k) {
+          return JSON.stringify(k) + ':' + syncedCanonical(value[k]);
+        })
+        .join(',') +
+      '}'
+    );
+  }
+
+  function syncedStoreEqual(left, right) {
+    if (left === right) return true;
+    if (left == null || right == null) return left == null && right == null;
+    try {
+      return syncedCanonical(left) === syncedCanonical(right);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /**
+   * Compare-and-swap a synced store on the same queue as its normal writers.
+   * Returns conflict when the stored value changed after sync read it.
+   */
+  async function commitSyncedStore(key, expected, nextValue) {
+    const run = async () => {
+      const got = await storageGetStrict([key]);
+      const current = Object.prototype.hasOwnProperty.call(got, key) ? got[key] : null;
+      const unchanged =
+        expected == null ? current == null : current != null && syncedStoreEqual(current, expected);
+      if (!unchanged) return { ok: false, error: 'conflict' };
+      if (nextValue == null) await storageRemoveStrict([key]);
+      else {
+        const payload = {};
+        payload[key] = nextValue;
+        await storageSet(payload);
+      }
+      return { ok: true };
+    };
+    if (key === KEYS.PROFILE) return enqueueTasteProfile(run);
+    if (key === KEYS.SAVED_WATCH) return enqueueSavedWatch(run);
+    return run();
+  }
+
   function enqueueSavedWatch(mutator) {
     const run = savedWatchWrite.then(mutator, mutator);
     savedWatchWrite = run.then(
@@ -1132,6 +1183,7 @@
     removeSavedItem,
     recordSavedObservation,
     commitSavedDigest,
-    previewSavedDigest
+    previewSavedDigest,
+    commitSyncedStore
   };
 })(typeof globalThis !== 'undefined' ? globalThis : window);

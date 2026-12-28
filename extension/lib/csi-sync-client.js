@@ -24,6 +24,8 @@
   const LOCAL_VERSIONS_KEY = 'csi_sync_client_versions';
   const LOCAL_BASES_KEY = 'csi_sync_client_bases';
   const LOCAL_TOMBSTONES_KEY = 'csi_sync_client_tombstones';
+  const LOCAL_NONCES_KEY = 'csi_sync_client_nonces';
+  const ROTATION_CLEANUP_KEY = 'csi_sync_client_rotation_cleanup';
   const ROTATION_ROLLBACK_KEY = 'csi_sync_client_rotation_rollback';
   const LOGOUT_TIMEOUT_MS = 4000;
   const DEFAULT_PAGE_LIMIT = 50;
@@ -189,7 +191,9 @@
       META_KEY,
       LOCAL_VERSIONS_KEY,
       LOCAL_BASES_KEY,
-      LOCAL_TOMBSTONES_KEY
+      LOCAL_TOMBSTONES_KEY,
+      LOCAL_NONCES_KEY,
+      ROTATION_CLEANUP_KEY
     ]);
   }
 
@@ -210,14 +214,14 @@
     return scoped && typeof scoped === 'object' ? scoped : {};
   }
 
-  async function saveAccountMap(key, map) {
+  async function saveAccountMap(key, map, accountId) {
     const local = storageArea('local');
     if (!local) throw SyncClientError();
-    const accountId = await currentAccountId();
-    if (!accountId) throw SyncClientError('not_configured');
+    const scopedId = accountId || (await currentAccountId());
+    if (!scopedId) throw SyncClientError('not_configured');
     const got = await storageGet(local, [key]);
     const root = got[key] && typeof got[key] === 'object' ? got[key] : {};
-    root[accountId] = map;
+    root[scopedId] = map;
     await storageSet(local, { [key]: root });
   }
 
@@ -243,6 +247,39 @@
 
   async function saveTombstones(map) {
     await saveAccountMap(LOCAL_TOMBSTONES_KEY, map);
+  }
+
+  async function loadNonces() {
+    return loadAccountMap(LOCAL_NONCES_KEY);
+  }
+
+  async function saveNonces(map) {
+    await saveAccountMap(LOCAL_NONCES_KEY, map);
+  }
+
+  function tombstoneVersion(entry) {
+    if (entry && typeof entry === 'object') {
+      return typeof entry.version === 'number' ? entry.version : null;
+    }
+    return typeof entry === 'number' ? entry : null;
+  }
+
+  function tombstoneNonce(entry) {
+    if (entry && typeof entry === 'object' && typeof entry.nonce === 'string' && entry.nonce) {
+      return entry.nonce;
+    }
+    return null;
+  }
+
+  function recordNonce(row) {
+    if (!row || row.nonce == null) return '';
+    return typeof row.nonce === 'string' ? row.nonce : bytesToBase64Url(row.nonce);
+  }
+
+  function remoteMatchesTombstone(entry, remoteRow) {
+    const nonce = tombstoneNonce(entry);
+    if (nonce) return recordNonce(remoteRow) === nonce;
+    return false;
   }
 
   function payloadCanonical(value) {
@@ -292,6 +329,15 @@
     return !!(value && typeof value === 'object' && !Array.isArray(value));
   }
 
+  function assignField(out, key, value) {
+    Object.defineProperty(out, key, {
+      value: value,
+      enumerable: true,
+      writable: true,
+      configurable: true
+    });
+  }
+
   /**
    * Three-way merge when a base snapshot exists. Without a base, differing
    * payloads surface a conflict instead of letting stale local fields win.
@@ -320,7 +366,7 @@
     Object.keys(remotePayload).forEach(function (k) {
       keys[k] = 1;
     });
-    const out = {};
+    const out = Object.create(null);
     const names = Object.keys(keys);
     for (let i = 0; i < names.length; i++) {
       const k = names[i];
@@ -328,11 +374,11 @@
       const remoteHas = fieldPresent(remotePayload, k);
       if (!localHas && !remoteHas) continue;
       if (fieldsEqual(localPayload, k, remotePayload, k)) {
-        if (localHas) out[k] = localPayload[k];
+        if (localHas) assignField(out, k, localPayload[k]);
       } else if (fieldsEqual(localPayload, k, base, k)) {
-        if (remoteHas) out[k] = remotePayload[k];
+        if (remoteHas) assignField(out, k, remotePayload[k]);
       } else if (fieldsEqual(remotePayload, k, base, k)) {
-        if (localHas) out[k] = localPayload[k];
+        if (localHas) assignField(out, k, localPayload[k]);
       } else if (
         (k === 'updatedAt' || k === 'rev') &&
         localHas &&
@@ -340,7 +386,20 @@
         typeof localPayload[k] === 'number' &&
         typeof remotePayload[k] === 'number'
       ) {
-        out[k] = localPayload[k] > remotePayload[k] ? localPayload[k] : remotePayload[k];
+        assignField(
+          out,
+          k,
+          localPayload[k] > remotePayload[k] ? localPayload[k] : remotePayload[k]
+        );
+      } else if (
+        localHas &&
+        remoteHas &&
+        isPlainPayload(localPayload[k]) &&
+        isPlainPayload(remotePayload[k]) &&
+        (!fieldPresent(base, k) || isPlainPayload(base[k]))
+      ) {
+        const childBase = fieldPresent(base, k) ? base[k] : {};
+        assignField(out, k, mergePayloads(childBase, localPayload[k], remotePayload[k]).payload);
       } else {
         throw SyncClientError('conflict');
       }
@@ -472,6 +531,10 @@
           body = null;
         }
       }
+      if (res.status === 401 && opts.bearer) {
+        const current = await loadBearer();
+        if (current && current.token === opts.bearer) await clearBearer();
+      }
       if (res.status !== 429 || attempt >= 3) {
         return { status: res.status, body: body, ok: res.ok };
       }
@@ -556,12 +619,17 @@
 
   async function localUmkMatchesRemote(remoteWraps, opts) {
     const stored = await vault.getStoredWraps();
-    const localPass = (stored.umkWraps || []).filter(function (w) {
-      return w.wrap_kind === 'passphrase';
-    })[0];
-    const remotePass = (remoteWraps || []).filter(function (w) {
-      return w.wrap_kind === 'passphrase';
-    })[0];
+    function newestPassphraseWrap(wraps) {
+      let best = null;
+      const list = wraps || [];
+      for (let i = 0; i < list.length; i++) {
+        if (list[i].wrap_kind !== 'passphrase') continue;
+        if (!best || list[i].key_version > best.key_version) best = list[i];
+      }
+      return best;
+    }
+    const localPass = newestPassphraseWrap(stored.umkWraps);
+    const remotePass = newestPassphraseWrap(remoteWraps);
     if (!localPass || !remotePass || !opts.passphrase) return false;
     let localRaw = null;
     let remoteRaw = null;
@@ -601,12 +669,27 @@
         localVersion = stored.umkWraps[i].key_version;
       }
     }
-    if (remoteVersion <= localVersion) return;
+    const remoteDeks = remoteVersion < localVersion ? [] : await downloadDekWrapsWithBearer(bearer);
+    let missingSlot = false;
+    if (remoteVersion === localVersion) {
+      const localSlots = {};
+      for (let i = 0; i < (stored.dekWraps || []).length; i++) {
+        localSlots[String(stored.dekWraps[i].dek_slot)] = 1;
+      }
+      for (let i = 0; i < remoteDeks.length; i++) {
+        if (
+          remoteDeks[i].umk_key_version === remoteVersion &&
+          !localSlots[String(remoteDeks[i].dek_slot)]
+        ) {
+          missingSlot = true;
+        }
+      }
+    }
+    if (remoteVersion < localVersion || (remoteVersion === localVersion && !missingSlot)) return;
     if (vault.hasPendingRotation && (await vault.hasPendingRotation())) return;
     if (!opts.passphrase && !(opts.vaultRecoveryKey || opts.recoveryKey)) {
       throw SyncClientError('recovery_required');
     }
-    const remoteDeks = await downloadDekWrapsWithBearer(bearer);
     if (!vault.adoptRemoteGeneration) throw SyncClientError('conflict');
     await vault.adoptRemoteGeneration({
       accountId: accountId,
@@ -675,30 +758,52 @@
       throw SyncClientError('login_failed');
     }
     accountId = login.body.account_id || accountId;
-    if (!accountId) throw SyncClientError('login_failed');
+    if (!accountId) {
+      await revokeBearerToken(login.body.token);
+      throw SyncClientError('login_failed');
+    }
 
-    await assertStillUnlocked(startedGen);
-    await clearBearer();
-    await saveMeta({
-      account_id: accountId,
-      auth_subject: authSubject,
-      enabled_at: existing.enabled_at || Date.now(),
-      record_ids: existing.record_ids || null
-    });
-    await rebindVaultToAccount(accountId, opts);
-    await assertStillUnlocked(startedGen);
-    await saveBearer({
-      token: login.body.token,
-      account_id: accountId,
-      session_id: login.body.session_id || null,
-      expires_at: login.body.expires_at || null
-    });
-    await assertStillUnlocked(startedGen);
+    try {
+      await assertStillUnlocked(startedGen);
+      await clearBearer();
+      await saveMeta({
+        account_id: accountId,
+        auth_subject: authSubject,
+        enabled_at: existing.enabled_at || Date.now(),
+        record_ids: existing.record_ids || null
+      });
+      await rebindVaultToAccount(accountId, opts);
+      await assertStillUnlocked(startedGen);
+      await saveBearer({
+        token: login.body.token,
+        account_id: accountId,
+        session_id: login.body.session_id || null,
+        expires_at: login.body.expires_at || null
+      });
+      await assertStillUnlocked(startedGen);
+    } catch (e) {
+      await clearBearer();
+      await revokeBearerToken(login.body.token);
+      throw e;
+    }
     return {
       accountId: accountId,
       authSubject: authSubject,
       sessionId: login.body.session_id || null
     };
+  }
+
+  async function revokeBearerToken(token) {
+    if (!token) return;
+    try {
+      await apiRequest('POST', '/api/sync/auth/logout', {
+        bearer: token,
+        body: {},
+        timeoutMs: LOGOUT_TIMEOUT_MS
+      });
+    } catch (e) {
+      /* best-effort */
+    }
   }
 
   async function login(opts) {
@@ -765,19 +870,30 @@
           : SyncClientError('login_failed');
       }
     } else {
-      await ensureVaultMatchesAccount(accountId, opts, pendingBearer);
-      await refreshVaultFromRemoteIfNewer(accountId, opts, pendingBearer);
-      await assertStillUnlocked(startedGen);
+      try {
+        await ensureVaultMatchesAccount(accountId, opts, pendingBearer);
+        await refreshVaultFromRemoteIfNewer(accountId, opts, pendingBearer);
+        await assertStillUnlocked(startedGen);
+      } catch (e) {
+        await revokeBearerToken(pendingBearer.token);
+        throw e;
+      }
     }
-    await clearBearer();
-    await saveMeta({
-      account_id: accountId,
-      auth_subject: authSubject,
-      enabled_at: meta.enabled_at || Date.now(),
-      record_ids: meta.record_ids || null
-    });
-    await saveBearer(pendingBearer);
-    await assertStillUnlocked(startedGen);
+    try {
+      await clearBearer();
+      await saveMeta({
+        account_id: accountId,
+        auth_subject: authSubject,
+        enabled_at: meta.enabled_at || Date.now(),
+        record_ids: meta.record_ids || null
+      });
+      await saveBearer(pendingBearer);
+      await assertStillUnlocked(startedGen);
+    } catch (e) {
+      await clearBearer();
+      await revokeBearerToken(pendingBearer.token);
+      throw e;
+    }
     return {
       accountId: accountId,
       authSubject: authSubject,
@@ -787,19 +903,7 @@
 
   async function logout() {
     assertEnabled();
-    const session = await loadBearer();
-    if (session && session.token) {
-      try {
-        await apiRequest('POST', '/api/sync/auth/logout', {
-          bearer: session.token,
-          body: {}
-        });
-      } catch (e) {
-        // Best-effort server revoke; always clear local bearer.
-      }
-    }
-    await clearBearer();
-    return { ok: true };
+    return clearSessionBearer();
   }
 
   /** Drop the RAM/session bearer on Lock / Logout / Delete. Never touches local. */
@@ -1044,7 +1148,18 @@
         throw SyncClientError('rotate_failed');
       }
       if (!newer.nonce || wrapNonce(remote) !== newer.nonce) {
-        throw SyncClientError('rotate_failed');
+        // A competing edit can land at the version this rotation intended.
+        // Leave that record when the pre-rotation key can still open it.
+        const dek = keys.deks[remote.dek_slot];
+        if (!dek) throw SyncClientError('missing_dek');
+        try {
+          await sc.decryptRecord(normalizeRecordRow(remote), dek, {
+            slotToRecordType: keys.slotToRecordType
+          });
+          continue;
+        } catch (e) {
+          throw SyncClientError('rotate_failed');
+        }
       }
       const dek = keys.deks[older.dek_slot];
       if (!dek) throw SyncClientError('missing_dek');
@@ -1099,13 +1214,31 @@
             throw SyncClientError('rotate_failed');
           }
         }
+        const remoteKeys = await downloadKeyWraps();
+        const remoteDeks = await downloadDekWraps();
         const umkWraps = Array.isArray(info.umkWraps) ? info.umkWraps : [];
         for (let i = 0; i < umkWraps.length; i++) {
-          await deleteRemoteKeyWrap(session, umkWraps[i]);
+          const intended = umkWraps[i];
+          const hit = remoteKeys.filter(function (row) {
+            return row.wrap_id === intended.wrap_id && row.key_version === intended.key_version;
+          })[0];
+          if (!hit) continue;
+          if (!intended.nonce || wrapNonce(hit) !== intended.nonce) continue;
+          await deleteRemoteKeyWrap(session, intended);
         }
         const dekWraps = Array.isArray(info.dekWraps) ? info.dekWraps : [];
         for (let i = 0; i < dekWraps.length; i++) {
-          await deleteRemoteDekWrap(session, dekWraps[i]);
+          const intended = dekWraps[i];
+          const hit = remoteDeks.filter(function (row) {
+            return (
+              row.dek_slot === intended.dek_slot &&
+              row.umk_key_version === intended.umk_key_version &&
+              row.dek_key_version === intended.dek_key_version
+            );
+          })[0];
+          if (!hit) continue;
+          if (!intended.nonce || wrapNonce(hit) !== intended.nonce) continue;
+          await deleteRemoteDekWrap(session, intended);
         }
       }
       await vault.rollbackRecoveryRotation({
@@ -1153,6 +1286,41 @@
     }
   }
 
+  async function saveRotationCleanup(snapshot) {
+    const local = storageArea('local');
+    if (!local) throw SyncClientError();
+    await storageSet(local, { [ROTATION_CLEANUP_KEY]: snapshot });
+  }
+
+  async function loadRotationCleanup() {
+    const local = storageArea('local');
+    if (!local) return null;
+    const got = await storageGet(local, [ROTATION_CLEANUP_KEY]);
+    const row = got[ROTATION_CLEANUP_KEY];
+    return row && typeof row === 'object' ? row : null;
+  }
+
+  async function clearRotationCleanup() {
+    const local = storageArea('local');
+    if (!local) return;
+    await storageRemove(local, [ROTATION_CLEANUP_KEY]);
+  }
+
+  async function resumeRotationCleanup(session) {
+    if (vault.hasPendingRotation && (await vault.hasPendingRotation())) return;
+    const cleanup = await loadRotationCleanup();
+    if (!cleanup) return;
+    const previous = Array.isArray(cleanup.previousUmkWraps) ? cleanup.previousUmkWraps : [];
+    for (let i = 0; i < previous.length; i++) {
+      await deleteRemoteKeyWrap(session, previous[i]);
+    }
+    const previousDeks = Array.isArray(cleanup.previousDekWraps) ? cleanup.previousDekWraps : [];
+    for (let i = 0; i < previousDeks.length; i++) {
+      await deleteRemoteDekWrap(session, previousDeks[i]);
+    }
+    await clearRotationCleanup();
+  }
+
   async function finishCommittedRotation(session, passphrase, snapshot) {
     if (!snapshot) {
       const info = vault.pendingRotationInfo ? await vault.pendingRotationInfo() : null;
@@ -1172,19 +1340,15 @@
       };
     }
     await migrateRecordsOntoPendingRotation(session, passphrase, snapshot);
+    await saveRotationCleanup({
+      previousUmkWraps: snapshot.previousUmkWraps || [],
+      previousDekWraps: snapshot.previousDekWraps || []
+    });
     await vault.commitRecoveryRotation({
       passphrase: passphrase,
       rotationId: snapshot && snapshot.rotationId
     });
-    const previous = snapshot && Array.isArray(snapshot.previousUmkWraps) ? snapshot.previousUmkWraps : [];
-    for (let i = 0; i < previous.length; i++) {
-      await deleteRemoteKeyWrap(session, previous[i]);
-    }
-    const previousDeks =
-      snapshot && Array.isArray(snapshot.previousDekWraps) ? snapshot.previousDekWraps : [];
-    for (let i = 0; i < previousDeks.length; i++) {
-      await deleteRemoteDekWrap(session, previousDeks[i]);
-    }
+    await resumeRotationCleanup(session);
     await clearRotationRollback();
   }
 
@@ -1208,6 +1372,7 @@
     opts = opts || {};
     await requireVaultUnlocked();
     const session = await requireBearer();
+    await resumeRotationCleanup(session);
     const meta = await loadMeta();
     if (!meta || !meta.auth_subject) throw SyncClientError('not_configured');
     if (!opts.currentRecoveryKey || !opts.newRecoveryKey) {
@@ -1604,6 +1769,9 @@
         const saved = await loadVersions();
         saved[opts.recordId] = recordVersion;
         await saveVersions(saved);
+        const nonces = await loadNonces();
+        nonces[opts.recordId] = recordNonce(encrypted);
+        await saveNonces(nonces);
         if (opts.persistBase !== false) {
           const bases = await loadBases();
           bases[opts.recordId] = payload;
@@ -1776,6 +1944,7 @@
     await assertStillUnlocked(startedGen);
     const versions = await loadVersions();
     const bases = await loadBases();
+    const nonces = await loadNonces();
     const decrypted = [];
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i];
@@ -1791,7 +1960,8 @@
         record_version: row.record_version,
         record_type: envelope.record_type,
         schema_version: envelope.schema_version,
-        payload: envelope.payload
+        payload: envelope.payload,
+        nonce: recordNonce(row)
       });
       const store = SYNC_STORES.filter(function (item) {
         return item.recordType === envelope.record_type;
@@ -1800,12 +1970,14 @@
       if (localValue != null && payloadsEqual(localValue, envelope.payload)) {
         versions[row.record_id] = row.record_version;
         bases[row.record_id] = envelope.payload;
+        nonces[row.record_id] = recordNonce(row);
       }
     }
     await assertStillUnlocked(startedGen);
     if (opts.persistVersions !== false) {
       await saveVersions(versions);
       await saveBases(bases);
+      await saveNonces(nonces);
     }
     return decrypted;
   }
@@ -1854,6 +2026,21 @@
     await storageRemove(local, [key]);
   }
 
+  async function commitLocalStore(key, expected, nextValue) {
+    const storage = CSI.storage;
+    if (storage && typeof storage.commitSyncedStore === 'function') {
+      const result = await storage.commitSyncedStore(key, expected, nextValue);
+      if (!result || result.ok !== true) throw SyncClientError('conflict');
+      return;
+    }
+    const current = await readLocalStore(key);
+    const unchanged =
+      expected == null ? current == null : current != null && payloadsEqual(current, expected);
+    if (!unchanged) throw SyncClientError('conflict');
+    if (nextValue == null) await clearLocalStore(key);
+    else await writeLocalStore(key, nextValue);
+  }
+
   async function forgetRecordType(recordType) {
     const meta = await loadMeta();
     if (!meta || !meta.record_ids || !meta.record_ids[recordType]) return { ok: true };
@@ -1864,8 +2051,12 @@
       await saveBases(bases);
     }
     const versions = await loadVersions();
+    const nonces = await loadNonces();
     const tombstones = await loadTombstones();
-    tombstones[recordId] = versions[recordId] != null ? versions[recordId] : 0;
+    tombstones[recordId] = {
+      version: versions[recordId] != null ? versions[recordId] : 0,
+      nonce: nonces[recordId] || null
+    };
     await saveTombstones(tombstones);
     return { ok: true };
   }
@@ -1893,6 +2084,7 @@
     const startedGen = await vaultLockGeneration();
     await syncLocalWraps();
     await assertStillUnlocked(startedGen);
+    await resumeRotationCleanup(await requireBearer());
     const meta = (await loadMeta()) || {};
     const accountId = meta.account_id;
     const recordIds = meta.record_ids && typeof meta.record_ids === 'object' ? meta.record_ids : {};
@@ -1906,15 +2098,26 @@
     const versions = await loadVersions();
     const bases = await loadBases();
     const tombstones = await loadTombstones();
+    const nonces = await loadNonces();
     const session = await requireBearer();
     async function persistStoreProgress() {
-      await saveVersions(versions);
-      await saveBases(bases);
-      await saveTombstones(tombstones);
       const latest = await loadMeta();
       if (!latest || !accountId || latest.account_id !== accountId) {
         throw SyncClientError('not_configured');
       }
+      const liveTombstones = await loadTombstones();
+      const liveIds = Object.keys(liveTombstones);
+      for (let t = 0; t < liveIds.length; t++) {
+        const id = liveIds[t];
+        if (tombstones[id] == null) {
+          tombstones[id] = liveTombstones[id];
+          delete bases[id];
+        }
+      }
+      await saveAccountMap(LOCAL_VERSIONS_KEY, versions, accountId);
+      await saveAccountMap(LOCAL_BASES_KEY, bases, accountId);
+      await saveAccountMap(LOCAL_TOMBSTONES_KEY, tombstones, accountId);
+      await saveAccountMap(LOCAL_NONCES_KEY, nonces, accountId);
       latest.record_ids = recordIds;
       await saveMeta(latest);
     }
@@ -1943,14 +2146,11 @@
           if (base === undefined || !payloadsEqual(localValue, base)) {
             throw SyncClientError('conflict');
           }
-          const currentBeforeClear = await readLocalStore(store.key);
-          if (currentBeforeClear == null || !payloadsEqual(currentBeforeClear, localValue)) {
-            throw SyncClientError('conflict');
-          }
-          await clearLocalStore(store.key);
+          await commitLocalStore(store.key, localValue, null);
           delete versions[knownId];
           delete bases[knownId];
           delete tombstones[knownId];
+          delete nonces[knownId];
           await persistStoreProgress();
           continue;
         }
@@ -1970,33 +2170,40 @@
         versions[recordId] = uploaded.recordVersion;
         bases[recordId] = uploaded.payload !== undefined ? uploaded.payload : localValue;
         delete tombstones[recordId];
+        nonces[recordId] = recordNonce(uploaded.record) || nonces[recordId];
         await persistStoreProgress();
         continue;
       }
       if (remoteRow && localValue == null) {
         const tombstoned = tombstones[remoteRow.record_id] != null;
+        if (tombstoned && !remoteMatchesTombstone(tombstones[remoteRow.record_id], remoteRow)) {
+          await commitLocalStore(store.key, null, remoteRow.payload);
+          versions[remoteRow.record_id] = remoteRow.record_version;
+          bases[remoteRow.record_id] = remoteRow.payload;
+          nonces[remoteRow.record_id] = remoteRow.nonce;
+          delete tombstones[remoteRow.record_id];
+          await persistStoreProgress();
+          continue;
+        }
         if (previouslySynced || bases[remoteRow.record_id] != null || tombstoned) {
           const base = bases[remoteRow.record_id];
-          const knownVersion = versions[remoteRow.record_id];
           const remoteUnchanged =
             (base !== undefined && payloadsEqual(remoteRow.payload, base)) ||
-            (tombstoned && knownVersion != null && remoteRow.record_version === knownVersion);
+            (tombstoned && remoteMatchesTombstone(tombstones[remoteRow.record_id], remoteRow));
           if (!remoteUnchanged) throw SyncClientError('conflict');
           await deleteRemoteRecord(session, remoteRow.record_id, remoteRow.record_version);
           delete versions[remoteRow.record_id];
           delete bases[remoteRow.record_id];
           delete tombstones[remoteRow.record_id];
+          delete nonces[remoteRow.record_id];
           await persistStoreProgress();
           continue;
         }
         await assertStillUnlocked(startedGen);
-        const currentBeforeApply = await readLocalStore(store.key);
-        if (currentBeforeApply != null) {
-          throw SyncClientError('conflict');
-        }
-        await writeLocalStore(store.key, remoteRow.payload);
+        await commitLocalStore(store.key, null, remoteRow.payload);
         versions[remoteRow.record_id] = remoteRow.record_version;
         bases[remoteRow.record_id] = remoteRow.payload;
+        nonces[remoteRow.record_id] = remoteRow.nonce;
         delete tombstones[remoteRow.record_id];
         await persistStoreProgress();
         continue;
@@ -2004,6 +2211,7 @@
       if (payloadsEqual(localValue, remoteRow.payload)) {
         versions[remoteRow.record_id] = remoteRow.record_version;
         bases[remoteRow.record_id] = remoteRow.payload;
+        nonces[remoteRow.record_id] = remoteRow.nonce;
         delete tombstones[remoteRow.record_id];
         await persistStoreProgress();
         continue;
@@ -2011,8 +2219,7 @@
       const tombstoned = tombstones[remoteRow.record_id] != null;
       let nextPayload;
       if (tombstoned && bases[remoteRow.record_id] === undefined) {
-        const knownVersion = versions[remoteRow.record_id];
-        if (knownVersion == null || remoteRow.record_version !== knownVersion) {
+        if (!remoteMatchesTombstone(tombstones[remoteRow.record_id], remoteRow)) {
           throw SyncClientError('conflict');
         }
         nextPayload = localValue;
@@ -2036,8 +2243,10 @@
       });
       let uploadedPayload = uploaded.payload !== undefined ? uploaded.payload : nextPayload;
       let uploadedVersion = uploaded.recordVersion;
+      let uploadedNonce = recordNonce(uploaded.record) || remoteRow.nonce;
       await assertStillUnlocked(startedGen);
       const currentAfterUpload = await readLocalStore(store.key);
+      let expectedLocal = localValue;
       if (currentAfterUpload == null || !payloadsEqual(currentAfterUpload, localValue)) {
         if (currentAfterUpload == null) throw SyncClientError('conflict');
         let mergedAgain;
@@ -2058,14 +2267,13 @@
         });
         uploadedPayload = rewritten.payload !== undefined ? rewritten.payload : mergedAgain;
         uploadedVersion = rewritten.recordVersion;
-        const currentAfterRewrite = await readLocalStore(store.key);
-        if (currentAfterRewrite == null || !payloadsEqual(currentAfterRewrite, currentAfterUpload)) {
-          throw SyncClientError('conflict');
-        }
+        uploadedNonce = recordNonce(rewritten.record) || uploadedNonce;
+        expectedLocal = currentAfterUpload;
       }
-      await writeLocalStore(store.key, uploadedPayload);
+      await commitLocalStore(store.key, expectedLocal, uploadedPayload);
       versions[remoteRow.record_id] = uploadedVersion;
       bases[remoteRow.record_id] = uploadedPayload;
+      nonces[remoteRow.record_id] = uploadedNonce;
       delete tombstones[remoteRow.record_id];
       await persistStoreProgress();
     }
@@ -2497,6 +2705,7 @@
       },
       loadBearer: loadBearer,
       loadMeta: loadMeta,
+      mergePayloads: mergePayloads,
       clearBearer: clearBearer,
       clearMeta: clearMeta,
       deriveProofB64: deriveProofB64,

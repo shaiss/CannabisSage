@@ -1338,6 +1338,35 @@ async function main() {
       chrome.storage.local._store.csi_taste_profile.note === 'edited-after-sync',
       'conflict keeps the edited local profile'
     );
+
+    const merged = client._testOnly.mergePayloads(
+      { boughtBefore: { a: 'fine' }, rev: 1 },
+      { boughtBefore: { a: 'fine', b: 'rebuy' }, rev: 2 },
+      { boughtBefore: { a: 'never' }, rev: 3 }
+    );
+    assert(merged.payload.boughtBefore.b === 'rebuy', 'nested merge keeps a local bought-before add');
+    assert(merged.payload.boughtBefore.a === 'never', 'nested merge keeps a remote bought-before edit');
+
+    const protoPayload = JSON.parse('{"__proto__":{"polluted":true},"note":"kept"}');
+    const protoMerged = client._testOnly.mergePayloads(
+      { note: 'base' },
+      protoPayload,
+      { note: 'base' }
+    );
+    assert(
+      Object.prototype.hasOwnProperty.call(protoMerged.payload, '__proto__'),
+      'merge stores an own __proto__ field'
+    );
+    assert(protoMerged.payload.note === 'kept', 'merge keeps fields beside __proto__');
+    assert({}.polluted !== true, 'merge does not change Object.prototype');
+
+    const liveBearer = await client._testOnly.loadBearer();
+    assert(liveBearer && liveBearer.token, 'bearer present before server revoke');
+    api.state.sessions.delete(liveBearer.token);
+    await assertRejects(() => client.syncNow(), 'revoked bearer fails sync');
+    assert((await client._testOnly.loadBearer()) == null, 'revoked bearer is cleared');
+    const st = await client.status();
+    assert(st.loggedIn === false, 'revoked bearer reports logged out');
   }
 
   console.log(`smoke-sync-client: OK (${checks} checks)`);

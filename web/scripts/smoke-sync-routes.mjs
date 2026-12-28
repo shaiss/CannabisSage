@@ -187,6 +187,15 @@ function makeMemoryDataStore() {
       if (existing && existing.keyVersion > row.keyVersion) {
         return { ok: false, conflict: true };
       }
+      for (const other of m.values()) {
+        if (
+          other.wrapId !== row.wrapId &&
+          other.wrapKind === row.wrapKind &&
+          other.keyVersion === row.keyVersion
+        ) {
+          return { ok: false, conflict: true };
+        }
+      }
       const stored = {
         ...row,
         accountId,
@@ -252,6 +261,14 @@ function makeMemoryDataStore() {
         }
       }
       const key = `${row.dekSlot}:${row.umkKeyVersion}:${row.dekKeyVersion}`;
+      const prior = m.get(key);
+      if (
+        prior &&
+        (!prior.nonce.equals(Buffer.from(row.nonce)) ||
+          !prior.wrappedDek.equals(Buffer.from(row.wrappedDek)))
+      ) {
+        return { ok: false, conflict: true };
+      }
       const stored = {
         ...row,
         accountId,
@@ -275,6 +292,14 @@ function makeMemoryDataStore() {
     },
     async putRecord(accountId, input) {
       accounts.add(accountId);
+      const wraps = dekWraps.get(accountId);
+      if (wraps) {
+        for (const wrap of wraps.values()) {
+          if (wrap.dekSlot === input.dekSlot && wrap.dekKeyVersion > input.keyVersion) {
+            return { ok: false, conflict: true };
+          }
+        }
+      }
       const m = accountKeyMap(records, accountId);
       const existing = m.get(input.recordId);
       if (input.expectedRecordVersion === 0) {
@@ -1142,6 +1167,84 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
     409,
     'dek wrap lower umk version -> 409'
   );
+
+  const rival = await routes.keyWraps.PUT(
+    bearerReq(token, {
+      wrap_id: crypto.randomUUID(),
+      wrap_kind: 'passphrase',
+      key_version: 2,
+      format_version: 1,
+      kdf_params: { alg: 'PBKDF2-SHA-256', iterations: 600000, salt },
+      nonce: b64url(opaqueNonce()),
+      wrapped_umk: b64url(opaqueWrap())
+    })
+  );
+  eq(rival.status, 409, 'second passphrase wrap at the same version -> 409');
+
+  const dekNonce = opaqueNonce();
+  const dekBody = b64url(opaqueWrap());
+  const dekFirst = await routes.dekWraps.PUT(
+    bearerReq(token, {
+      dek_slot: 2,
+      umk_key_version: 1,
+      dek_key_version: 1,
+      format_version: 1,
+      kdf_params: { salt: validSalt() },
+      nonce: b64url(dekNonce),
+      wrapped_dek: dekBody
+    })
+  );
+  eq(dekFirst.status, 200, 'dek wrap first publish ok');
+  const dekRetry = await routes.dekWraps.PUT(
+    bearerReq(token, {
+      dek_slot: 2,
+      umk_key_version: 1,
+      dek_key_version: 1,
+      format_version: 1,
+      kdf_params: { salt: validSalt() },
+      nonce: b64url(dekNonce),
+      wrapped_dek: dekBody
+    })
+  );
+  eq(dekRetry.status, 200, 'identical dek wrap retry ok');
+  const dekClash = await routes.dekWraps.PUT(
+    bearerReq(token, {
+      dek_slot: 2,
+      umk_key_version: 1,
+      dek_key_version: 1,
+      format_version: 1,
+      kdf_params: { salt: validSalt() },
+      nonce: b64url(opaqueNonce()),
+      wrapped_dek: b64url(opaqueWrap())
+    })
+  );
+  eq(dekClash.status, 409, 'different dek wrap at the same tuple -> 409');
+
+  const newerDek = await routes.dekWraps.PUT(
+    bearerReq(token, {
+      dek_slot: 2,
+      umk_key_version: 2,
+      dek_key_version: 2,
+      format_version: 1,
+      kdf_params: { salt: validSalt() },
+      nonce: b64url(opaqueNonce()),
+      wrapped_dek: b64url(opaqueWrap())
+    })
+  );
+  eq(newerDek.status, 200, 'newer dek generation ok');
+  const staleRecord = await routes.records.PUT(
+    bearerReq(token, {
+      record_id: crypto.randomUUID(),
+      dek_slot: 2,
+      key_version: 1,
+      format_version: 1,
+      record_version: 1,
+      expected_record_version: 0,
+      nonce: b64url(opaqueNonce()),
+      ciphertext: b64url(opaqueCiphertext())
+    })
+  );
+  eq(staleRecord.status, 409, 'record write older than the slot dek generation -> 409');
 });
 
 // ---------------------------------------------------------------------------

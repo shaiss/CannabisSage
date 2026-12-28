@@ -873,7 +873,24 @@
       for (let i = 0; i < umkWraps.length; i++) {
         if (umkWraps[i].key_version > remoteVersion) remoteVersion = umkWraps[i].key_version;
       }
-      if (remoteVersion <= stored.umk_key_version) return statusSnapshot();
+      if (remoteVersion < stored.umk_key_version) return statusSnapshot();
+      if (remoteVersion === stored.umk_key_version) {
+        const localSlots = {};
+        const localDeks = stored.dek_wraps || [];
+        for (let i = 0; i < localDeks.length; i++) {
+          localSlots[String(localDeks[i].dek_slot)] = 1;
+        }
+        let addsSlot = false;
+        for (let i = 0; i < dekWraps.length; i++) {
+          if (
+            dekWraps[i].umk_key_version === remoteVersion &&
+            !localSlots[String(dekWraps[i].dek_slot)]
+          ) {
+            addsSlot = true;
+          }
+        }
+        if (!addsSlot) return statusSnapshot();
+      }
 
       const generationUmk = umkWraps.filter(function (w) {
         return w.key_version === remoteVersion;
@@ -911,11 +928,11 @@
           .filter(function (w) {
             return w.wrap_kind === 'recovery';
           });
-        if (!recWraps.length) return statusSnapshot();
+        if (!recWraps.length) throw SyncVaultError('recovery_mismatch');
         try {
           await sc.unwrapUmkWithRecovery(recWraps[0], opts.recoveryKey);
         } catch (e) {
-          return statusSnapshot();
+          throw SyncVaultError('recovery_mismatch');
         }
       }
       if (!umk) {
@@ -937,17 +954,26 @@
       if (startedLockEpoch !== lockEpoch) throw SyncVaultError('locked');
 
       const previous = stored;
+      const mergedDek = generationDek.slice();
+      if (remoteVersion === stored.umk_key_version) {
+        const have = {};
+        for (let i = 0; i < mergedDek.length; i++) have[String(mergedDek[i].dek_slot)] = 1;
+        const prior = stored.dek_wraps || [];
+        for (let i = 0; i < prior.length; i++) {
+          if (!have[String(prior[i].dek_slot)]) mergedDek.push(prior[i]);
+        }
+      }
       const record = {
         format_version: FORMAT_VERSION,
         account_id: stored.account_id,
         umk_key_version: remoteVersion,
-        dek_key_version: generationDek.reduce(function (m, w) {
+        dek_key_version: mergedDek.reduce(function (m, w) {
           return w.dek_key_version > m ? w.dek_key_version : m;
         }, 0),
         idle_timeout_ms: idleTimeoutOrDefault(stored.idle_timeout_ms),
-        slot_to_record_type: slotMapForDekWraps(generationDek, stored.slot_to_record_type),
-        umk_wraps: generationUmk,
-        dek_wraps: generationDek
+        slot_to_record_type: slotMapForDekWraps(mergedDek, stored.slot_to_record_type),
+        umk_wraps: remoteVersion === stored.umk_key_version ? stored.umk_wraps : generationUmk,
+        dek_wraps: mergedDek
       };
       await saveStoredVault(record);
       if (startedLockEpoch !== lockEpoch) {
@@ -1293,13 +1319,14 @@
         dekKeyVersion: pending.dek_key_version,
         umkKeyVersion: pending.umk_key_version,
         umkWraps: (pending.umk_wraps || []).map(function (wrap) {
-          return { wrap_id: wrap.wrap_id, key_version: wrap.key_version };
+          return { wrap_id: wrap.wrap_id, key_version: wrap.key_version, nonce: wrap.nonce };
         }),
         dekWraps: (pending.dek_wraps || []).map(function (wrap) {
           return {
             dek_slot: wrap.dek_slot,
             umk_key_version: wrap.umk_key_version,
-            dek_key_version: wrap.dek_key_version
+            dek_key_version: wrap.dek_key_version,
+            nonce: wrap.nonce
           };
         })
       };
@@ -2008,10 +2035,9 @@
         { type: 'CSI_SYNC_VAULT', op: 'lock' },
         function (resp) {
           void (chrome.runtime && chrome.runtime.lastError);
-          const setupPending = !!recoveryDisplay.textContent;
-          clearSensitiveInputs(section, { keepRecoveryDisplay: setupPending });
+          clearSensitiveInputs(section);
           if (doc.querySelectorAll) {
-            clearSensitiveInputs(doc, { keepRecoveryDisplay: setupPending });
+            clearSensitiveInputs(doc);
           }
           if (!resp || resp.ok !== true) {
             const lockedNow =

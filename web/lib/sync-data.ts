@@ -71,7 +71,8 @@ export type SyncDataStore = {
   ): Promise<ListPage<KeyWrapRow>>;
   /**
    * Upsert a key wrap. Rejects with conflict when the new key_version would
-   * downgrade an existing wrap_id.
+   * downgrade an existing wrap_id, or when another wrap_id already occupies
+   * the same wrap_kind and key_version.
    */
   putKeyWrap(
     accountId: string,
@@ -91,7 +92,8 @@ export type SyncDataStore = {
   ): Promise<ListPage<DekWrapRow>>;
   /**
    * Insert/upsert a DEK wrap. Rejects with conflict when a higher
-   * (umk_key_version, dek_key_version) already exists for the same slot.
+   * (umk_key_version, dek_key_version) already exists for the same slot,
+   * or when the exact tuple already stores a different nonce.
    */
   putDekWrap(
     accountId: string,
@@ -109,7 +111,8 @@ export type SyncDataStore = {
   ): Promise<ListPage<SyncRecordRow>>;
   /**
    * Insert (expected=0, version=1) or update when current version matches
-   * expected_record_version. Returns 'conflict' on stale version / bad create.
+   * expected_record_version. Returns 'conflict' on stale version / bad create,
+   * or when this slot already has a newer DEK generation.
    */
   putRecord(
     accountId: string,
@@ -529,6 +532,20 @@ function createDbSyncDataStore(): SyncDataStore {
     async putKeyWrap(accountId, row) {
       const results = await tenantTransaction(accountId, (sql) => [
         sql`
+          SELECT pg_advisory_xact_lock(
+            hashtext(${accountId} || ':key-wrap:' || ${row.wrapKind} || ':' || ${String(row.keyVersion)})
+          )
+        `,
+        sql`
+          SELECT wrap_id
+          FROM sync_key_wraps
+          WHERE account_id = ${accountId}::uuid
+            AND wrap_kind = ${row.wrapKind}
+            AND key_version = ${row.keyVersion}
+            AND wrap_id <> ${row.wrapId}::uuid
+          FOR UPDATE
+        `,
+        sql`
           SELECT key_version
           FROM sync_key_wraps
           WHERE account_id = ${accountId}::uuid
@@ -539,7 +556,8 @@ function createDbSyncDataStore(): SyncDataStore {
           INSERT INTO sync_key_wraps (
             account_id, wrap_id, wrap_kind, key_version, format_version,
             kdf_params, nonce, wrapped_umk
-          ) VALUES (
+          )
+          SELECT
             ${accountId}::uuid,
             ${row.wrapId}::uuid,
             ${row.wrapKind},
@@ -548,6 +566,13 @@ function createDbSyncDataStore(): SyncDataStore {
             ${JSON.stringify(row.kdfParams)}::jsonb,
             ${row.nonce},
             ${row.wrappedUmk}
+          WHERE NOT EXISTS (
+            SELECT 1
+            FROM sync_key_wraps
+            WHERE account_id = ${accountId}::uuid
+              AND wrap_kind = ${row.wrapKind}
+              AND key_version = ${row.keyVersion}
+              AND wrap_id <> ${row.wrapId}::uuid
           )
           ON CONFLICT (account_id, wrap_id) DO UPDATE SET
             wrap_kind = EXCLUDED.wrap_kind,
@@ -562,8 +587,10 @@ function createDbSyncDataStore(): SyncDataStore {
                     kdf_params, nonce, wrapped_umk
         `
       ]);
-      const existing = results[0] as Array<{ key_version: number }>;
-      const rows = results[1] as Array<Record<string, unknown>>;
+      const occupied = results[1] as Array<{ wrap_id: string }>;
+      if (occupied?.length) return { ok: false as const, conflict: true as const };
+      const existing = results[2] as Array<{ key_version: number }>;
+      const rows = results[3] as Array<Record<string, unknown>>;
       const out = rows?.[0];
       if (!out) {
         if (existing?.length && Number(existing[0].key_version) > row.keyVersion) {
@@ -699,6 +726,8 @@ function createDbSyncDataStore(): SyncDataStore {
             nonce = EXCLUDED.nonce,
             wrapped_dek = EXCLUDED.wrapped_dek
           WHERE sync_dek_wraps.account_id = ${accountId}::uuid
+            AND sync_dek_wraps.nonce = EXCLUDED.nonce
+            AND sync_dek_wraps.wrapped_dek = EXCLUDED.wrapped_dek
           RETURNING account_id, dek_slot, umk_key_version, dek_key_version,
                     format_version, kdf_params, nonce, wrapped_dek
         `
@@ -761,6 +790,19 @@ function createDbSyncDataStore(): SyncDataStore {
     },
 
     async putRecord(accountId, input) {
+      const newer = await tenantTransaction(accountId, (sql) => [
+        sql`
+          SELECT 1
+          FROM sync_dek_wraps
+          WHERE account_id = ${accountId}::uuid
+            AND dek_slot = ${input.dekSlot}
+            AND dek_key_version > ${input.keyVersion}
+          LIMIT 1
+        `
+      ]);
+      if ((newer[0] as Array<unknown>)?.length) {
+        return { ok: false as const, conflict: true as const };
+      }
       if (input.expectedRecordVersion === 0) {
         if (input.recordVersion !== 1) {
           return { ok: false as const, conflict: true as const };

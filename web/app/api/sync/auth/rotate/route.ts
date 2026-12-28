@@ -4,6 +4,7 @@ import {
   SyncAuthErrors,
   VERIFIER_SALT_BYTES,
   getAuthStore,
+  getGlobalRateLimiter,
   getIpRateLimiter,
   getSubjectRateLimiter,
   hashAuthProof,
@@ -42,6 +43,10 @@ export async function POST(req: NextRequest) {
     if (!auth.ok) return auth.response;
 
     if (!getSubjectRateLimiter().check(`rotate:account:${auth.session.accountId}`)) {
+      return noStoreJson(SyncAuthErrors.tooMany, 429);
+    }
+
+    if (!getGlobalRateLimiter().check('rotate:global')) {
       return noStoreJson(SyncAuthErrors.tooMany, 429);
     }
 

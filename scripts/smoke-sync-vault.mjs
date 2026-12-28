@@ -1014,6 +1014,20 @@ async function main() {
     );
     assert(rolled.ok === true, 'rollback message accepts the staged rotation id');
     assert(!(await vault.hasPendingRotation()), 'matching rollback clears the pending rotation');
+    const stagedAgain = await vault.rotateRecoveryKey({
+      currentRecoveryKey: prep.setup.recoveryDisplay,
+      newRecoveryKey: (await vault._testOnly.__sc.generateRecoveryKey()).display,
+      passphrase: PASSPHRASE,
+      records: []
+    });
+    assert(stagedAgain.rotationId, 'second rotation stages after rollback');
+    await assertRejects(async () => {
+      await vault.changePassphrase({
+        newPassphrase: 'another correct horse battery!!',
+        recoveryKey: prep.setup.recoveryDisplay
+      });
+    }, 'passphrase change is blocked while a recovery rotation is pending');
+    await vault.rollbackRecoveryRotation({ rotationId: stagedAgain.rotationId });
   }
 
   // -----------------------------------------------------------------------

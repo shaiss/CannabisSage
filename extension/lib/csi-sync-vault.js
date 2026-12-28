@@ -1718,6 +1718,13 @@
         await tryRestoreFromSession();
       }
       if (!ring || ring.isLocked()) throw SyncVaultError('locked');
+      const localPending = storageArea('local');
+      if (localPending) {
+        const pendingGot = await storageGet(localPending, 'csi_sync_vault_pending_rotation');
+        if (pendingGot.csi_sync_vault_pending_rotation) {
+          throw SyncVaultError('rotation_pending');
+        }
+      }
       const newPassphrase = sc.assertPassphrase(opts.newPassphrase);
       if (opts.recoveryKey == null) throw SyncVaultError('recovery_required');
 

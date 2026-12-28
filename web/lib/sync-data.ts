@@ -809,12 +809,14 @@ function createDbSyncDataStore(): SyncDataStore {
         }
         try {
           const results = await tenantTransaction(accountId, (sql) => [
+            dekSlotLock(sql, accountId, input.dekSlot),
             recordLock(sql, accountId, input.recordId),
             sql`
               INSERT INTO sync_records (
                 account_id, record_id, dek_slot, key_version, record_version,
                 format_version, nonce, ciphertext, server_written_at
-              ) VALUES (
+              )
+              SELECT
                 ${accountId}::uuid,
                 ${input.recordId}::uuid,
                 ${input.dekSlot},
@@ -824,12 +826,18 @@ function createDbSyncDataStore(): SyncDataStore {
                 ${input.nonce},
                 ${input.ciphertext},
                 date_trunc('minute', now())
+              WHERE NOT EXISTS (
+                SELECT 1
+                FROM sync_dek_wraps
+                WHERE account_id = ${accountId}::uuid
+                  AND dek_slot = ${input.dekSlot}
+                  AND dek_key_version > ${input.keyVersion}
               )
               RETURNING account_id, record_id, dek_slot, key_version, record_version,
                         format_version, nonce, ciphertext, server_written_at
             `
           ]);
-          const rows = results[1] as Array<Record<string, unknown>>;
+          const rows = results[2] as Array<Record<string, unknown>>;
           const out = rows?.[0];
           if (!out) return { ok: false as const, conflict: true as const };
           return {
@@ -867,6 +875,7 @@ function createDbSyncDataStore(): SyncDataStore {
       }
 
       const results = await tenantTransaction(accountId, (sql) => [
+        dekSlotLock(sql, accountId, input.dekSlot),
         recordLock(sql, accountId, input.recordId),
         sql`
           UPDATE sync_records
@@ -880,11 +889,18 @@ function createDbSyncDataStore(): SyncDataStore {
           WHERE account_id = ${accountId}::uuid
             AND record_id = ${input.recordId}::uuid
             AND record_version = ${input.expectedRecordVersion}
+            AND NOT EXISTS (
+              SELECT 1
+              FROM sync_dek_wraps
+              WHERE account_id = ${accountId}::uuid
+                AND dek_slot = ${input.dekSlot}
+                AND dek_key_version > ${input.keyVersion}
+            )
           RETURNING account_id, record_id, dek_slot, key_version, record_version,
                     format_version, nonce, ciphertext, server_written_at
         `
       ]);
-      const rows = results[1] as Array<Record<string, unknown>>;
+      const rows = results[2] as Array<Record<string, unknown>>;
       const out = rows?.[0];
       if (!out) return { ok: false as const, conflict: true as const };
       return {

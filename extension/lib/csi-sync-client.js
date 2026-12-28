@@ -2059,6 +2059,7 @@
       await saveBases(bases);
       await saveNonces(nonces);
     }
+    await assertStillUnlocked(startedGen);
     return decrypted;
   }
 
@@ -2069,6 +2070,27 @@
     { recordType: 'compare', slot: 3, key: 'csi_compare' },
     { recordType: 'saved_watch', slot: 4, key: 'csi_saved_watch' }
   ];
+
+  async function syncStores() {
+    const keys = await vault.getUnlockedSyncKeys();
+    const slotMap = keys.slotToRecordType || {};
+    const slotByType = {};
+    const slots = Object.keys(slotMap);
+    for (let i = 0; i < slots.length; i++) {
+      slotByType[slotMap[slots[i]]] = Number(slots[i]);
+    }
+    const stores = [];
+    for (let i = 0; i < SYNC_STORES.length; i++) {
+      const store = SYNC_STORES[i];
+      if (slotByType[store.recordType] == null) continue;
+      stores.push({
+        recordType: store.recordType,
+        slot: slotByType[store.recordType],
+        key: store.key
+      });
+    }
+    return stores;
+  }
 
   async function readLocalStore(key) {
     const local = storageArea('local');
@@ -2207,9 +2229,10 @@
       latest.record_ids = recordIds;
       await saveMeta(latest);
     }
-    for (let i = 0; i < SYNC_STORES.length; i++) {
+    const stores = await syncStores();
+    for (let i = 0; i < stores.length; i++) {
       await assertStillUnlocked(startedGen);
-      const store = SYNC_STORES[i];
+      const store = stores[i];
       const localValue = await readLocalStore(store.key);
       const remoteRow = remoteByType[store.recordType];
       const knownId = recordIds[store.recordType];
@@ -2427,6 +2450,9 @@
     await clearBearer();
     await clearMeta();
     await clearRotationRollback();
+    if (vault.rollbackRecoveryRotation) {
+      await vault.rollbackRecoveryRotation({});
+    }
     return {
       ok: true,
       note: 'Live synced ciphertext for this account was deleted. Server backups and point-in-time recovery history are not claimed erased.'

@@ -708,6 +708,20 @@ chrome.runtime.onMessage.addListener(
           try {
             await self.CSI.syncClient.clearSessionBearer();
           } catch (e) {
+            try {
+              await chrome.storage.session.remove('csi_sync_client_bearer');
+            } catch (clearErr) {
+              /* session storage may be unavailable */
+            }
+            const left = await chrome.storage.session.get('csi_sync_client_bearer');
+            if (left && left.csi_sync_client_bearer && left.csi_sync_client_bearer.token) {
+              sendResponse({
+                ok: false,
+                error: 'session_unavailable',
+                status: result && result.status ? result.status : undefined
+              });
+              return;
+            }
             // Vault lock already succeeded. Report that locked state so the
             // popup does not claim the lock itself failed.
             if (result && result.ok && result.status && result.status.unlocked === false) {

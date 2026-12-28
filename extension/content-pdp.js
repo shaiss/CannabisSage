@@ -1013,7 +1013,12 @@
           String(product.url || '')
             .split(/[?#]/)[0]
             .replace(/\/$/, '');
-        if (list.some((p) => p.url === compareUrl)) {
+        const storedCompareUrl = (raw) =>
+          CSI.normalizeMenuUrl?.(raw, location.origin) ||
+          String(raw || '')
+            .split(/[?#]/)[0]
+            .replace(/\/$/, '');
+        if (list.some((p) => storedCompareUrl(p.url) === compareUrl)) {
           compareBtn.textContent = 'Already selected';
           compareBtn.disabled = false;
           return;

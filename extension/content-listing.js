@@ -57,29 +57,31 @@
     });
   }
   async function confirmCompareState() {
-    if (compareStateKnown) return true;
+    if (compareStateKnown) return 'ready';
     try {
       state.selection = await CSI.storage.loadCompareStrict();
       compareStateKnown = true;
       refreshCompareButtons();
-      return true;
+      return 'refreshed';
     } catch (e) {
       CSI.warn?.('loadCompare failed', e);
-      return false;
+      return 'failed';
     }
   }
   async function clearCompareSelection() {
     return enqueueCompare(async () => {
-      if (!(await confirmCompareState())) return false;
+      const confirmed = await confirmCompareState();
+      if (confirmed !== 'ready') return false;
+      const previous = state.selection.slice();
       state.selection = [];
-      return persist();
+      return persist(previous);
     });
   }
   function refreshCompareButtons() {
     findProductCards().forEach((card) => syncSelectButtonForCard(card));
     tray?.updateTrayButton();
   }
-  async function persist() {
+  async function persist(previous) {
     try {
       await CSI.storage.saveCompare(state.selection);
       compareStateKnown = true;
@@ -91,6 +93,7 @@
         compareStateKnown = true;
       } catch (readErr) {
         CSI.warn?.('loadCompare failed', readErr);
+        if (previous) state.selection = previous;
         compareStateKnown = false;
       }
       refreshCompareButtons();
@@ -607,10 +610,16 @@
       }
 
       await enqueueCompare(async () => {
-        if (!(await confirmCompareState())) {
-          alert('Could not update compare selection');
+        const confirmed = await confirmCompareState();
+        if (confirmed !== 'ready') {
+          alert(
+            confirmed === 'refreshed'
+              ? 'Compare selection changed. Try again.'
+              : 'Could not update compare selection'
+          );
           return;
         }
+        const previous = state.selection.slice();
         const norm = normalizeCompareUrl(url);
         const index = state.selection.findIndex((p) => normalizeCompareUrl(p.url) === norm);
         if (index > -1) {
@@ -631,7 +640,7 @@
             matchScore: product.matchScore
           });
         }
-        if (!(await persist())) {
+        if (!(await persist(previous))) {
           alert('Could not update compare selection');
         }
         syncLabel();
@@ -944,8 +953,6 @@
       try {
         state.filters = await CSI.storage.loadFiltersStrict();
         filtersStateKnown = true;
-        syncInputs();
-        applyFiltersAndSort();
         return true;
       } catch (e) {
         CSI.warn?.('loadFilters failed', e);
@@ -972,6 +979,7 @@
           state.filters = next;
           filtersStateKnown = true;
           showFilterStatus('');
+          syncInputs();
           applyFiltersAndSort();
         } catch (e) {
           CSI.warn?.('saveFilters failed', e);

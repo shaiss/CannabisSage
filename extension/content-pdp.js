@@ -1005,7 +1005,9 @@
       if (compareBtn.disabled) return;
       compareBtn.disabled = true;
       try {
-        const list = await CSI.storage.loadCompare();
+        const list = CSI.storage.loadCompareStrict
+          ? await CSI.storage.loadCompareStrict()
+          : await CSI.storage.loadCompare();
         if (list.some((p) => p.url === product.url)) {
           compareBtn.textContent = 'Already selected';
           compareBtn.disabled = false;

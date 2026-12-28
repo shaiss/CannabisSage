@@ -27,6 +27,8 @@
   let storageListener = null;
   let active = false;
   let compareWrite = Promise.resolve();
+  let compareStateKnown = true;
+  let filtersStateKnown = true;
 
   function getSelection() {
     return state.selection;
@@ -44,12 +46,31 @@
   }
   function reloadCompareFromStorage() {
     return enqueueCompare(async () => {
-      state.selection = await CSI.storage.loadCompare();
-      refreshCompareButtons();
+      try {
+        state.selection = await CSI.storage.loadCompareStrict();
+        compareStateKnown = true;
+        refreshCompareButtons();
+      } catch (e) {
+        CSI.warn?.('loadCompare failed', e);
+        compareStateKnown = false;
+      }
     });
+  }
+  async function confirmCompareState() {
+    if (compareStateKnown) return true;
+    try {
+      state.selection = await CSI.storage.loadCompareStrict();
+      compareStateKnown = true;
+      refreshCompareButtons();
+      return true;
+    } catch (e) {
+      CSI.warn?.('loadCompare failed', e);
+      return false;
+    }
   }
   async function clearCompareSelection() {
     return enqueueCompare(async () => {
+      if (!(await confirmCompareState())) return false;
       state.selection = [];
       return persist();
     });
@@ -61,10 +82,17 @@
   async function persist() {
     try {
       await CSI.storage.saveCompare(state.selection);
+      compareStateKnown = true;
       return true;
     } catch (e) {
       CSI.warn?.('saveCompare failed', e);
-      state.selection = await CSI.storage.loadCompare();
+      try {
+        state.selection = await CSI.storage.loadCompareStrict();
+        compareStateKnown = true;
+      } catch (readErr) {
+        CSI.warn?.('loadCompare failed', readErr);
+        compareStateKnown = false;
+      }
       refreshCompareButtons();
       return false;
     }
@@ -579,6 +607,10 @@
       }
 
       await enqueueCompare(async () => {
+        if (!(await confirmCompareState())) {
+          alert('Could not update compare selection');
+          return;
+        }
         const norm = normalizeCompareUrl(url);
         const index = state.selection.findIndex((p) => normalizeCompareUrl(p.url) === norm);
         if (index > -1) {
@@ -896,10 +928,29 @@
       return run;
     };
     const restoreSavedFilters = async () => {
-      state.filters = await CSI.storage.loadFilters();
-      syncInputs();
-      applyFiltersAndSort();
+      try {
+        state.filters = await CSI.storage.loadFiltersStrict();
+        filtersStateKnown = true;
+        syncInputs();
+        applyFiltersAndSort();
+      } catch (e) {
+        CSI.warn?.('loadFilters failed', e);
+        filtersStateKnown = false;
+      }
       showFilterStatus('Could not save filters');
+    };
+    const confirmFilterState = async () => {
+      if (filtersStateKnown) return true;
+      try {
+        state.filters = await CSI.storage.loadFiltersStrict();
+        filtersStateKnown = true;
+        syncInputs();
+        applyFiltersAndSort();
+        return true;
+      } catch (e) {
+        CSI.warn?.('loadFilters failed', e);
+        return false;
+      }
     };
     applyBtn.addEventListener('click', async () => {
       const next = {
@@ -912,9 +963,14 @@
       applyBtn.disabled = true;
       resetBtn.disabled = true;
       await enqueueFilterWrite(async () => {
+        if (!(await confirmFilterState())) {
+          showFilterStatus('Could not save filters');
+          return;
+        }
         try {
           await CSI.storage.saveFilters(next);
           state.filters = next;
+          filtersStateKnown = true;
           showFilterStatus('');
           applyFiltersAndSort();
         } catch (e) {
@@ -929,10 +985,15 @@
       applyBtn.disabled = true;
       resetBtn.disabled = true;
       await enqueueFilterWrite(async () => {
+        if (!(await confirmFilterState())) {
+          showFilterStatus('Could not save filters');
+          return;
+        }
         const next = { ...CSI.storage.DEFAULT_FILTERS };
         try {
           await CSI.storage.saveFilters(next);
           state.filters = next;
+          filtersStateKnown = true;
           showFilterStatus('');
           syncInputs();
           applyFiltersAndSort();

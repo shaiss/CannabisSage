@@ -133,9 +133,7 @@
     });
   }
 
-  async function loadCompare() {
-    const data = await storageGet([KEYS.COMPARE]);
-    const list = data[KEYS.COMPARE];
+  function normalizeCompareList(list) {
     if (!Array.isArray(list)) return [];
     return list
       .slice(0, CSI.MAX_COMPARE)
@@ -148,6 +146,16 @@
         return { ...p, url };
       })
       .filter(Boolean);
+  }
+
+  async function loadCompare() {
+    const data = await storageGet([KEYS.COMPARE]);
+    return normalizeCompareList(data[KEYS.COMPARE]);
+  }
+
+  async function loadCompareStrict() {
+    const data = await storageGetStrict([KEYS.COMPARE]);
+    return normalizeCompareList(data[KEYS.COMPARE]);
   }
 
   async function saveCompare(list) {
@@ -213,6 +221,11 @@
 
   async function loadFilters() {
     const data = await storageGet([KEYS.FILTERS]);
+    return { ...DEFAULT_FILTERS, ...(data[KEYS.FILTERS] || {}) };
+  }
+
+  async function loadFiltersStrict() {
+    const data = await storageGetStrict([KEYS.FILTERS]);
     return { ...DEFAULT_FILTERS, ...(data[KEYS.FILTERS] || {}) };
   }
 
@@ -1217,11 +1230,13 @@
     DEFAULT_TASTE,
     DEFAULT_FILTERS,
     loadCompare,
+    loadCompareStrict,
     saveCompare,
     clearCompare,
     loadTasteMap,
     saveTasteMap,
     loadFilters,
+    loadFiltersStrict,
     saveFilters,
     getPdpCache,
     setPdpCache,

@@ -823,13 +823,21 @@
 
   document.getElementById('add-pref').addEventListener('click', () => addPrefRow());
   document.getElementById('save').addEventListener('click', async () => {
-    await CSI.storage.saveTasteMap(readForm());
-    showStatus('Saved');
+    try {
+      await CSI.storage.saveTasteMap(readForm());
+      showStatus('Saved');
+    } catch (e) {
+      showStatus('Could not save');
+    }
   });
   document.getElementById('reset').addEventListener('click', async () => {
     fillForm(DEFAULTS);
-    await CSI.storage.saveTasteMap(DEFAULTS);
-    showStatus('Defaults restored');
+    try {
+      await CSI.storage.saveTasteMap(DEFAULTS);
+      showStatus('Defaults restored');
+    } catch (e) {
+      showStatus('Could not restore defaults');
+    }
   });
 
   document.getElementById('manage').addEventListener('click', () => CSI.entitlement.openManage());

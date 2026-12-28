@@ -713,7 +713,12 @@ chrome.runtime.onMessage.addListener(
             } catch (clearErr) {
               /* session storage may be unavailable */
             }
-            const left = await chrome.storage.session.get('csi_sync_client_bearer');
+            let left = null;
+            try {
+              left = await chrome.storage.session.get('csi_sync_client_bearer');
+            } catch (readErr) {
+              left = null;
+            }
             if (left && left.csi_sync_client_bearer && left.csi_sync_client_bearer.token) {
               sendResponse({
                 ok: false,

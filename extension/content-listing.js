@@ -34,7 +34,11 @@
     state.selection = list.slice(0, CSI.MAX_COMPARE);
   }
   async function persist() {
-    await CSI.storage.saveCompare(state.selection);
+    try {
+      await CSI.storage.saveCompare(state.selection);
+    } catch (e) {
+      CSI.warn?.('saveCompare failed', e);
+    }
   }
 
   function findProductCards() {
@@ -847,12 +851,20 @@
         maxDollarsPerMg: filterBar.querySelector('#csi-max-dpm').value,
         sortBy: filterBar.querySelector('#csi-sort').value
       };
-      await CSI.storage.saveFilters(state.filters);
+      try {
+        await CSI.storage.saveFilters(state.filters);
+      } catch (e) {
+        CSI.warn?.('saveFilters failed', e);
+      }
       applyFiltersAndSort();
     });
     filterBar.querySelector('#csi-reset-filters').addEventListener('click', async () => {
       state.filters = { ...CSI.storage.DEFAULT_FILTERS };
-      await CSI.storage.saveFilters(state.filters);
+      try {
+        await CSI.storage.saveFilters(state.filters);
+      } catch (e) {
+        CSI.warn?.('saveFilters failed', e);
+      }
       syncInputs();
       applyFiltersAndSort();
     });

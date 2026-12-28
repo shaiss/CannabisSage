@@ -1019,7 +1019,12 @@
         onSale: product.onSale,
         matchScore: product.matchScore
       });
-      await CSI.storage.saveCompare(list);
+      try {
+        await CSI.storage.saveCompare(list);
+      } catch (e) {
+        CSI.warn?.('saveCompare failed', e);
+        return;
+      }
       panel.querySelector('.csi-pdp-compare').textContent = 'Added ✓';
     });
     const saveBtn = panel.querySelector('.csi-pdp-save');

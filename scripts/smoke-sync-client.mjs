@@ -203,9 +203,11 @@ function makeMockApi() {
       if (!sess) return json(401, { error: 'unauthorized' });
       const row = state.subjects.get(body.auth_subject);
       if (!row || row.proof !== body.auth_proof) return json(401, { error: 'unauthorized' });
-      row.proof = body.new_auth_proof;
       if (body.new_auth_subject && body.new_auth_subject !== body.auth_subject) {
         if (state.subjects.has(body.new_auth_subject)) return json(409, { error: 'conflict' });
+      }
+      row.proof = body.new_auth_proof;
+      if (body.new_auth_subject && body.new_auth_subject !== body.auth_subject) {
         state.subjects.delete(body.auth_subject);
         state.subjects.set(body.new_auth_subject, row);
       }
@@ -1026,6 +1028,43 @@ async function main() {
     const still = await vault.unlockWithPassphrase(PASSPHRASE);
     assert(still.unlocked, 'wrong rotation passphrase leaves the vault passphrase unchanged');
 
+    const otherChrome = makeChromeMock();
+    const other = loadClient(otherChrome, api.fetchFn);
+    other.client._testOnly.setEnabled(true);
+    other.vault._testOnly.setEnabled(true);
+    const otherPrepared = await other.vault.prepareSetup();
+    await other.vault.completeSetup({
+      passphrase: PASSPHRASE,
+      recoveryKeySavedConfirmed: true,
+      recoveryConfirm: otherPrepared.recoveryDisplay
+    });
+    const otherRecovery = await sc.generateRecoveryKey();
+    const otherReg = await other.client.enableAndRegister({
+      recoveryKey: otherRecovery.display,
+      vaultRecoveryKey: otherPrepared.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    assert(otherReg.accountId !== reg.accountId, 'foreign recovery key belongs to another account');
+    const metaBeforeForeign = await client._testOnly.loadMeta();
+    await assertRejects(async () => {
+      await client.rotateAuthProof({
+        currentRecoveryKey: recovery.display,
+        vaultRecoveryKey: prepared.recoveryDisplay,
+        newRecoveryKey: otherRecovery.display,
+        passphrase: PASSPHRASE
+      });
+    }, 'rotation rejects a recovery key owned by another account');
+    assert(!(await vault.hasPendingRotation()), 'foreign recovery key stages no local commit');
+    const metaAfterForeign = await client._testOnly.loadMeta();
+    assert(
+      metaAfterForeign.auth_subject === metaBeforeForeign.auth_subject,
+      'foreign recovery key leaves auth subject unchanged'
+    );
+    assert(
+      metaAfterForeign.account_id === reg.accountId,
+      'foreign recovery key leaves account id unchanged'
+    );
+
     const recordId = webcrypto.randomUUID();
     await client.uploadRecordWithConflictMerge({
       dek,
@@ -1489,6 +1528,23 @@ async function main() {
     );
     assert(protoMerged.payload.note === 'kept', 'merge keeps fields beside __proto__');
     assert({}.polluted !== true, 'merge does not change Object.prototype');
+
+    const nestedProtoLocal = JSON.parse('{"prefs":{"a":1,"__proto__":{"flag":true}}}');
+    const nestedProtoMerged = client._testOnly.mergePayloads(
+      { prefs: { a: 1 } },
+      nestedProtoLocal,
+      { prefs: { a: 2 } }
+    );
+    assert(
+      Object.prototype.hasOwnProperty.call(nestedProtoMerged.payload.prefs, '__proto__'),
+      'nested merge stores an own __proto__ field'
+    );
+    assert(nestedProtoMerged.payload.prefs.a === 2, 'nested merge keeps a remote sibling edit');
+    assert(
+      nestedProtoMerged.payload.prefs.__proto__.flag === true,
+      'nested merge keeps a local __proto__ add'
+    );
+    assert({}.flag !== true, 'nested merge does not change Object.prototype');
 
     const liveBearer = await client._testOnly.loadBearer();
     assert(liveBearer && liveBearer.token, 'bearer present before server revoke');

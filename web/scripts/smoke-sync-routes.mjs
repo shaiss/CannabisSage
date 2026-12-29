@@ -265,7 +265,8 @@ function makeMemoryDataStore() {
       if (
         prior &&
         (!prior.nonce.equals(Buffer.from(row.nonce)) ||
-          !prior.wrappedDek.equals(Buffer.from(row.wrappedDek)))
+          !prior.wrappedDek.equals(Buffer.from(row.wrappedDek)) ||
+          JSON.stringify(prior.kdfParams) !== JSON.stringify(row.kdfParams))
       ) {
         return { ok: false, conflict: true };
       }
@@ -1183,13 +1184,14 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
 
   const dekNonce = opaqueNonce();
   const dekBody = b64url(opaqueWrap());
+  const dekSaltPublish = validSalt();
   const dekFirst = await routes.dekWraps.PUT(
     bearerReq(token, {
       dek_slot: 2,
       umk_key_version: 1,
       dek_key_version: 1,
       format_version: 1,
-      kdf_params: { salt: validSalt() },
+      kdf_params: { salt: dekSaltPublish },
       nonce: b64url(dekNonce),
       wrapped_dek: dekBody
     })
@@ -1201,12 +1203,24 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
       umk_key_version: 1,
       dek_key_version: 1,
       format_version: 1,
-      kdf_params: { salt: validSalt() },
+      kdf_params: { salt: dekSaltPublish },
       nonce: b64url(dekNonce),
       wrapped_dek: dekBody
     })
   );
   eq(dekRetry.status, 200, 'identical dek wrap retry ok');
+  const dekSaltClash = await routes.dekWraps.PUT(
+    bearerReq(token, {
+      dek_slot: 2,
+      umk_key_version: 1,
+      dek_key_version: 1,
+      format_version: 1,
+      kdf_params: { salt: validSalt() },
+      nonce: b64url(dekNonce),
+      wrapped_dek: dekBody
+    })
+  );
+  eq(dekSaltClash.status, 409, 'changed dek wrap salt at the same tuple -> 409');
   const dekClash = await routes.dekWraps.PUT(
     bearerReq(token, {
       dek_slot: 2,

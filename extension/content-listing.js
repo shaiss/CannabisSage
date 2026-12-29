@@ -940,6 +940,17 @@
       filterBar.querySelector('#csi-max-dpm').value = values.maxDollarsPerMg;
       filterBar.querySelector('#csi-sort').value = values.sortBy;
     };
+    const writeSavedFiltersKeepingEdits = (before) => {
+      const pending = readFilterInputs();
+      const saved = savedFilterInputs();
+      const merged = { ...saved };
+      for (const key of Object.keys(saved)) {
+        if (pending[key] !== before[key]) {
+          merged[key] = pending[key];
+        }
+      }
+      writeFilterInputs(merged);
+    };
 
     const filterStatus = filterBar.querySelector('#csi-filter-status');
     const applyBtn = filterBar.querySelector('#csi-apply-filters');
@@ -959,11 +970,12 @@
       return run;
     };
     const restoreSavedFilters = async () => {
+      const before = readFilterInputs();
       try {
         state.filters = await CSI.storage.loadFiltersStrict();
         filtersStateKnown = true;
         filterFallbackInputs = null;
-        syncInputs();
+        writeSavedFiltersKeepingEdits(before);
         applyFiltersAndSort();
       } catch (e) {
         CSI.warn?.('loadFilters failed', e);
@@ -1013,13 +1025,14 @@
           );
           return;
         }
+        const before = readFilterInputs();
         try {
           await CSI.storage.saveFilters(next);
           state.filters = next;
           filtersStateKnown = true;
           filterFallbackInputs = null;
           showFilterStatus('');
-          syncInputs();
+          writeSavedFiltersKeepingEdits(before);
           applyFiltersAndSort();
         } catch (e) {
           CSI.warn?.('saveFilters failed', e);
@@ -1043,13 +1056,14 @@
           return;
         }
         const next = { ...CSI.storage.DEFAULT_FILTERS };
+        const before = readFilterInputs();
         try {
           await CSI.storage.saveFilters(next);
           state.filters = next;
           filtersStateKnown = true;
           filterFallbackInputs = null;
           showFilterStatus('');
-          syncInputs();
+          writeSavedFiltersKeepingEdits(before);
           applyFiltersAndSort();
         } catch (e) {
           CSI.warn?.('saveFilters failed', e);

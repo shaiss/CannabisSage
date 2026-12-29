@@ -728,6 +728,7 @@ function createDbSyncDataStore(): SyncDataStore {
           WHERE sync_dek_wraps.account_id = ${accountId}::uuid
             AND sync_dek_wraps.nonce = EXCLUDED.nonce
             AND sync_dek_wraps.wrapped_dek = EXCLUDED.wrapped_dek
+            AND sync_dek_wraps.kdf_params = EXCLUDED.kdf_params
           RETURNING account_id, dek_slot, umk_key_version, dek_key_version,
                     format_version, kdf_params, nonce, wrapped_dek
         `

@@ -392,7 +392,7 @@
     if (!isPlainPayload(base) || !isPlainPayload(localPayload) || !isPlainPayload(remotePayload)) {
       throw SyncClientError('conflict');
     }
-    const keys = {};
+    const keys = Object.create(null);
     Object.keys(base).forEach(function (k) {
       keys[k] = 1;
     });
@@ -1104,7 +1104,16 @@
       } catch (e) {
         /* probe session is best-effort */
       }
-      return 'ok';
+      const meta = await loadMeta();
+      if (
+        meta &&
+        meta.account_id &&
+        loginRes.body.account_id &&
+        loginRes.body.account_id === meta.account_id
+      ) {
+        return 'ok';
+      }
+      return 'unauthorized';
     }
     if (loginRes.status === 401) return 'unauthorized';
     return 'unknown';

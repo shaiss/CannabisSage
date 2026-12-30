@@ -34,9 +34,13 @@ Keep all three certifications:
 Add this statement wherever the dashboard allows clarifying text: sync data is
 opt-in, end-to-end encrypted on the device before upload, and unreadable by
 CannabisSage. Synced payload contents are stored only as ciphertext and wrapped
-keys; the server also stores limited sync metadata (account identifier, session
-records, item type slot, padded size, version, and rounded timestamps). The sync
-account is separate from license or checkout email.
+keys; the server also stores limited sync metadata (account identifier; sign-in
+identifier and salted recovery-key verifier; account creation time, which is not
+rounded; session records with creation times rounded to the minute; wrap kind,
+KDF parameters, and key versions on key wraps; and for each item an item
+identifier derived from the account identifier and item kind, item type slot,
+padded size, version, and store time rounded to the minute). The sync account is
+separate from license or checkout email.
 
 ## Data usage checkboxes (sync-aware)
 
@@ -64,13 +68,35 @@ account is separate from license or checkout email.
   `taste_profile.boughtBefore` keys, and `saved_watch`. Page-observation
   timestamps appear as `seenAt` on saved-watch observations. See appendix.
 
+### Authentication information
+
+- **No** only while sync is compiled out or locked off in every shipped build
+  (current state).
+- **Yes** (conservative) from the release that lets any user enable sync. Sync
+  sign-in sends a derived auth proof from the recovery key and uses a bearer
+  session token for sync API calls. Confirm the dashboard category wording
+  against the live privacy page before flipping the checkbox at enablement.
+
+### User activity
+
+- **No** only while sync is compiled out or locked off in every shipped build
+  (current state).
+- **Yes** (conservative) from the release that lets any user enable sync. Sync
+  creates sign-in sessions and updates per-item store times and versions when
+  synced data changes. Confirm the dashboard category wording against the live
+  privacy page before flipping the checkbox at enablement.
+
 ## Permission justifications (sync additions)
 
 ### `storage` (addition when sync ships)
 
 If you turn on optional sync, the extension also stores sync status information on
 your device, such as a random sync account identifier, and encrypted key wraps.
-Unencrypted encryption keys are not stored in permanent extension storage.
+While sync is set up, the extension keeps a local copy of the last synced data to
+merge changes (`csi_sync_client_bases`). That copy is stored unencrypted in
+extension storage and is cleared when you use Delete synced data or Delete
+profile, or replaced on the next sync. Unencrypted encryption keys are not stored
+in permanent extension storage.
 
 ### Host: `https://cannabissage.app/*` (addition when sync ships)
 
@@ -129,19 +155,20 @@ Object. Schema v2 via `CSI.profile.normalize` (`extension/lib/csi-profile.js`).
 | `dayRatio` | string\|null enum | user prefs | No | No | No |
 | `flowerMethod` | string\|null enum | user prefs | No | No | No |
 | `vapeHardware` | string\|null enum | user prefs | No | No | No |
-| `strainLoves` | string[] | user-entered tokens | No | No | No |
-| `strainAvoids` | string[] | user-entered tokens | No | No | No |
-| `brandLoves` | string[] | user picks (UI may seed from listed brands) | No | No | No |
-| `brandAvoids` | string[] | user picks | No | No | No |
-| `familyLoves` | string[] | user-entered tokens | No | No | No |
-| `familyAvoids` | string[] | user-entered tokens | No | No | No |
+| `strainLoves` | string[] | import or schema migration (not popup entry) | No | No | No |
+| `strainAvoids` | string[] | import or schema migration (not popup entry) | No | No | No |
+| `brandLoves` | string[] | user picks; UI may seed from cached retailer brand labels | Possibly (cached retailer brand labels) | No | No |
+| `brandAvoids` | string[] | user picks; UI may seed from cached retailer brand labels | Possibly (cached retailer brand labels) | No | No |
+| `familyLoves` | string[] | import or schema migration (not popup entry) | No | No | No |
+| `familyAvoids` | string[] | import or schema migration (not popup entry) | No | No | No |
 | `watchedStores` | string[] store ids | user prefs | No | No | No |
 | `dealTier` | string enum | user prefs | No | No | No |
 | `dealsOnly` | boolean | user prefs | No | No | No |
 | `boughtBefore` | object | user bought-before flags | No | n/a | No |
 | `boughtBefore[<productUrl>]` | `"rebuy"\|"fine"\|"never"` | user flag; **key is allowlisted product URL** | No | Yes | No |
 
-A disabled bare profile may be stored as `{ enabled: false }` only.
+Encrypted record envelopes also carry `record_type` and `schema_version`
+(`extension/lib/csi-sync-crypto.js`) inside the ciphertext with the payload.
 
 ### 2. `taste_map` (`csi_taste_map`)
 
@@ -237,12 +264,14 @@ Object. Normalized by `CSI.digest.normalizeWatch` (`extension/lib/csi-digest.js`
 
 | Record | Retailer product/page text | URLs | Page-visit timestamps |
 | --- | --- | --- | --- |
-| `taste_profile` | No | Yes (`boughtBefore` keys) | No |
+| `taste_profile` | Possibly (`brandLoves` / `brandAvoids` when seeded from cached retailer brands) | Yes (`boughtBefore` keys) | No |
 | `taste_map` | No | No | No |
 | `listing_filters` | No | No | No |
 | `compare` | Yes (`name`, chem) | Yes | No |
 | `saved_watch` | Yes (`name`) | Yes | Yes (`seenAt`) |
 
 Once any user can enable sync in a shipped build: Health **Yes**, Website content
-**Yes**, Web history **Yes**. While sync remains locked off in every shipped
-build: those three stay **No**.
+**Yes**, Web history **Yes**, and (conservative) Authentication information **Yes**
+and User activity **Yes**. While sync remains locked off in every shipped build:
+those stay **No**. Confirm Authentication information and User activity against
+the live privacy page before enablement.

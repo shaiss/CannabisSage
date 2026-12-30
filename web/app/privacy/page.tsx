@@ -130,18 +130,22 @@ export default function PrivacyPage() {
           </p>
           <p>
             The server does store limited information needed to run sync: a random account
-            identifier that is not your email and is not linked to a license or checkout email,
-            sign-in session records, and for each encrypted item a random item identifier, a type
-            slot that distinguishes item kinds (for example taste profile or compare), its encrypted
-            size (padded to one of several fixed sizes), a version number, and the time it was
-            stored, rounded to the minute. This information can show which kinds of items are stored
-            and when they change, but not what they contain.
+            identifier that is not your email and is not linked to a license or checkout email; a
+            sign-in identifier and a salted verifier derived from your recovery key; the account
+            creation time (not rounded to the minute); sign-in session records (with creation times
+            rounded to the minute); for encrypted key wraps, the wrap kind, KDF parameters, and key
+            versions; and for each encrypted item an item identifier derived from the account
+            identifier and item kind, a type slot that distinguishes item kinds (for example taste
+            profile or compare), its encrypted size (padded to one of several fixed sizes), a version
+            number, and the time it was stored, rounded to the minute. This information can show
+            which kinds of items are stored and when they change, but not what they contain.
           </p>
           <p>
             To use sync on another device, you sign in with your recovery key. Then you unlock the
-            synced data on that device with your sync passphrase or your recovery key. If you lose
-            every unlocked device, your passphrase, and your recovery key, the synced data cannot be
-            recovered by anyone, including CannabisSage.
+            synced data on that device with your sync passphrase or your recovery key. Without your
+            recovery key you cannot sign in to sync again, even if you still have your sync
+            passphrase. If you lose every unlocked device, your passphrase, and your recovery key,
+            the synced data cannot be recovered by anyone, including CannabisSage.
           </p>
           <p>
             Sync sign-in is separate from Pro. Turning on sync does not link synced data to your
@@ -306,8 +310,11 @@ export default function PrivacyPage() {
                     optional local taste profile, filters, cache, denylist cache, partners cache, and
                     license entitlement on device. If you turn on optional sync, the extension also
                     stores sync status metadata on your device, such as a random sync account
-                    identifier, and encrypted key wraps. Unencrypted encryption keys are not stored
-                    in permanent extension storage.
+                    identifier, and encrypted key wraps. While sync is set up, the extension keeps a
+                    local copy of the last synced data to merge changes. That copy is stored
+                    unencrypted in extension storage and is cleared when you use Delete synced data
+                    or Delete profile, or replaced on the next sync. Unencrypted encryption keys are
+                    not stored in permanent extension storage.
                   </td>
                 </tr>
               </tbody>
@@ -369,8 +376,11 @@ export default function PrivacyPage() {
               compare list, saved products and the digest, the taste profile, and license
               information) stays in <code>chrome.storage.local</code> until you remove it:
               uninstalling the extension or clearing its storage removes it, removing a saved
-              product deletes that item, and the popup’s <strong>Delete profile</strong> button
-              wipes the taste profile.
+              product deletes that item from your active saved list, and the popup&apos;s{' '}
+              <strong>Delete profile</strong> button wipes the taste profile. While sync is set up,
+              the extension keeps a local copy of the last synced data to merge changes. Removed
+              items stay in that copy and on the server until the next sync or until you delete
+              synced data.
             </li>
             <li>
               <strong>On our server:</strong> CannabisSage keeps the license record (license key,
@@ -385,13 +395,17 @@ export default function PrivacyPage() {
               your sync account and its encrypted items and encrypted keys from the live database.
               This asks for your recovery key as confirmation. Data on your device is separate and
               stays until you remove it with the extension&apos;s own delete controls, or by uninstalling
-              the extension or clearing its storage.
+              the extension or clearing its storage. Per-item controls on your device (for example
+              removing a saved product or deleting the taste profile) update your local data right
+              away, but while sync is set up the last synced copy and the server copy are not fully
+              cleared until the next sync or until you delete synced data.
             </li>
             <li>
               <strong>Backups:</strong> Deleting synced data removes it from the live database.
               Copies can remain in the database provider&apos;s point-in-time recovery history for up to 6
-              hours after deletion, and are then removed automatically. Those copies stay encrypted
-              and cannot be read without your sync passphrase or recovery key.
+              hours after deletion, and are then removed automatically. Those copies of the synced
+              contents stay encrypted and cannot be read without your sync passphrase or recovery
+              key. The limited sync metadata listed under Optional sync is not encrypted.
             </li>
             <li>
               <strong>Server logs:</strong> Server request logs are kept for up to 30 days and never

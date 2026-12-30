@@ -316,11 +316,19 @@ async function main() {
     const background = fs.readFileSync(path.join(ext, 'background.js'), 'utf8');
     assert(background.includes('csi-sync-crypto.js'), 'background loads crypto');
     assert(background.includes('csi-sync-vault.js'), 'background loads vault');
+    assert(background.includes('csi-sync-client.js'), 'background loads sync client');
     assert(background.includes('CSI_SYNC_VAULT'), 'background handles vault messages');
+    assert(background.includes('CSI_SYNC_CLIENT'), 'background handles sync client messages');
+    assert(
+      background.includes('unlocked === false') &&
+        background.includes('clearSessionBearer'),
+      'background clears bearer when vault reports locked'
+    );
 
     const popupHtml = fs.readFileSync(path.join(ext, 'popup/popup.html'), 'utf8');
     assert(popupHtml.includes('csi-sync-crypto.js'), 'popup loads crypto');
     assert(popupHtml.includes('csi-sync-vault.js'), 'popup loads vault');
+    assert(popupHtml.includes('csi-sync-client.js'), 'popup loads sync client');
   }
 
   // -----------------------------------------------------------------------
@@ -777,7 +785,7 @@ async function main() {
   }
 
   // -----------------------------------------------------------------------
-  // completeSetup rejects duplicate normalized integer slot keys
+  // completeSetup rejects duplicate / non-canonical slot keys
   // -----------------------------------------------------------------------
   {
     const chrome = makeChromeMock();
@@ -792,12 +800,48 @@ async function main() {
         slotToRecordType: { '0': 'taste_profile', '00': 'other_type' }
       });
     }, 'duplicate normalized slots rejected at setup');
+
+    for (const bad of ['', ' ', '0x1', '1e0', '01']) {
+      const prep = await vault.prepareSetup();
+      const map = { '0': 'taste_profile' };
+      map[bad] = 'bad_type';
+      await assertRejects(async () => {
+        await vault.completeSetup({
+          passphrase: PASSPHRASE,
+          recoveryKeySavedConfirmed: true,
+          recoveryConfirm: prep.recoveryDisplay,
+          slotToRecordType: map
+        });
+      }, 'non-canonical slot key rejected: ' + JSON.stringify(bad));
+    }
+
     const ok = await vault.completeSetup({
       passphrase: PASSPHRASE,
       recoveryKeySavedConfirmed: true,
-      recoveryConfirm: prepared.recoveryDisplay
+      recoveryConfirm: (await vault.prepareSetup()).recoveryDisplay
     });
     assert(ok.configured && ok.unlocked, 'default slots still complete after duplicate reject');
+  }
+
+  // -----------------------------------------------------------------------
+  // Restored DEKs after unlock (passphrase) remain usable
+  // -----------------------------------------------------------------------
+  {
+    const chrome = makeChromeMock();
+    const vault = loadVault(chrome);
+    await setupUnlocked(vault);
+    await vault.lock();
+    const unlocked = await vault.unlockWithPassphrase(PASSPHRASE);
+    assert(unlocked.unlocked === true, 'unlock restores vault');
+    const ring = vault._testOnly.getRing();
+    assert(ring && !ring.isLocked(), 'ring unlocked after restore');
+    const dek0 = ring.getDek(0);
+    assert(dek0 && dek0.type === 'secret', 'restored DEK slot 0 is CryptoKey');
+    const dek1 = ring.getDek(1);
+    assert(dek1 && dek1.type === 'secret', 'restored DEK slot 1 is CryptoKey');
+    await assertRejects(async () => {
+      await globalThis.crypto.subtle.exportKey('raw', dek0);
+    }, 'restored DEK remains non-extractable');
   }
 
   // -----------------------------------------------------------------------
@@ -893,7 +937,15 @@ async function main() {
     const keys = Object.keys(st).sort();
     assert(
       JSON.stringify(keys) ===
-        JSON.stringify(['configured', 'enabled', 'idleTimeoutMs', 'lockedReason', 'unlocked']),
+        JSON.stringify([
+          'accountId',
+          'configured',
+          'enabled',
+          'idleTimeoutMs',
+          'lockGeneration',
+          'lockedReason',
+          'unlocked'
+        ]),
       'status keys exact'
     );
     assert(st.lockedReason === null, 'unlocked lockedReason null');
@@ -934,6 +986,181 @@ async function main() {
       sender
     );
     assert(locked.ok && locked.status.unlocked === false, 'lock via message');
+    const unlocked = await vault.unlockWithPassphrase(PASSPHRASE);
+    assert(unlocked.unlocked, 'unlock before rollback message');
+    const staged = await vault.rotateRecoveryKey({
+      currentRecoveryKey: prep.setup.recoveryDisplay,
+      newRecoveryKey: (await vault._testOnly.__sc.generateRecoveryKey()).display,
+      passphrase: PASSPHRASE,
+      records: []
+    });
+    const mismatched = await vault.handleRuntimeMessage(
+      {
+        type: 'CSI_SYNC_VAULT',
+        op: 'rollbackRecoveryRotation',
+        payload: { rotationId: '00000000-0000-4000-8000-000000000000' }
+      },
+      sender
+    );
+    assert(mismatched.ok === false, 'rollback message rejects a mismatched rotation id');
+    assert(await vault.hasPendingRotation(), 'mismatched rollback leaves the pending rotation');
+    const rolled = await vault.handleRuntimeMessage(
+      {
+        type: 'CSI_SYNC_VAULT',
+        op: 'rollbackRecoveryRotation',
+        payload: { rotationId: staged.rotationId }
+      },
+      sender
+    );
+    assert(rolled.ok === true, 'rollback message accepts the staged rotation id');
+    assert(!(await vault.hasPendingRotation()), 'matching rollback clears the pending rotation');
+    const stagedAgain = await vault.rotateRecoveryKey({
+      currentRecoveryKey: prep.setup.recoveryDisplay,
+      newRecoveryKey: (await vault._testOnly.__sc.generateRecoveryKey()).display,
+      passphrase: PASSPHRASE,
+      records: []
+    });
+    assert(stagedAgain.rotationId, 'second rotation stages after rollback');
+    await assertRejects(async () => {
+      await vault.changePassphrase({
+        newPassphrase: 'another correct horse battery!!',
+        recoveryKey: prep.setup.recoveryDisplay
+      });
+    }, 'passphrase change is blocked while a recovery rotation is pending');
+    await vault.rollbackRecoveryRotation({ rotationId: stagedAgain.rotationId });
+  }
+
+  // -----------------------------------------------------------------------
+  // Recovery rotation verifies the current passphrase before staging wraps
+  // -----------------------------------------------------------------------
+  {
+    const chrome = makeChromeMock();
+    const vault = loadVault(chrome);
+    vault._testOnly.setEnabled(true);
+    const prep = await vault.prepareSetup();
+    await vault.completeSetup({
+      passphrase: PASSPHRASE,
+      recoveryKeySavedConfirmed: true,
+      recoveryConfirm: prep.recoveryDisplay
+    });
+    const next = await vault._testOnly.__sc.generateRecoveryKey();
+    await assertRejects(async () => {
+      await vault.rotateRecoveryKey({
+        currentRecoveryKey: prep.recoveryDisplay,
+        newRecoveryKey: next.display,
+        passphrase: 'wrong horse battery staple!!',
+        records: []
+      });
+    }, 'rotateRecoveryKey rejects a mistyped passphrase');
+    assert(!(await vault.hasPendingRotation()), 'failed passphrase check stages no rotation');
+    const unlocked = await vault.unlockWithPassphrase(PASSPHRASE);
+    assert(unlocked.unlocked, 'original passphrase still unlocks');
+  }
+
+  // -----------------------------------------------------------------------
+  // Incomplete generations, overlapping rotation, and lock during commit
+  // -----------------------------------------------------------------------
+  {
+    const chrome = makeChromeMock();
+    const vault = loadVault(chrome);
+    const prep = await setupUnlocked(vault);
+    const stored = await vault.getStoredWraps();
+    const partialDeks = stored.dekWraps.slice(0, 1);
+    const chromeB = makeChromeMock();
+    const vaultB = loadVault(chromeB);
+    vaultB._testOnly.setEnabled(true);
+    const nextGen = await vault._testOnly.__sc.generateRecoveryKey();
+    const stagedPreview = await vault.rotateRecoveryKey({
+      currentRecoveryKey: prep.recoveryDisplay,
+      newRecoveryKey: nextGen.display,
+      passphrase: PASSPHRASE,
+      records: []
+    });
+    await vault.rollbackRecoveryRotation({ rotationId: stagedPreview.rotationId });
+    await assertRejects(async () => {
+      await vaultB.restoreFromWraps({
+        accountId: stored.accountId,
+        umkWraps: stored.umkWraps.concat(stagedPreview.umkWraps),
+        dekWraps: stored.dekWraps.concat(stagedPreview.dekWraps.slice(0, 1)),
+        passphrase: PASSPHRASE,
+        recoveryKey: nextGen.display
+      });
+    }, 'restore rejects an incomplete DEK generation');
+    const stB = await vaultB.status();
+    assert(stB.configured !== true, 'incomplete restore leaves the device unconfigured');
+    const subsetChrome = makeChromeMock();
+    const subsetVault = loadVault(subsetChrome);
+    subsetVault._testOnly.setEnabled(true);
+    const subsetPrep = await subsetVault.prepareSetup();
+    await subsetVault.completeSetup({
+      passphrase: PASSPHRASE,
+      recoveryKeySavedConfirmed: true,
+      recoveryConfirm: subsetPrep.recoveryDisplay,
+      slotToRecordType: { '0': 'taste_profile', '1': 'taste_map' }
+    });
+    const subsetWraps = await subsetVault.getStoredWraps();
+    const subsetChromeB = makeChromeMock();
+    const subsetVaultB = loadVault(subsetChromeB);
+    subsetVaultB._testOnly.setEnabled(true);
+    const subsetRestored = await subsetVaultB.restoreFromWraps({
+      accountId: subsetWraps.accountId,
+      umkWraps: subsetWraps.umkWraps,
+      dekWraps: subsetWraps.dekWraps,
+      passphrase: PASSPHRASE,
+      recoveryKey: subsetPrep.recoveryDisplay
+    });
+    assert(subsetRestored.unlocked, 'restore accepts a vault configured with a subset of slots');
+
+    const next = await vault._testOnly.__sc.generateRecoveryKey();
+    const staged = await vault.rotateRecoveryKey({
+      currentRecoveryKey: prep.recoveryDisplay,
+      newRecoveryKey: next.display,
+      passphrase: PASSPHRASE,
+      records: []
+    });
+    const next2 = await vault._testOnly.__sc.generateRecoveryKey();
+    await assertRejects(async () => {
+      await vault.rotateRecoveryKey({
+        currentRecoveryKey: prep.recoveryDisplay,
+        newRecoveryKey: next2.display,
+        passphrase: PASSPHRASE,
+        records: []
+      });
+    }, 'second rotation cannot replace a pending rotation');
+    await vault.lock();
+    const committed = await vault.commitRecoveryRotation({
+      passphrase: PASSPHRASE,
+      rotationId: staged.rotationId
+    });
+    assert(committed.unlocked === false, 'commit after lock leaves the vault locked');
+    const reopened = await vault.unlockWithRecovery(next.display);
+    assert(reopened.unlocked, 'committed wraps unlock with the new recovery key');
+  }
+
+  // -----------------------------------------------------------------------
+  // Commit after lock and unlock drops the old key ring
+  // -----------------------------------------------------------------------
+  {
+    const chrome = makeChromeMock();
+    const vault = loadVault(chrome);
+    const prep = await setupUnlocked(vault);
+    const next = await vault._testOnly.__sc.generateRecoveryKey();
+    const staged = await vault.rotateRecoveryKey({
+      currentRecoveryKey: prep.recoveryDisplay,
+      newRecoveryKey: next.display,
+      passphrase: PASSPHRASE,
+      records: []
+    });
+    await vault.lock();
+    const unlockedOld = await vault.unlockWithPassphrase(PASSPHRASE);
+    assert(unlockedOld.unlocked, 'old vault unlocks before commit');
+    const committed = await vault.commitRecoveryRotation({
+      passphrase: PASSPHRASE,
+      rotationId: staged.rotationId
+    });
+    assert(committed.unlocked === false, 'commit after lock and unlock drops the old ring');
+    const reopened = await vault.unlockWithRecovery(next.display);
+    assert(reopened.unlocked, 'new recovery key unlocks after the dropped commit');
   }
 
   console.log('smoke-sync-vault: OK');

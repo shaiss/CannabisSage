@@ -22,7 +22,9 @@
   const HKDF_INFO = {
     passphrase: 'cannabissage-sync/v1/wrap/passphrase',
     recovery: 'cannabissage-sync/v1/wrap/recovery',
-    dek: 'cannabissage-sync/v1/wrap/dek'
+    dek: 'cannabissage-sync/v1/wrap/dek',
+    auth: 'cannabissage-sync/v1/auth',
+    authSubject: 'cannabissage-sync/v1/auth-subject'
   };
 
   const WRAP_KINDS = { passphrase: 'passphrase', recovery: 'recovery' };
@@ -479,6 +481,57 @@
     return !!(k && typeof k === 'object' && k.type && k.algorithm && k.algorithm.name);
   }
 
+  /**
+   * Derive the 256-bit sync auth_proof from the recovery key only.
+   * Never from passphrase, UMK, or wrap KEK. Deterministic: fixed zero salt.
+   */
+  async function deriveAuthProof(recoveryBytes) {
+    const ikm = toU8(recoveryBytes);
+    if (ikm.length !== KEY_BYTES) throw SyncCryptoError();
+    const subtle = getSubtle();
+    const hkdfKey = await subtle.importKey('raw', ikm, 'HKDF', false, ['deriveBits']);
+    const bits = await subtle.deriveBits(
+      {
+        name: 'HKDF',
+        hash: 'SHA-256',
+        salt: new Uint8Array(SALT_BYTES),
+        info: teEncode(HKDF_INFO.auth)
+      },
+      hkdfKey,
+      KEY_BYTES * 8
+    );
+    return new Uint8Array(bits);
+  }
+
+  /**
+   * Derive a stable 32-char auth subject from the recovery key.
+   * Recoverable on a second device that holds the same recovery key.
+   */
+  async function deriveAuthSubject(recoveryBytes) {
+    const ikm = toU8(recoveryBytes);
+    if (ikm.length !== KEY_BYTES) throw SyncCryptoError();
+    const subtle = getSubtle();
+    const hkdfKey = await subtle.importKey('raw', ikm, 'HKDF', false, ['deriveBits']);
+    const bits = await subtle.deriveBits(
+      {
+        name: 'HKDF',
+        hash: 'SHA-256',
+        salt: new Uint8Array(SALT_BYTES),
+        info: teEncode(HKDF_INFO.authSubject)
+      },
+      hkdfKey,
+      16 * 8
+    );
+    const raw = new Uint8Array(bits);
+    const hex = '0123456789abcdef';
+    let out = '';
+    for (let i = 0; i < raw.length; i++) {
+      out += hex[(raw[i] >> 4) & 0x0f] + hex[raw[i] & 0x0f];
+    }
+    raw.fill(0);
+    return out;
+  }
+
   async function deriveHkdfWrapKey(ikmRawOrKey, salt, infoString) {
     const subtle = getSubtle();
     let hkdfKey = ikmRawOrKey;
@@ -682,34 +735,39 @@
     return wrapUmkWithRecoveryInternal(opts, resolveFreshSalt);
   }
 
+  async function unwrapUmkRawWithPassphrase(row, passphrase) {
+    const p = assertPassphrase(passphrase);
+    if (!row || row.wrap_kind !== WRAP_KINDS.passphrase) throw SyncCryptoError();
+    assertFormatVersion(row.format_version);
+    const nonce = assertNonce(row.nonce);
+    const wrapped = assertCipherOrTag(row.wrapped_umk);
+    const kdf = row.kdf_params;
+    assertPassphraseKdfParams(kdf);
+    const iterations = kdf.iterations;
+    const salt = base64UrlToBytes(kdf.salt);
+    if (salt.length !== SALT_BYTES) throw SyncCryptoError();
+    const aad = aadKeywrap(
+      row.account_id,
+      row.wrap_id,
+      WRAP_KINDS.passphrase,
+      row.key_version,
+      row.format_version,
+      {
+        alg: 'PBKDF2-SHA-256',
+        iterations: iterations,
+        salt: kdf.salt
+      }
+    );
+    const wrapKey = await derivePassphraseWrapKey(p, salt, iterations);
+    const raw = await aesGcmDecrypt(wrapKey, nonce, wrapped, aad);
+    if (raw.length !== KEY_BYTES) throw SyncCryptoError();
+    return raw;
+  }
+
   async function unwrapUmkWithPassphrase(row, passphrase) {
     let raw = null;
     try {
-      const p = assertPassphrase(passphrase);
-      if (!row || row.wrap_kind !== WRAP_KINDS.passphrase) throw SyncCryptoError();
-      assertFormatVersion(row.format_version);
-      const nonce = assertNonce(row.nonce);
-      const wrapped = assertCipherOrTag(row.wrapped_umk);
-      const kdf = row.kdf_params;
-      assertPassphraseKdfParams(kdf);
-      const iterations = kdf.iterations;
-      const salt = base64UrlToBytes(kdf.salt);
-      if (salt.length !== SALT_BYTES) throw SyncCryptoError();
-      const aad = aadKeywrap(
-        row.account_id,
-        row.wrap_id,
-        WRAP_KINDS.passphrase,
-        row.key_version,
-        row.format_version,
-        {
-          alg: 'PBKDF2-SHA-256',
-          iterations: iterations,
-          salt: kdf.salt
-        }
-      );
-      const wrapKey = await derivePassphraseWrapKey(p, salt, iterations);
-      raw = await aesGcmDecrypt(wrapKey, nonce, wrapped, aad);
-      if (raw.length !== KEY_BYTES) throw SyncCryptoError();
+      raw = await unwrapUmkRawWithPassphrase(row, passphrase);
       return await importHkdfKey(raw);
     } catch (e) {
       if (e && e.name === 'SyncCryptoError') throw e;
@@ -719,20 +777,21 @@
     }
   }
 
-  async function unwrapUmkWithRecovery(row, recoveryInput) {
-    let raw = null;
+  async function unwrapUmkRawWithRecovery(row, recoveryInput) {
+    if (!row || row.wrap_kind !== WRAP_KINDS.recovery) throw SyncCryptoError();
+    assertFormatVersion(row.format_version);
+    const nonce = assertNonce(row.nonce);
+    const wrapped = assertCipherOrTag(row.wrapped_umk);
+    let recoveryBytes;
+    let owned = false;
+    if (typeof recoveryInput === 'string') {
+      recoveryBytes = await decodeRecoveryKey(recoveryInput);
+      owned = true;
+    } else {
+      recoveryBytes = toU8(recoveryInput);
+      if (recoveryBytes.length !== KEY_BYTES) throw SyncCryptoError();
+    }
     try {
-      if (!row || row.wrap_kind !== WRAP_KINDS.recovery) throw SyncCryptoError();
-      assertFormatVersion(row.format_version);
-      const nonce = assertNonce(row.nonce);
-      const wrapped = assertCipherOrTag(row.wrapped_umk);
-      let recoveryBytes;
-      if (typeof recoveryInput === 'string') {
-        recoveryBytes = await decodeRecoveryKey(recoveryInput);
-      } else {
-        recoveryBytes = toU8(recoveryInput);
-        if (recoveryBytes.length !== KEY_BYTES) throw SyncCryptoError();
-      }
       const kdf = row.kdf_params;
       assertSaltOnlyKdfParams(kdf);
       const salt = base64UrlToBytes(kdf.salt);
@@ -746,8 +805,18 @@
         { salt: kdf.salt }
       );
       const wrapKey = await deriveHkdfWrapKey(recoveryBytes, salt, HKDF_INFO.recovery);
-      raw = await aesGcmDecrypt(wrapKey, nonce, wrapped, aad);
+      const raw = await aesGcmDecrypt(wrapKey, nonce, wrapped, aad);
       if (raw.length !== KEY_BYTES) throw SyncCryptoError();
+      return raw;
+    } finally {
+      if (owned && recoveryBytes && recoveryBytes.fill) recoveryBytes.fill(0);
+    }
+  }
+
+  async function unwrapUmkWithRecovery(row, recoveryInput) {
+    let raw = null;
+    try {
+      raw = await unwrapUmkRawWithRecovery(row, recoveryInput);
       return await importHkdfKey(raw);
     } catch (e) {
       if (e && e.name === 'SyncCryptoError') throw e;
@@ -1314,11 +1383,16 @@
     unwrapUmkWithRecovery: unwrapUmkWithRecovery,
     wrapDek: wrapDek,
     unwrapDek: unwrapDek,
+    unwrapDekRaw: unwrapDekRaw,
+    unwrapUmkRawWithPassphrase: unwrapUmkRawWithPassphrase,
+    unwrapUmkRawWithRecovery: unwrapUmkRawWithRecovery,
     encryptRecord: encryptRecord,
     decryptRecord: decryptRecord,
     routineRotateUmk: routineRotateUmk,
     compromiseRotate: compromiseRotate,
     createKeyRing: createKeyRing,
+    deriveAuthProof: deriveAuthProof,
+    deriveAuthSubject: deriveAuthSubject,
     // Test helpers for frozen AAD vectors
     _aad: {
       keywrap: buildKeywrapAad,

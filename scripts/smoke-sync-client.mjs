@@ -1,0 +1,1564 @@
+#!/usr/bin/env node
+/**
+ * Headless checks for extension/lib/csi-sync-client.js (gated sync client).
+ * Mock fetch + mock chrome.storage. Zero live network.
+ *
+ * Run: node scripts/smoke-sync-client.mjs
+ */
+import fs from 'fs';
+import path from 'path';
+import vm from 'vm';
+import { fileURLToPath } from 'url';
+import { webcrypto } from 'crypto';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(__dirname, '..');
+const ext = path.join(root, 'extension');
+const cryptoPath = path.join(ext, 'lib/csi-sync-crypto.js');
+const vaultPath = path.join(ext, 'lib/csi-sync-vault.js');
+const clientPath = path.join(ext, 'lib/csi-sync-client.js');
+
+const RUNTIME_ID = 'csi-extension-id';
+const PASSPHRASE = 'correct horse battery staple!!';
+
+let checks = 0;
+function assert(cond, msg) {
+  if (!cond) throw new Error(msg || 'assertion failed');
+  checks += 1;
+}
+
+async function assertRejects(fn, msg) {
+  let threw = false;
+  try {
+    await fn();
+  } catch (e) {
+    threw = true;
+  }
+  assert(threw, msg || 'expected throw');
+}
+
+function assertAscii(filePath) {
+  const buf = fs.readFileSync(filePath);
+  for (let i = 0; i < buf.length; i++) {
+    if (buf[i] >= 128) {
+      throw new Error(path.basename(filePath) + ' must be ASCII at ' + i);
+    }
+  }
+  checks += 1;
+}
+
+function makeStorageArea() {
+  const store = Object.create(null);
+  return {
+    _store: store,
+    get(keys, cb) {
+      const out = {};
+      const list = Array.isArray(keys) ? keys : keys == null ? Object.keys(store) : [keys];
+      for (const k of list) {
+        if (Object.prototype.hasOwnProperty.call(store, k)) out[k] = structuredClone(store[k]);
+      }
+      cb(out);
+    },
+    set(obj, cb) {
+      for (const k of Object.keys(obj)) store[k] = obj[k];
+      cb();
+    },
+    remove(keys, cb) {
+      const list = Array.isArray(keys) ? keys : [keys];
+      for (const k of list) delete store[k];
+      cb();
+    }
+  };
+}
+
+function makeChromeMock() {
+  return {
+    runtime: {
+      id: RUNTIME_ID,
+      lastError: null,
+      sendMessage: function () {}
+    },
+    storage: {
+      local: makeStorageArea(),
+      session: makeStorageArea(),
+      sync: makeStorageArea()
+    }
+  };
+}
+
+function b64url(u8) {
+  return Buffer.from(u8).toString('base64url');
+}
+
+async function unlockVault(vault) {
+  const prepared = await vault.prepareSetup();
+  const setup = await vault.completeSetup({
+    passphrase: PASSPHRASE,
+    recoveryKeySavedConfirmed: true,
+    recoveryConfirm: prepared.recoveryDisplay
+  });
+  assert(setup.unlocked, 'vault unlocked');
+  setup.recoveryDisplay = prepared.recoveryDisplay;
+  return setup;
+}
+
+function loadClient(chrome, fetchFn) {
+  const sandbox = {
+    console,
+    chrome,
+    crypto: webcrypto,
+    TextEncoder,
+    TextDecoder,
+    Buffer,
+    Uint8Array,
+    Array,
+    Object,
+    Promise,
+    Error,
+    JSON,
+    Math,
+    Date,
+    Number,
+    String,
+    Boolean,
+    Map,
+    Set,
+    atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+    btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+    fetch: fetchFn,
+    globalThis: null
+  };
+  sandbox.globalThis = sandbox;
+  sandbox.CSI = {};
+  vm.createContext(sandbox);
+  vm.runInContext(fs.readFileSync(cryptoPath, 'utf8'), sandbox, { filename: 'csi-sync-crypto.js' });
+  vm.runInContext(fs.readFileSync(vaultPath, 'utf8'), sandbox, { filename: 'csi-sync-vault.js' });
+  vm.runInContext(fs.readFileSync(clientPath, 'utf8'), sandbox, { filename: 'csi-sync-client.js' });
+  return {
+    client: sandbox.CSI.syncClient,
+    vault: sandbox.CSI.syncVault,
+    crypto: sandbox.CSI.syncCrypto,
+    chrome
+  };
+}
+
+function makeMockApi() {
+  const state = {
+    subjects: new Map(),
+    sessions: new Map(),
+    keyWraps: new Map(),
+    dekWraps: new Map(),
+    records: new Map(),
+    calls: []
+  };
+
+  function json(status, body) {
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      async text() {
+        return JSON.stringify(body);
+      }
+    };
+  }
+
+  async function fetchFn(url, init) {
+    state.calls.push({ url, method: init.method, body: init.body, headers: init.headers });
+    const u = new URL(url);
+    const path = u.pathname;
+    const method = init.method || 'GET';
+    const auth = (init.headers && init.headers.Authorization) || '';
+    const token = auth.startsWith('Bearer ') ? auth.slice(7) : null;
+    let body = null;
+    if (init.body) body = JSON.parse(init.body);
+
+    if (path === '/api/sync/auth/register' && method === 'POST') {
+      if (state.subjects.has(body.auth_subject)) return json(409, { error: 'conflict' });
+      const accountId = webcrypto.randomUUID();
+      state.subjects.set(body.auth_subject, {
+        accountId,
+        proof: body.auth_proof
+      });
+      return json(201, { account_id: accountId, auth_subject: body.auth_subject });
+    }
+    if (path === '/api/sync/auth/login' && method === 'POST') {
+      const row = state.subjects.get(body.auth_subject);
+      if (!row || row.proof !== body.auth_proof) return json(401, { error: 'unauthorized' });
+      const tok = b64url(webcrypto.getRandomValues(new Uint8Array(32)));
+      state.sessions.set(tok, { accountId: row.accountId });
+      return json(200, {
+        token: tok,
+        token_type: 'Bearer',
+        account_id: row.accountId,
+        session_id: webcrypto.randomUUID(),
+        expires_at: new Date(Date.now() + 86400000).toISOString()
+      });
+    }
+    if (path === '/api/sync/auth/logout' && method === 'POST') {
+      if (token) state.sessions.delete(token);
+      return json(200, { ok: true });
+    }
+    if (path === '/api/sync/auth/rotate' && method === 'POST') {
+      const sess = state.sessions.get(token);
+      if (!sess) return json(401, { error: 'unauthorized' });
+      const row = state.subjects.get(body.auth_subject);
+      if (!row || row.proof !== body.auth_proof) return json(401, { error: 'unauthorized' });
+      if (body.new_auth_subject && body.new_auth_subject !== body.auth_subject) {
+        if (state.subjects.has(body.new_auth_subject)) return json(409, { error: 'conflict' });
+      }
+      row.proof = body.new_auth_proof;
+      if (body.new_auth_subject && body.new_auth_subject !== body.auth_subject) {
+        state.subjects.delete(body.auth_subject);
+        state.subjects.set(body.new_auth_subject, row);
+      }
+      return json(200, { ok: true });
+    }
+
+    const sess = token ? state.sessions.get(token) : null;
+    if (!sess && path.startsWith('/api/sync/')) {
+      return json(401, { error: 'unauthorized' });
+    }
+    const accountId = sess && sess.accountId;
+
+    if (path === '/api/sync/key-wraps' && method === 'PUT') {
+      if (!state.keyWraps.has(accountId)) state.keyWraps.set(accountId, new Map());
+      const m = state.keyWraps.get(accountId);
+      const existing = m.get(body.wrap_id);
+      if (existing && existing.key_version > body.key_version) {
+        return json(409, { error: 'conflict' });
+      }
+      m.set(body.wrap_id, body);
+      return json(200, { wrap: Object.assign({ account_id: accountId }, body) });
+    }
+    if (path === '/api/sync/key-wraps' && method === 'GET') {
+      const items = [...(state.keyWraps.get(accountId)?.values() || [])].map((row) =>
+        Object.assign({ account_id: accountId }, row)
+      );
+      return json(200, { wraps: items, next_cursor: null });
+    }
+    if (path === '/api/sync/key-wraps' && method === 'DELETE') {
+      const m = state.keyWraps.get(accountId);
+      if (m) m.delete(body.wrap_id);
+      return json(200, { ok: true });
+    }
+    if (path === '/api/sync/dek-wraps' && method === 'PUT') {
+      if (!state.dekWraps.has(accountId)) state.dekWraps.set(accountId, new Map());
+      const key = `${body.dek_slot}:${body.umk_key_version}:${body.dek_key_version}`;
+      state.dekWraps.get(accountId).set(key, body);
+      return json(200, { wrap: Object.assign({ account_id: accountId }, body) });
+    }
+    if (path === '/api/sync/dek-wraps' && method === 'GET') {
+      const items = [...(state.dekWraps.get(accountId)?.values() || [])].map((row) =>
+        Object.assign({ account_id: accountId }, row)
+      );
+      return json(200, { wraps: items, next_cursor: null });
+    }
+    if (path === '/api/sync/dek-wraps' && method === 'DELETE') {
+      const key = `${body.dek_slot}:${body.umk_key_version}:${body.dek_key_version}`;
+      const m = state.dekWraps.get(accountId);
+      if (m) m.delete(key);
+      return json(200, { ok: true });
+    }
+    if (path === '/api/sync/records' && method === 'DELETE') {
+      const m = state.records.get(accountId);
+      if (m) m.delete(body.record_id);
+      return json(200, { ok: true });
+    }
+    if (path === '/api/sync/records' && method === 'PUT') {
+      const wraps = state.dekWraps.get(accountId);
+      if (wraps) {
+        for (const wrap of wraps.values()) {
+          if (wrap.dek_slot === body.dek_slot && wrap.dek_key_version > body.key_version) {
+            return json(409, { error: 'conflict' });
+          }
+        }
+      }
+      if (!state.records.has(accountId)) state.records.set(accountId, new Map());
+      const m = state.records.get(accountId);
+      const existing = m.get(body.record_id);
+      if (body.expected_record_version === 0) {
+        if (existing) return json(409, { error: 'conflict' });
+      } else if (
+        !existing ||
+        existing.record_version !== body.expected_record_version
+      ) {
+        return json(409, { error: 'conflict' });
+      }
+      const row = Object.assign({ account_id: accountId }, body);
+      m.set(body.record_id, row);
+      return json(200, { record: row });
+    }
+    // wraps PUT bodies already carry base64url strings from the client.
+    if (path === '/api/sync/records' && method === 'GET') {
+      const limit = Math.min(Number(u.searchParams.get('limit') || 50), 100);
+      const cursor = u.searchParams.get('cursor');
+      let items = [...(state.records.get(accountId)?.values() || [])].sort((a, b) =>
+        a.record_id < b.record_id ? -1 : 1
+      );
+      if (cursor) items = items.filter((r) => r.record_id > cursor);
+      const page = items.slice(0, limit);
+      const next = items.length > limit ? page[page.length - 1].record_id : null;
+      return json(200, { records: page, next_cursor: next });
+    }
+    if (path === '/api/sync/account' && method === 'DELETE') {
+      const row = state.subjects.get(body.auth_subject);
+      if (!row || row.accountId !== accountId || row.proof !== body.auth_proof) {
+        return json(401, { error: 'unauthorized' });
+      }
+      state.keyWraps.delete(accountId);
+      state.dekWraps.delete(accountId);
+      state.records.delete(accountId);
+      state.subjects.delete(body.auth_subject);
+      state.sessions.delete(token);
+      return json(200, { ok: true });
+    }
+    return json(404, { error: 'not_found' });
+  }
+
+  return { fetchFn, state };
+}
+
+async function main() {
+  assertAscii(clientPath);
+  assertAscii(path.join(root, 'scripts/smoke-sync-client.mjs'));
+
+  const src = fs.readFileSync(clientPath, 'utf8');
+  assert(!/\beval\b/.test(src), 'client must not eval');
+  assert(!src.includes('Math.random'), 'client must not Math.random');
+
+  const manifest = JSON.parse(fs.readFileSync(path.join(ext, 'manifest.json'), 'utf8'));
+  assert(manifest.version === '1.3.34', 'manifest version unchanged');
+  const manifestSrc = fs.readFileSync(path.join(ext, 'manifest.json'), 'utf8');
+  assert(!manifestSrc.includes('csi-sync-client'), 'manifest does not list client');
+
+  // -----------------------------------------------------------------------
+  // Disabled by default: zero network
+  // -----------------------------------------------------------------------
+  {
+    let fetchCalls = 0;
+    const { client, chrome } = loadClient(makeChromeMock(), async () => {
+      fetchCalls += 1;
+      throw new Error('network should not run');
+    });
+    assert(client.isEnabled() === false, 'client disabled by default');
+    const st = await client.status();
+    assert(st.enabled === false, 'status.enabled false');
+    await assertRejects(() => client.login({ recoveryKey: 'x' }), 'login rejected when disabled');
+    assert(fetchCalls === 0, 'zero network when disabled');
+    assert(
+      client.mountPopupUi({
+        body: { appendChild() { throw new Error('no'); } },
+        getElementById() { return null; },
+        createElement() { throw new Error('no'); },
+        querySelector() { return null; }
+      }) === false,
+      'mountPopupUi no-op when disabled'
+    );
+    assert(!Object.keys(chrome.storage.local._store).length, 'no local writes when disabled');
+  }
+
+  // -----------------------------------------------------------------------
+  // Opt-in register / login / logout + bearer only in session
+  // -----------------------------------------------------------------------
+  {
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const unlocked = await unlockVault(vault);
+
+    const recovery = await sc.generateRecoveryKey();
+    const enabled = await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: unlocked.recoveryDisplay,
+      passphrase: PASSPHRASE,
+      authSubject: '0123456789abcdef0123456789abcdef'
+    });
+    assert(enabled.accountId, 'register returns accountId');
+    assert(enabled.authSubject === '0123456789abcdef0123456789abcdef', 'auth subject echoed');
+
+    const bearer = await client._testOnly.loadBearer();
+    assert(bearer && bearer.token, 'bearer stored in session');
+    assert(
+      chrome.storage.session._store[client.BEARER_SESSION_KEY] != null,
+      'bearer in chrome.storage.session'
+    );
+    assert(
+      chrome.storage.local._store[client.BEARER_SESSION_KEY] == null,
+      'bearer never in chrome.storage.local'
+    );
+    assert(
+      chrome.storage.sync._store[client.BEARER_SESSION_KEY] == null,
+      'bearer never in chrome.storage.sync'
+    );
+    const localDump = JSON.stringify(chrome.storage.local._store);
+    assert(localDump.indexOf(bearer.token) === -1, 'local store has no bearer token string');
+
+    await client.logout();
+    assert((await client._testOnly.loadBearer()) == null, 'logout clears bearer');
+
+    const loggedIn = await client.login({
+      authSubject: '0123456789abcdef0123456789abcdef',
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: unlocked.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    assert(loggedIn.accountId === enabled.accountId, 'login same account');
+
+    await vault.lock();
+    const afterLock = await client.status();
+    assert(afterLock.loggedIn === false, 'lock clears logged-in status');
+    assert((await client._testOnly.loadBearer()) == null, 'lock clears bearer');
+    await assertRejects(async () => {
+      await client.uploadKeyWraps([]);
+    }, 'locked vault rejects sync upload');
+  }
+
+  // -----------------------------------------------------------------------
+  // Idle lock drops the session bearer without an explicit lock message
+  // -----------------------------------------------------------------------
+  {
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    let now = 1_000_000;
+    vault._testOnly.setNow(function () {
+      return now;
+    });
+    const prepared = await vault.prepareSetup();
+    await vault.completeSetup({
+      passphrase: PASSPHRASE,
+      recoveryKeySavedConfirmed: true,
+      recoveryConfirm: prepared.recoveryDisplay,
+      idleTimeoutMs: 1000
+    });
+    const rec = await sc.generateRecoveryKey();
+    await client.enableAndRegister({
+      recoveryKey: rec.display,
+      vaultRecoveryKey: prepared.recoveryDisplay,
+      passphrase: PASSPHRASE,
+      authSubject: 'cccccccccccccccccccccccccccccccc'
+    });
+    assert((await client._testOnly.loadBearer()) != null, 'bearer present before idle');
+    now += 1001;
+    const idleStatus = await client.status();
+    assert(idleStatus.loggedIn === false, 'idle lock reports logged out');
+    assert((await client._testOnly.loadBearer()) == null, 'idle lock clears bearer');
+  }
+
+  // -----------------------------------------------------------------------
+  // Encrypt/upload wraps + records, paginated download/decrypt, conflict merge
+  // -----------------------------------------------------------------------
+  {
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+
+    const recovery = await sc.generateRecoveryKey();
+    const prepared = await vault.prepareSetup();
+    const setup = await vault.completeSetup({
+      passphrase: PASSPHRASE,
+      recoveryKeySavedConfirmed: true,
+      recoveryConfirm: prepared.recoveryDisplay
+    });
+    assert(setup.unlocked, 'vault unlocked for sync');
+
+    // Use vault recovery for auth_proof? Register uses a separate recovery for
+    // this smoke so deriveAuthProof is exercised explicitly.
+    const reg = await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: prepared.recoveryDisplay,
+      passphrase: PASSPHRASE,
+      authSubject: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    });
+
+    const meta = vault._testOnly.getMeta();
+    assert(meta.account_id === reg.accountId, 'vault wraps rebound to server account');
+    const slotMap = meta.slot_to_record_type;
+    await client.uploadKeyWraps(meta.umk_wraps);
+    await client.uploadDekWraps(meta.dek_wraps);
+    assert(api.state.keyWraps.get(reg.accountId).size >= 1, 'key wraps uploaded');
+    assert(api.state.dekWraps.get(reg.accountId).size >= 1, 'dek wraps uploaded');
+
+    const downloaded = await client.downloadKeyWraps();
+    assert(downloaded[0].nonce instanceof Uint8Array, 'downloaded wrap nonce decoded');
+    const recWrap = downloaded.find((w) => w.wrap_kind === 'recovery');
+    const opened = await sc.unwrapUmkWithRecovery(recWrap, prepared.recoveryDisplay);
+    assert(opened, 'downloaded recovery wrap unwraps under server account');
+
+    const ring = vault._testOnly.getRing();
+    const dek = ring.getDek(0);
+    const accountId = reg.accountId;
+    const recordId = webcrypto.randomUUID();
+    const up = await client.uploadRecordWithConflictMerge({
+      dek,
+      accountId,
+      recordId,
+      dekSlot: 0,
+      keyVersion: 1,
+      expectedRecordVersion: 0,
+      recordType: 'taste_profile',
+      schemaVersion: 2,
+      payload: { goals: ['relax'] },
+      slotToRecordType: slotMap
+    });
+    assert(up.ok && up.recordVersion === 1, 'record uploaded at v1');
+
+    // Force a conflict: plant a newer remote ciphertext at version 2.
+    const existing = api.state.records.get(reg.accountId).get(recordId);
+    const remoteEnc = await sc.encryptRecord({
+      dek,
+      accountId,
+      recordId,
+      dekSlot: 0,
+      keyVersion: 1,
+      recordVersion: 2,
+      recordType: 'taste_profile',
+      schemaVersion: 2,
+      payload: { goals: ['remote'] }
+    });
+    existing.record_version = 2;
+    existing.expected_record_version = 1;
+    existing.nonce = b64url(remoteEnc.nonce);
+    existing.ciphertext = b64url(remoteEnc.ciphertext);
+
+    await assertRejects(async () => {
+      await client.uploadRecordWithConflictMerge({
+        dek,
+        accountId,
+        recordId,
+        dekSlot: 0,
+        keyVersion: 1,
+        expectedRecordVersion: 1,
+        recordType: 'taste_profile',
+        schemaVersion: 2,
+        payload: { goals: ['local'] },
+        slotToRecordType: slotMap
+      });
+    }, 'concurrent edits to the same field surface a conflict');
+
+    const fieldId = webcrypto.randomUUID();
+    await client.uploadRecordWithConflictMerge({
+      dek,
+      accountId,
+      recordId: fieldId,
+      dekSlot: 0,
+      keyVersion: 1,
+      expectedRecordVersion: 0,
+      recordType: 'taste_profile',
+      schemaVersion: 2,
+      payload: { goals: ['relax'], note: 'base', weight: 0.35 },
+      slotToRecordType: slotMap
+    });
+    const fieldRow = api.state.records.get(reg.accountId).get(fieldId);
+    const remoteField = await sc.encryptRecord({
+      dek,
+      accountId,
+      recordId: fieldId,
+      dekSlot: 0,
+      keyVersion: 1,
+      recordVersion: 2,
+      recordType: 'taste_profile',
+      schemaVersion: 2,
+      payload: { goals: ['relax'], note: 'remote', weight: 0.35 }
+    });
+    fieldRow.record_version = 2;
+    fieldRow.expected_record_version = 1;
+    fieldRow.nonce = b64url(remoteField.nonce);
+    fieldRow.ciphertext = b64url(remoteField.ciphertext);
+    const fieldMerge = await client.uploadRecordWithConflictMerge({
+      dek,
+      accountId,
+      recordId: fieldId,
+      dekSlot: 0,
+      keyVersion: 1,
+      expectedRecordVersion: 1,
+      recordType: 'taste_profile',
+      schemaVersion: 2,
+      payload: { goals: ['local'], note: 'base', weight: 0.35 },
+      slotToRecordType: slotMap
+    });
+    assert(fieldMerge.ok && fieldMerge.merged === true, 'three-way merge keeps both field edits');
+    const mergedRow = api.state.records.get(reg.accountId).get(fieldId);
+    const mergedPlain = await sc.decryptRecord(
+      {
+        account_id: accountId,
+        record_id: fieldId,
+        dek_slot: 0,
+        key_version: mergedRow.key_version,
+        record_version: mergedRow.record_version,
+        format_version: mergedRow.format_version,
+        nonce: Buffer.from(mergedRow.nonce, 'base64url'),
+        ciphertext: Buffer.from(mergedRow.ciphertext, 'base64url')
+      },
+      dek,
+      { slotToRecordType: slotMap }
+    );
+    assert(
+      mergedPlain.payload.goals &&
+        mergedPlain.payload.goals[0] === 'local' &&
+        mergedPlain.payload.note === 'remote' &&
+        mergedPlain.payload.weight === 0.35,
+      'conflict merge keeps the local edit and the remote field'
+    );
+
+    const goneId = webcrypto.randomUUID();
+    await client.uploadRecordWithConflictMerge({
+      dek,
+      accountId,
+      recordId: goneId,
+      dekSlot: 0,
+      keyVersion: 1,
+      expectedRecordVersion: 0,
+      recordType: 'taste_profile',
+      schemaVersion: 2,
+      payload: { gone: true },
+      slotToRecordType: slotMap
+    });
+    api.state.records.get(reg.accountId).delete(goneId);
+    await assertRejects(async () => {
+      await client.uploadRecordWithConflictMerge({
+        dek,
+        accountId,
+        recordId: goneId,
+        dekSlot: 0,
+        keyVersion: 1,
+        expectedRecordVersion: 1,
+        recordType: 'taste_profile',
+        schemaVersion: 2,
+        payload: { gone: false },
+        slotToRecordType: slotMap
+      });
+    }, 'deleted remote record is not recreated');
+
+    for (let i = 0; i < 3; i++) {
+      await client.uploadRecordWithConflictMerge({
+        dek,
+        accountId,
+        recordId: webcrypto.randomUUID(),
+        dekSlot: 0,
+        keyVersion: 1,
+        expectedRecordVersion: 0,
+        recordType: 'taste_profile',
+        schemaVersion: 2,
+        payload: { i },
+        slotToRecordType: slotMap
+      });
+    }
+
+    const deks = {};
+    for (let s = 0; s <= 4; s++) {
+      try {
+        deks[s] = ring.getDek(s);
+      } catch (e) {
+        /* slot may be absent */
+      }
+    }
+    const decrypted = await client.downloadAndDecryptRecords({
+      deks,
+      slotToRecordType: slotMap
+    });
+    assert(decrypted.length >= 4, 'paginated download decrypts records');
+    assert(
+      decrypted.some((r) => r.record_type === 'taste_profile'),
+      'record_type recovered from envelope'
+    );
+  }
+
+  // -----------------------------------------------------------------------
+  // Client-side export + delete synced data
+  // -----------------------------------------------------------------------
+  {
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const unlockedExport = await unlockVault(vault);
+    const rec = await sc.generateRecoveryKey();
+    await client.enableAndRegister({
+      recoveryKey: rec.display,
+      vaultRecoveryKey: unlockedExport.recoveryDisplay,
+      passphrase: PASSPHRASE,
+      authSubject: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+    });
+
+    const beforeCalls = api.state.calls.length;
+    const bundle = await client.exportPlaintextBundle({
+      accountId: '11111111-1111-4111-8111-111111111111',
+      records: [
+        {
+          record_id: webcrypto.randomUUID(),
+          record_type: 'taste_profile',
+          schema_version: 2,
+          payload: { ok: true }
+        }
+      ]
+    });
+    assert(bundle.format === 'cannabissage-sync-export', 'export format');
+    assert(bundle.records.length === 1, 'export has records');
+    assert(api.state.calls.length === beforeCalls, 'export never hits network');
+
+    const del = await client.deleteSyncedData({ recoveryKey: rec.display });
+    assert(del.ok, 'delete synced data ok');
+    assert(
+      /not claim/i.test(del.note) || /are not claimed/i.test(del.note),
+      'delete note avoids PITR erase claim'
+    );
+    assert((await client._testOnly.loadBearer()) == null, 'delete clears bearer');
+    assert((await client._testOnly.loadMeta()) == null, 'delete clears meta');
+  }
+
+  // -----------------------------------------------------------------------
+  // Popup hygiene: password inputs + autocomplete off
+  // -----------------------------------------------------------------------
+  {
+    const chrome = makeChromeMock();
+    const { client, vault } = loadClient(chrome, async () => {
+      throw new Error('no network');
+    });
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+
+    const created = [];
+    const fakeDoc = {
+      body: {
+        appendChild(node) {
+          created.push(node);
+        }
+      },
+      getElementById() {
+        return null;
+      },
+      createElement(tag) {
+        const el = {
+          tagName: String(tag).toUpperCase(),
+          children: [],
+          style: {},
+          value: '',
+          textContent: '',
+          className: '',
+          id: '',
+          type: '',
+          attrs: {},
+          setAttribute(k, v) {
+            this.attrs[k] = v;
+            if (k === 'autocomplete') this.autocomplete = v;
+          },
+          appendChild(child) {
+            this.children.push(child);
+          },
+          addEventListener() {},
+          querySelectorAll(sel) {
+            const out = [];
+            const walk = (n) => {
+              if (!n) return;
+              if (
+                sel.includes('password') &&
+                (n.type === 'password' || n.attrs['data-csi-sensitive'] === '1')
+              ) {
+                out.push(n);
+              }
+              (n.children || []).forEach(walk);
+            };
+            walk(this);
+            return out;
+          }
+        };
+        created.push(el);
+        return el;
+      },
+      querySelector() {
+        return null;
+      }
+    };
+    assert(vault.mountPopupUi(fakeDoc) === true, 'vault UI mounts when enabled');
+    assert(client.mountPopupUi(fakeDoc) === true, 'client UI mounts when enabled');
+    const passwords = created.filter((el) => el.type === 'password');
+    assert(passwords.length >= 2, 'password inputs present');
+    assert(
+      passwords.every((el) => el.attrs.autocomplete === 'off'),
+      'password inputs autocomplete=off'
+    );
+  }
+
+
+  // -----------------------------------------------------------------------
+  // Runtime messages resolve vault keys; expiry and lock races drop bearer
+  // -----------------------------------------------------------------------
+  {
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const prepared = await vault.prepareSetup();
+    await vault.completeSetup({
+      passphrase: PASSPHRASE,
+      recoveryKeySavedConfirmed: true,
+      recoveryConfirm: prepared.recoveryDisplay
+    });
+    const recovery = await sc.generateRecoveryKey();
+    const reg = await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: prepared.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    assert(reg.authSubject.length === 32, 'derived auth subject length');
+    const again = await sc.deriveAuthSubject(await sc.decodeRecoveryKey(recovery.display));
+    assert(again === reg.authSubject, 'auth subject recoverable from recovery key');
+
+    const meta = vault._testOnly.getMeta();
+    await client.uploadKeyWraps(meta.umk_wraps);
+    await client.uploadDekWraps(meta.dek_wraps);
+    const recordId = webcrypto.randomUUID();
+    const sender = { id: RUNTIME_ID };
+    const uploaded = await client.handleRuntimeMessage(
+      {
+        type: 'CSI_SYNC_CLIENT',
+        op: 'uploadRecord',
+        payload: {
+          recordId,
+          dekSlot: 0,
+          recordType: 'taste_profile',
+          schemaVersion: 2,
+          payload: { goals: ['runtime'] }
+        }
+      },
+      sender
+    );
+    assert(uploaded && uploaded.ok, 'runtime upload resolves vault DEK');
+
+    const downloaded = await client.handleRuntimeMessage(
+      { type: 'CSI_SYNC_CLIENT', op: 'downloadAndDecryptRecords', payload: {} },
+      sender
+    );
+    assert(downloaded && downloaded.ok && downloaded.records.length >= 1, 'runtime decrypt uses vault DEKs');
+
+    const bearer = await client._testOnly.loadBearer();
+    bearer.expires_at = new Date(Date.now() - 1000).toISOString();
+    chrome.storage.session._store[client.BEARER_SESSION_KEY] = bearer;
+    const expired = await client.status();
+    assert(expired.loggedIn === false, 'expired bearer reports logged out');
+  }
+
+  {
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    let release;
+    let holdLogin = false;
+    let entered;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    const loginHeld = new Promise((resolve) => {
+      entered = resolve;
+    });
+    const { client, vault, crypto: sc } = loadClient(chrome, async (url, init) => {
+      if (holdLogin && String(url).includes('/api/sync/auth/login')) {
+        entered();
+        await gate;
+      }
+      return api.fetchFn(url, init);
+    });
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const unlockedRace = await unlockVault(vault);
+    const recovery = await sc.generateRecoveryKey();
+    await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: unlockedRace.recoveryDisplay,
+      passphrase: PASSPHRASE,
+      authSubject: 'dddddddddddddddddddddddddddddddd'
+    });
+    await client.logout();
+    holdLogin = true;
+    const pending = client.login({
+      authSubject: 'dddddddddddddddddddddddddddddddd',
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: unlockedRace.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    await loginHeld;
+    await vault.lock();
+    release();
+    await assertRejects(() => pending, 'login finishing after lock is rejected');
+    assert((await client._testOnly.loadBearer()) == null, 'lock race stores no bearer');
+  }
+
+  // -----------------------------------------------------------------------
+  // Fresh device can log in and restore wraps with recovery + passphrase
+  // -----------------------------------------------------------------------
+  {
+    const api = makeMockApi();
+    const chromeA = makeChromeMock();
+    const a = loadClient(chromeA, api.fetchFn);
+    a.client._testOnly.setEnabled(true);
+    a.vault._testOnly.setEnabled(true);
+    const unlocked = await unlockVault(a.vault);
+    const recovery = await a.crypto.generateRecoveryKey();
+    const reg = await a.client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: unlocked.recoveryDisplay,
+      passphrase: PASSPHRASE,
+      authSubject: 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'
+    });
+    const meta = a.vault._testOnly.getMeta();
+    await a.client.uploadKeyWraps(meta.umk_wraps);
+    await a.client.uploadDekWraps(meta.dek_wraps);
+
+    const chromeB = makeChromeMock();
+    const b = loadClient(chromeB, api.fetchFn);
+    b.client._testOnly.setEnabled(true);
+    b.vault._testOnly.setEnabled(true);
+    const restored = await b.client.login({
+      authSubject: reg.authSubject,
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: unlocked.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    assert(restored.accountId === reg.accountId, 'fresh device login restores account');
+    const st = await b.vault.status();
+    assert(st.configured && st.unlocked, 'fresh device vault restored and unlocked');
+  }
+
+  // -----------------------------------------------------------------------
+  // Field add/remove merges, rotation passphrase check, rollback, lost rotate
+  // -----------------------------------------------------------------------
+  {
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const prepared = await vault.prepareSetup();
+    await vault.completeSetup({
+      passphrase: PASSPHRASE,
+      recoveryKeySavedConfirmed: true,
+      recoveryConfirm: prepared.recoveryDisplay
+    });
+    const recovery = await sc.generateRecoveryKey();
+    const reg = await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: prepared.recoveryDisplay,
+      passphrase: PASSPHRASE,
+      authSubject: 'ffffffffffffffffffffffffffffffff'
+    });
+    const meta = vault._testOnly.getMeta();
+    await client.uploadKeyWraps(meta.umk_wraps);
+    await client.uploadDekWraps(meta.dek_wraps);
+    const slotMap = meta.slot_to_record_type;
+    const dek = vault._testOnly.getRing().getDek(0);
+    const accountId = reg.accountId;
+
+    const addId = webcrypto.randomUUID();
+    await client.uploadRecordWithConflictMerge({
+      dek,
+      accountId,
+      recordId: addId,
+      dekSlot: 0,
+      keyVersion: 1,
+      expectedRecordVersion: 0,
+      recordType: 'taste_profile',
+      schemaVersion: 2,
+      payload: { goals: ['relax'], note: 'base' },
+      slotToRecordType: slotMap
+    });
+    const addRow = api.state.records.get(accountId).get(addId);
+    const remoteAdd = await sc.encryptRecord({
+      dek,
+      accountId,
+      recordId: addId,
+      dekSlot: 0,
+      keyVersion: 1,
+      recordVersion: 2,
+      recordType: 'taste_profile',
+      schemaVersion: 2,
+      payload: { goals: ['relax'], note: 'remote' }
+    });
+    addRow.record_version = 2;
+    addRow.nonce = b64url(remoteAdd.nonce);
+    addRow.ciphertext = b64url(remoteAdd.ciphertext);
+    const addMerge = await client.uploadRecordWithConflictMerge({
+      dek,
+      accountId,
+      recordId: addId,
+      dekSlot: 0,
+      keyVersion: 1,
+      expectedRecordVersion: 1,
+      recordType: 'taste_profile',
+      schemaVersion: 2,
+      payload: { goals: ['relax'], note: 'base', extra: 'local' },
+      slotToRecordType: slotMap
+    });
+    assert(addMerge.ok && addMerge.payload.extra === 'local' && addMerge.payload.note === 'remote', 'added field merges with remote edit');
+
+    const newRecovery = await sc.generateRecoveryKey();
+    await assertRejects(async () => {
+      await client.rotateAuthProof({
+        currentRecoveryKey: recovery.display,
+        vaultRecoveryKey: prepared.recoveryDisplay,
+        newRecoveryKey: recovery.display,
+        passphrase: PASSPHRASE
+      });
+    }, 'rotation rejects an unchanged recovery key');
+    await assertRejects(async () => {
+      await client.rotateAuthProof({
+        currentRecoveryKey: recovery.display,
+        vaultRecoveryKey: prepared.recoveryDisplay,
+        newRecoveryKey: newRecovery.display,
+        passphrase: 'wrong horse battery staple!!'
+      });
+    }, 'rotation rejects an unverified passphrase');
+    const mistypedAuth = await sc.generateRecoveryKey();
+    await assertRejects(async () => {
+      await client.rotateAuthProof({
+        currentRecoveryKey: mistypedAuth.display,
+        vaultRecoveryKey: prepared.recoveryDisplay,
+        newRecoveryKey: newRecovery.display,
+        passphrase: PASSPHRASE
+      });
+    }, 'rotation rejects a mistyped current auth key before staging');
+    assert(!(await vault.hasPendingRotation()), 'mistyped auth key stages no rotation');
+    const still = await vault.unlockWithPassphrase(PASSPHRASE);
+    assert(still.unlocked, 'wrong rotation passphrase leaves the vault passphrase unchanged');
+
+    const otherChrome = makeChromeMock();
+    const other = loadClient(otherChrome, api.fetchFn);
+    other.client._testOnly.setEnabled(true);
+    other.vault._testOnly.setEnabled(true);
+    const otherPrepared = await other.vault.prepareSetup();
+    await other.vault.completeSetup({
+      passphrase: PASSPHRASE,
+      recoveryKeySavedConfirmed: true,
+      recoveryConfirm: otherPrepared.recoveryDisplay
+    });
+    const otherRecovery = await sc.generateRecoveryKey();
+    const otherReg = await other.client.enableAndRegister({
+      recoveryKey: otherRecovery.display,
+      vaultRecoveryKey: otherPrepared.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    assert(otherReg.accountId !== reg.accountId, 'foreign recovery key belongs to another account');
+    const metaBeforeForeign = await client._testOnly.loadMeta();
+    await assertRejects(async () => {
+      await client.rotateAuthProof({
+        currentRecoveryKey: recovery.display,
+        vaultRecoveryKey: prepared.recoveryDisplay,
+        newRecoveryKey: otherRecovery.display,
+        passphrase: PASSPHRASE
+      });
+    }, 'rotation rejects a recovery key owned by another account');
+    assert(!(await vault.hasPendingRotation()), 'foreign recovery key stages no local commit');
+    const metaAfterForeign = await client._testOnly.loadMeta();
+    assert(
+      metaAfterForeign.auth_subject === metaBeforeForeign.auth_subject,
+      'foreign recovery key leaves auth subject unchanged'
+    );
+    assert(
+      metaAfterForeign.account_id === reg.accountId,
+      'foreign recovery key leaves account id unchanged'
+    );
+
+    const recordId = webcrypto.randomUUID();
+    await client.uploadRecordWithConflictMerge({
+      dek,
+      accountId,
+      recordId,
+      dekSlot: 0,
+      keyVersion: 1,
+      expectedRecordVersion: 0,
+      recordType: 'taste_profile',
+      schemaVersion: 2,
+      payload: { goals: ['keep'] },
+      slotToRecordType: slotMap
+    });
+
+    const realFetch = api.fetchFn;
+    let failRotate = true;
+    client._testOnly.setFetch(async (url, init) => {
+      const path = new URL(url).pathname;
+      if (failRotate && path === '/api/sync/auth/rotate') {
+        return {
+          ok: false,
+          status: 500,
+          async text() {
+            return JSON.stringify({ error: 'server' });
+          }
+        };
+      }
+      return realFetch(url, init);
+    });
+    await assertRejects(async () => {
+      await client.rotateAuthProof({
+        currentRecoveryKey: recovery.display,
+        vaultRecoveryKey: prepared.recoveryDisplay,
+        newRecoveryKey: newRecovery.display,
+        passphrase: PASSPHRASE
+      });
+    }, 'failed rotation throws');
+    failRotate = false;
+    const wrapsAfterFail = await client.downloadKeyWraps();
+    const localVersion = vault._testOnly.getMeta().umk_key_version;
+    assert(
+      wrapsAfterFail.every((w) => w.key_version <= localVersion),
+      'failed rotation deletes the uncommitted wraps'
+    );
+    const decryptedAfterFail = await client.downloadAndDecryptRecords();
+    assert(
+      decryptedAfterFail.some((r) => r.record_id === recordId && r.payload.goals[0] === 'keep'),
+      'failed rotation leaves records decryptable'
+    );
+    const synced = await client.syncLocalWraps();
+    assert(synced.ok, 'sync is not blocked after a failed rotation');
+
+    let dropRotate = true;
+    client._testOnly.setFetch(async (url, init) => {
+      const path = new URL(url).pathname;
+      const res = await realFetch(url, init);
+      if (dropRotate && path === '/api/sync/auth/rotate' && res.ok) {
+        dropRotate = false;
+        throw new Error('rotate response lost');
+      }
+      return res;
+    });
+    const rotated = await client.rotateAuthProof({
+      currentRecoveryKey: recovery.display,
+      vaultRecoveryKey: prepared.recoveryDisplay,
+      newRecoveryKey: newRecovery.display,
+      passphrase: PASSPHRASE
+    });
+    assert(rotated.ok, 'lost rotate response still commits when the server accepted it');
+    const after = await client.downloadAndDecryptRecords();
+    assert(
+      after.some((r) => r.record_id === recordId && r.payload.goals[0] === 'keep'),
+      'committed rotation keeps records decryptable'
+    );
+    await vault.lock();
+    const unlockedNew = await vault.unlockWithRecovery(newRecovery.display);
+    assert(unlockedNew.unlocked, 'vault still unlocks after committed rotation');
+
+    const chromeFresh = makeChromeMock();
+    const fresh = loadClient(chromeFresh, api.fetchFn);
+    fresh.client._testOnly.setEnabled(true);
+    fresh.vault._testOnly.setEnabled(true);
+    const freshLogin = await fresh.client.login({
+      recoveryKey: newRecovery.display,
+      vaultRecoveryKey: newRecovery.display,
+      passphrase: PASSPHRASE
+    });
+    assert(freshLogin.accountId === reg.accountId, 'replacement recovery key restores the account');
+
+    const staleSubject = await sc.deriveAuthSubject(
+      await sc.decodeRecoveryKey(recovery.display)
+    );
+    const chromeStale = makeChromeMock();
+    chromeStale.storage.local._store.csi_sync_client_meta = {
+      account_id: reg.accountId,
+      auth_subject: staleSubject,
+      enabled_at: Date.now()
+    };
+    const stale = loadClient(chromeStale, api.fetchFn);
+    stale.client._testOnly.setEnabled(true);
+    stale.vault._testOnly.setEnabled(true);
+    const staleLogin = await stale.client.login({
+      recoveryKey: newRecovery.display,
+      vaultRecoveryKey: newRecovery.display,
+      passphrase: PASSPHRASE
+    });
+    assert(staleLogin.accountId === reg.accountId, 'login retries the derived subject after a stale subject');
+    chromeStale.storage.local._store.csi_sync_client_meta.auth_subject = staleSubject;
+    const staleDelete = await stale.client.deleteSyncedData({ recoveryKey: newRecovery.display });
+    assert(staleDelete.ok, 'delete retries the derived subject after a stale subject');
+  }
+
+  // -----------------------------------------------------------------------
+  // Profile metadata merge, deletion propagation, and read-only download bases
+  // -----------------------------------------------------------------------
+  {
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const prepared = await vault.prepareSetup();
+    await vault.completeSetup({
+      passphrase: PASSPHRASE,
+      recoveryKeySavedConfirmed: true,
+      recoveryConfirm: prepared.recoveryDisplay
+    });
+    const recovery = await sc.generateRecoveryKey();
+    const reg = await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: prepared.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'base',
+      updatedAt: 1,
+      rev: 1
+    };
+    const synced = await client.syncNow();
+    assert(synced.ok, 'initial profile sync uploads');
+    const remoteAfterUpload = await client.downloadRecords();
+    assert(remoteAfterUpload.length === 1, 'first sync creates one profile record');
+    const recordId = remoteAfterUpload[0].record_id;
+
+    delete chrome.storage.local._store.csi_taste_profile;
+    await client.forgetRecordType('taste_profile');
+    const basesAfterDelete = chrome.storage.local._store.csi_sync_client_bases;
+    const baseDump = JSON.stringify(basesAfterDelete || {});
+    assert(baseDump.indexOf('calm') === -1, 'deleted profile is cleared from merge bases');
+    await client.syncNow();
+    const remoteAfterDelete = await client.downloadRecords();
+    assert(
+      !remoteAfterDelete.some((row) => row.record_id === recordId),
+      'sync deletes the remote profile after a local delete'
+    );
+    assert(
+      chrome.storage.local._store.csi_taste_profile == null,
+      'sync does not restore a profile the user deleted'
+    );
+    const tombstonesAfterDelete = chrome.storage.local._store.csi_sync_client_tombstones || {};
+    assert(
+      !Object.prototype.hasOwnProperty.call(tombstonesAfterDelete, recordId),
+      'sync clears a tombstone after the remote delete finishes'
+    );
+
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'base',
+      updatedAt: 2,
+      rev: 2
+    };
+    await client.syncNow();
+    const uploaded = (await client.downloadAndDecryptRecords()).find(
+      (row) => row.record_type === 'taste_profile'
+    );
+    assert(uploaded && uploaded.payload.goals[0] === 'calm', 'profile uploads again after delete');
+
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['local-edit'],
+      note: 'base',
+      updatedAt: 3,
+      rev: 3
+    };
+    const keys = await vault.getUnlockedSyncKeys();
+    const remoteEdit = await sc.encryptRecord({
+      dek: keys.deks[0],
+      accountId: reg.accountId,
+      recordId: uploaded.record_id,
+      dekSlot: 0,
+      keyVersion: keys.dekKeyVersion,
+      recordVersion: uploaded.record_version + 1,
+      recordType: 'taste_profile',
+      schemaVersion: uploaded.schema_version || 1,
+      payload: { goals: ['calm'], note: 'remote-edit', updatedAt: 4, rev: 4 }
+    });
+    const bearer = await client._testOnly.loadBearer();
+    const put = await api.fetchFn('https://cannabissage.app/api/sync/records', {
+      method: 'PUT',
+      headers: {
+        Authorization: 'Bearer ' + bearer.token,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        record_id: remoteEdit.record_id,
+        dek_slot: remoteEdit.dek_slot,
+        key_version: remoteEdit.key_version,
+        format_version: remoteEdit.format_version,
+        record_version: remoteEdit.record_version,
+        expected_record_version: uploaded.record_version,
+        nonce: b64url(remoteEdit.nonce),
+        ciphertext: b64url(remoteEdit.ciphertext)
+      })
+    });
+    assert(put.ok, 'remote profile edit stored');
+    await client.syncNow();
+    const mergedProfile = chrome.storage.local._store.csi_taste_profile;
+    assert(mergedProfile.goals[0] === 'local-edit', 'sync keeps the local profile edit');
+    assert(mergedProfile.note === 'remote-edit', 'sync keeps the remote profile edit');
+    assert(mergedProfile.updatedAt === 4 && mergedProfile.rev === 5, 'sync advances the merged profile revision');
+
+    const beforeDownload = {
+      goals: ['local-edit'],
+      note: 'remote-edit',
+      updatedAt: 4,
+      rev: 4
+    };
+    chrome.storage.local._store.csi_taste_profile = beforeDownload;
+    const later = (await client.downloadAndDecryptRecords()).find(
+      (row) => row.record_type === 'taste_profile'
+    );
+    const remoteAgain = await sc.encryptRecord({
+      dek: keys.deks[0],
+      accountId: reg.accountId,
+      recordId: later.record_id,
+      dekSlot: 0,
+      keyVersion: keys.dekKeyVersion,
+      recordVersion: later.record_version + 1,
+      recordType: 'taste_profile',
+      schemaVersion: later.schema_version || 1,
+      payload: { goals: ['local-edit'], note: 'remote-again', updatedAt: 6, rev: 6 }
+    });
+    const putAgain = await api.fetchFn('https://cannabissage.app/api/sync/records', {
+      method: 'PUT',
+      headers: {
+        Authorization: 'Bearer ' + bearer.token,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        record_id: remoteAgain.record_id,
+        dek_slot: remoteAgain.dek_slot,
+        key_version: remoteAgain.key_version,
+        format_version: remoteAgain.format_version,
+        record_version: remoteAgain.record_version,
+        expected_record_version: later.record_version,
+        nonce: b64url(remoteAgain.nonce),
+        ciphertext: b64url(remoteAgain.ciphertext)
+      })
+    });
+    assert(putAgain.ok, 'second remote profile edit stored');
+    await client.downloadAndDecryptRecords();
+    assert(
+      chrome.storage.local._store.csi_taste_profile.note === 'remote-edit',
+      'read-only download leaves the local profile unchanged'
+    );
+    await client.syncNow();
+    assert(
+      chrome.storage.local._store.csi_taste_profile.note === 'remote-again',
+      'read-only download does not turn a stale local profile into an overwrite'
+    );
+
+    const versionsBeforePeek = JSON.stringify(chrome.storage.local._store.csi_sync_client_versions || {});
+    delete chrome.storage.local._store.csi_taste_profile;
+    await client.downloadAndDecryptRecords();
+    assert(
+      JSON.stringify(chrome.storage.local._store.csi_sync_client_versions || {}) === versionsBeforePeek,
+      'read-only download does not record a version for a profile it did not apply'
+    );
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['fresh'],
+      note: 'recreated',
+      updatedAt: 7,
+      rev: 7
+    };
+    await client.forgetRecordType('taste_profile');
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['fresh'],
+      note: 'recreated',
+      updatedAt: 8,
+      rev: 8
+    };
+    const recreated = await client.syncNow();
+    assert(recreated.ok, 'recreated profile syncs after a local delete');
+    const remoteRecreated = (await client.downloadAndDecryptRecords()).find(
+      (row) => row.record_type === 'taste_profile'
+    );
+    assert(
+      remoteRecreated && remoteRecreated.payload.note === 'recreated',
+      'recreated profile replaces the remote copy instead of conflicting'
+    );
+
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['fresh'],
+      note: 'sync-start',
+      updatedAt: 11,
+      rev: 11
+    };
+    const realFetch = api.fetchFn;
+    let editedDuringUpload = false;
+    client._testOnly.setFetch(async (url, init) => {
+      const path = new URL(url).pathname;
+      if (
+        !editedDuringUpload &&
+        path === '/api/sync/records' &&
+        init &&
+        init.method === 'PUT'
+      ) {
+        editedDuringUpload = true;
+        chrome.storage.local._store.csi_taste_profile = {
+          goals: ['fresh'],
+          note: 'during-sync',
+          updatedAt: 12,
+          rev: 12
+        };
+      }
+      return realFetch(url, init);
+    });
+    const raced = await client.syncNow();
+    client._testOnly.setFetch(realFetch);
+    assert(raced.ok && editedDuringUpload, 'sync saw a profile edit during upload');
+    assert(
+      chrome.storage.local._store.csi_taste_profile.note === 'during-sync',
+      'sync keeps a profile edit saved during upload'
+    );
+
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['fresh'],
+      note: 'edited-after-sync',
+      updatedAt: 9,
+      rev: 9
+    };
+    const remoteBeforeEditDelete = (await client.downloadRecords()).find(
+      (row) => row.record_id === remoteRecreated.record_id
+    );
+    const deletedRemote = await api.fetchFn('https://cannabissage.app/api/sync/records', {
+      method: 'DELETE',
+      headers: {
+        Authorization: 'Bearer ' + bearer.token,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        record_id: remoteRecreated.record_id,
+        expected_record_version: remoteBeforeEditDelete.record_version
+      })
+    });
+    assert(deletedRemote.ok, 'remote profile deleted under a local edit');
+    await assertRejects(async () => {
+      await client.syncNow();
+    }, 'local edit conflicts with a remote deletion');
+    assert(
+      chrome.storage.local._store.csi_taste_profile.note === 'edited-after-sync',
+      'conflict keeps the edited local profile'
+    );
+
+    const basesNow = chrome.storage.local._store.csi_sync_client_bases || {};
+    const baseProfile = (basesNow[reg.accountId] || {})[remoteRecreated.record_id];
+    assert(baseProfile, 'deletion conflict leaves the synced profile base');
+    chrome.storage.local._store.csi_taste_profile = structuredClone(baseProfile);
+    await client.syncNow();
+    assert(
+      chrome.storage.local._store.csi_taste_profile == null,
+      'matching the base applies the remote deletion'
+    );
+    chrome.storage.local._store.csi_taste_profile = {
+      schemaVersion: 2,
+      goals: ['calm'],
+      updatedAt: 20,
+      rev: 20,
+      boughtBefore: {}
+    };
+    await client.syncNow();
+    const beforeLimit = (await client.downloadAndDecryptRecords()).find(
+      (row) => row.record_type === 'taste_profile'
+    );
+    const localBought = {};
+    const remoteBought = {};
+    for (let n = 0; n < 199; n++) {
+      const url = 'https://example.com/p/' + n;
+      localBought[url] = 'fine';
+      remoteBought[url] = 'fine';
+    }
+    localBought['https://example.com/p/local'] = 'rebuy';
+    remoteBought['https://example.com/p/remote'] = 'never';
+    chrome.storage.local._store.csi_taste_profile = {
+      schemaVersion: 2,
+      goals: ['calm'],
+      updatedAt: 21,
+      rev: 21,
+      boughtBefore: localBought
+    };
+    const limitKeys = await vault.getUnlockedSyncKeys();
+    const remoteLimit = await sc.encryptRecord({
+      dek: limitKeys.deks[0],
+      accountId: reg.accountId,
+      recordId: beforeLimit.record_id,
+      dekSlot: 0,
+      keyVersion: limitKeys.dekKeyVersion,
+      recordVersion: beforeLimit.record_version + 1,
+      recordType: 'taste_profile',
+      schemaVersion: 2,
+      payload: {
+        schemaVersion: 2,
+        goals: ['calm'],
+        updatedAt: 22,
+        rev: 22,
+        boughtBefore: remoteBought
+      }
+    });
+    const limitBearer = await client._testOnly.loadBearer();
+    const limitPut = await api.fetchFn('https://cannabissage.app/api/sync/records', {
+      method: 'PUT',
+      headers: {
+        Authorization: 'Bearer ' + limitBearer.token,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        record_id: remoteLimit.record_id,
+        dek_slot: remoteLimit.dek_slot,
+        key_version: remoteLimit.key_version,
+        format_version: remoteLimit.format_version,
+        record_version: remoteLimit.record_version,
+        expected_record_version: beforeLimit.record_version,
+        nonce: b64url(remoteLimit.nonce),
+        ciphertext: b64url(remoteLimit.ciphertext)
+      })
+    });
+    assert(limitPut.ok, 'remote profile with 200 bought-before entries stored');
+    await assertRejects(() => client.syncNow(), 'merged profile over the bought-before limit conflicts');
+    assert(
+      Object.keys(chrome.storage.local._store.csi_taste_profile.boughtBefore).length === 200,
+      'limit conflict keeps the local profile'
+    );
+
+    const merged = client._testOnly.mergePayloads(
+      { boughtBefore: { a: 'fine' }, rev: 1 },
+      { boughtBefore: { a: 'fine', b: 'rebuy' }, rev: 2 },
+      { boughtBefore: { a: 'never' }, rev: 3 }
+    );
+    assert(merged.payload.boughtBefore.b === 'rebuy', 'nested merge keeps a local bought-before add');
+    assert(merged.payload.boughtBefore.a === 'never', 'nested merge keeps a remote bought-before edit');
+
+    const protoPayload = JSON.parse('{"__proto__":{"polluted":true},"note":"kept"}');
+    const protoMerged = client._testOnly.mergePayloads(
+      { note: 'base' },
+      protoPayload,
+      { note: 'base' }
+    );
+    assert(
+      Object.prototype.hasOwnProperty.call(protoMerged.payload, '__proto__'),
+      'merge stores an own __proto__ field'
+    );
+    assert(protoMerged.payload.note === 'kept', 'merge keeps fields beside __proto__');
+    assert({}.polluted !== true, 'merge does not change Object.prototype');
+
+    const nestedProtoLocal = JSON.parse('{"prefs":{"a":1,"__proto__":{"flag":true}}}');
+    const nestedProtoMerged = client._testOnly.mergePayloads(
+      { prefs: { a: 1 } },
+      nestedProtoLocal,
+      { prefs: { a: 2 } }
+    );
+    assert(
+      Object.prototype.hasOwnProperty.call(nestedProtoMerged.payload.prefs, '__proto__'),
+      'nested merge stores an own __proto__ field'
+    );
+    assert(nestedProtoMerged.payload.prefs.a === 2, 'nested merge keeps a remote sibling edit');
+    assert(
+      nestedProtoMerged.payload.prefs.__proto__.flag === true,
+      'nested merge keeps a local __proto__ add'
+    );
+    assert({}.flag !== true, 'nested merge does not change Object.prototype');
+
+    const liveBearer = await client._testOnly.loadBearer();
+    assert(liveBearer && liveBearer.token, 'bearer present before server revoke');
+    api.state.sessions.delete(liveBearer.token);
+    await assertRejects(() => client.syncNow(), 'revoked bearer fails sync');
+    assert((await client._testOnly.loadBearer()) == null, 'revoked bearer is cleared');
+    const st = await client.status();
+    assert(st.loggedIn === false, 'revoked bearer reports logged out');
+  }
+
+  console.log(`smoke-sync-client: OK (${checks} checks)`);
+}
+
+main().catch((err) => {
+  console.error('smoke-sync-client FAILED:', err && err.stack ? err.stack : err);
+  process.exit(1);
+});

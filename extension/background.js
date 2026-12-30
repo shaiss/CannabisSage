@@ -24,7 +24,8 @@ importScripts(
   'lib/csi-digest.js',
   'lib/csi-storage.js',
   'lib/csi-sync-crypto.js',
-  'lib/csi-sync-vault.js'
+  'lib/csi-sync-vault.js',
+  'lib/csi-sync-client.js'
 );
 
 /**
@@ -612,6 +613,33 @@ chrome.runtime.onMessage.addListener(
     return true;
   }
 
+  if (message.type === 'CSI_SYNCED_STORE') {
+    if (!sender || sender.id !== chrome.runtime.id) {
+      sendResponse({ ok: false, error: 'Blocked: unauthorized sender.' });
+      return false;
+    }
+    (async () => {
+      try {
+        const payload = message.payload || {};
+        if (message.op === 'saveTaste') await self.CSI.storage.saveTasteMap(payload.map);
+        else if (message.op === 'saveFilters') await self.CSI.storage.saveFilters(payload.filters);
+        else if (message.op === 'saveCompare') await self.CSI.storage.saveCompare(payload.list);
+        else if (message.op === 'clearCompare') await self.CSI.storage.clearCompare();
+        else {
+          sendResponse({ ok: false, error: 'unknown store op' });
+          return;
+        }
+        sendResponse({ ok: true });
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: err && err.message ? err.message : 'store update failed'
+        });
+      }
+    })();
+    return true;
+  }
+
   if (message.type === 'CSI_TASTE_PROFILE') {
     if (!sender || sender.id !== chrome.runtime.id) {
       sendResponse({ ok: false, error: 'Blocked: unauthorized sender.' });
@@ -670,6 +698,72 @@ chrome.runtime.onMessage.addListener(
           return;
         }
         const result = await self.CSI.syncVault.handleRuntimeMessage(message, sender);
+        // Any locked vault state drops the sync bearer, including idle expiry
+        // and failed session restore discovered by status/unlock paths.
+        const vaultLocked =
+          (result && result.status && result.status.unlocked === false) ||
+          (result && result.ok === false && result.error === 'locked') ||
+          (message.op === 'lock' && result && result.ok);
+        if (vaultLocked && self.CSI?.syncClient?.clearSessionBearer) {
+          try {
+            await self.CSI.syncClient.clearSessionBearer();
+          } catch (e) {
+            try {
+              await chrome.storage.session.remove('csi_sync_client_bearer');
+            } catch (clearErr) {
+              /* session storage may be unavailable */
+            }
+            let left = null;
+            let bearerReadOk = false;
+            try {
+              left = await chrome.storage.session.get('csi_sync_client_bearer');
+              bearerReadOk = !!left;
+            } catch (readErr) {
+              bearerReadOk = false;
+            }
+            // A failed read does not prove the bearer is gone. Keep the
+            // locked vault status, and do not report lock success.
+            if (
+              !bearerReadOk ||
+              (left.csi_sync_client_bearer && left.csi_sync_client_bearer.token)
+            ) {
+              sendResponse({
+                ok: false,
+                error: 'session_unavailable',
+                status: result && result.status ? result.status : undefined
+              });
+              return;
+            }
+            // Vault lock already succeeded. Report that locked state so the
+            // popup does not claim the lock itself failed.
+            if (result && result.ok && result.status && result.status.unlocked === false) {
+              sendResponse(result);
+              return;
+            }
+            sendResponse({
+              ok: false,
+              error: 'error',
+              status: result && result.status ? result.status : undefined
+            });
+            return;
+          }
+        }
+        sendResponse(result || { ok: false, error: 'error' });
+      } catch (err) {
+        sendResponse({ ok: false, error: 'error' });
+      }
+    })();
+    return true;
+  }
+
+  if (message.type === 'CSI_SYNC_CLIENT') {
+    (async () => {
+      try {
+        if (!self.CSI?.syncClient?.handleRuntimeMessage) {
+          sendResponse({ ok: false, error: 'disabled' });
+          return;
+        }
+        const result = await self.CSI.syncClient.handleRuntimeMessage(message, sender);
         sendResponse(result || { ok: false, error: 'error' });
       } catch (err) {
         sendResponse({ ok: false, error: 'error' });

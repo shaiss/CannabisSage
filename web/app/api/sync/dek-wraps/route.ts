@@ -1,6 +1,10 @@
 import { NextRequest } from 'next/server';
 import {
   SyncAuthErrors,
+  clientIp,
+  getCrudGlobalRateLimiter,
+  getCrudIpRateLimiter,
+  getCrudSubjectRateLimiter,
   isSyncApiEnabled,
   noStoreJson,
   readJsonBody,
@@ -11,15 +15,36 @@ import {
   MAX_SYNC_DATA_BODY_BYTES,
   MIN_WRAPPED_BYTES,
   NONCE_BYTES,
+  conflictResponse,
   encodeDekWrap,
   getSyncDataStore,
   parseByteField,
   parseDekSlot,
   parseKdfParams,
+  parseDekListCursor,
+  parseListLimit,
   parsePgInt
 } from '@/lib/sync-data';
 
 export const dynamic = 'force-dynamic';
+
+function ipRateLimited(req: NextRequest, action: string): Response | null {
+  const ip = clientIp(req);
+  if (!getCrudIpRateLimiter().check(`${action}:ip:${ip}`)) {
+    return noStoreJson(SyncAuthErrors.tooMany, 429);
+  }
+  return null;
+}
+
+function accountRateLimited(accountId: string, action: string): Response | null {
+  if (!getCrudSubjectRateLimiter().check(`${action}:account:${accountId}`)) {
+    return noStoreJson(SyncAuthErrors.tooMany, 429);
+  }
+  if (!getCrudGlobalRateLimiter().check(`${action}:global`)) {
+    return noStoreJson(SyncAuthErrors.tooMany, 429);
+  }
+  return null;
+}
 
 export async function GET(req: NextRequest) {
   if (!isSyncApiEnabled()) {
@@ -27,12 +52,30 @@ export async function GET(req: NextRequest) {
   }
 
   try {
+    const ipLimited = ipRateLimited(req, 'dek-wraps');
+    if (ipLimited) return ipLimited;
+
     const auth = await requireActiveSession(req);
     if (!auth.ok) return auth.response;
 
+    const limited = accountRateLimited(auth.session.accountId, 'dek-wraps');
+    if (limited) return limited;
+
+    const limit = parseListLimit(req.nextUrl.searchParams.get('limit'));
+    const parsedCursor = parseDekListCursor(req.nextUrl.searchParams.get('cursor'));
+    if (!parsedCursor.ok) {
+      return noStoreJson(SyncAuthErrors.badRequest, 400);
+    }
+
     const store = getSyncDataStore();
-    const wraps = await store.listDekWraps(auth.session.accountId);
-    return noStoreJson({ wraps: wraps.map(encodeDekWrap) });
+    const page = await store.listDekWraps(auth.session.accountId, {
+      limit,
+      cursor: parsedCursor.cursor
+    });
+    return noStoreJson({
+      wraps: page.items.map(encodeDekWrap),
+      next_cursor: page.nextCursor
+    });
   } catch {
     return noStoreJson(SyncAuthErrors.server, 500);
   }
@@ -44,8 +87,14 @@ export async function PUT(req: NextRequest) {
   }
 
   try {
+    const ipLimited = ipRateLimited(req, 'dek-wraps');
+    if (ipLimited) return ipLimited;
+
     const auth = await requireActiveSession(req);
     if (!auth.ok) return auth.response;
+
+    const limited = accountRateLimited(auth.session.accountId, 'dek-wraps');
+    if (limited) return limited;
 
     const body = await readJsonBody(req, MAX_SYNC_DATA_BODY_BYTES);
     if (!body.ok) return body.response;
@@ -54,7 +103,7 @@ export async function PUT(req: NextRequest) {
     const umkKeyVersion = parsePgInt(body.value.umk_key_version);
     const dekKeyVersion = parsePgInt(body.value.dek_key_version);
     const formatVersion = parsePgInt(body.value.format_version);
-    const kdfParams = parseKdfParams(body.value.kdf_params);
+    const kdfParams = parseKdfParams(body.value.kdf_params, 'dek');
     const nonce = parseByteField(body.value.nonce, NONCE_BYTES);
     const wrappedDek = parseByteField(body.value.wrapped_dek);
 
@@ -72,7 +121,7 @@ export async function PUT(req: NextRequest) {
     }
 
     const store = getSyncDataStore();
-    const row = await store.putDekWrap(auth.session.accountId, {
+    const result = await store.putDekWrap(auth.session.accountId, {
       accountId: auth.session.accountId,
       dekSlot,
       umkKeyVersion,
@@ -82,7 +131,8 @@ export async function PUT(req: NextRequest) {
       nonce,
       wrappedDek
     });
-    return noStoreJson({ wrap: encodeDekWrap(row) });
+    if (!result.ok) return conflictResponse();
+    return noStoreJson({ wrap: encodeDekWrap(result.row) });
   } catch {
     return noStoreJson(SyncAuthErrors.server, 500);
   }
@@ -94,8 +144,14 @@ export async function DELETE(req: NextRequest) {
   }
 
   try {
+    const ipLimited = ipRateLimited(req, 'dek-wraps');
+    if (ipLimited) return ipLimited;
+
     const auth = await requireActiveSession(req);
     if (!auth.ok) return auth.response;
+
+    const limited = accountRateLimited(auth.session.accountId, 'dek-wraps');
+    if (limited) return limited;
 
     const body = await readJsonBody(req, MAX_SYNC_DATA_BODY_BYTES);
     if (!body.ok) return body.response;

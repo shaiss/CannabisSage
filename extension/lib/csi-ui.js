@@ -1191,10 +1191,25 @@
         document.body.appendChild(trayBtn);
         trayBtn.querySelector('.csi-tray-compare').addEventListener('click', () => showSidebar());
         trayBtn.querySelector('.csi-tray-clear').addEventListener('click', async () => {
-          state.setSelection([]);
-          await state.persist();
+          const saved = state.clearSelection
+            ? await state.clearSelection()
+            : await (async () => {
+                state.setSelection([]);
+                return state.persist();
+              })();
+          if (saved === false) {
+            updateTrayButton();
+            alert('Could not clear compare selection');
+            return;
+          }
           updateTrayButton();
+          const selected = new Set(
+            (state.getSelection() || []).map((item) => item && item.url).filter(Boolean)
+          );
           document.querySelectorAll('.cannabis-sage-select-btn.is-selected').forEach((btn) => {
+            const card = btn.closest('[data-csi-url]');
+            const url = card && card.dataset ? card.dataset.csiUrl : '';
+            if (url && selected.has(url)) return;
             btn.classList.remove('is-selected');
             btn.textContent = 'Compare Select';
           });

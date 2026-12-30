@@ -272,7 +272,8 @@ function makeMemoryStore() {
       keepSessionId,
       expectedVerifierHash,
       verifierSalt,
-      verifierHash
+      verifierHash,
+      newAuthSubject
     }) {
       // Single logical transaction, conditional on the checked verifier
       // and an active keep session.
@@ -299,8 +300,21 @@ function makeMemoryStore() {
       ) {
         return false;
       }
+      if (
+        typeof newAuthSubject === 'string' &&
+        newAuthSubject &&
+        newAuthSubject !== found &&
+        verifiers.has(newAuthSubject)
+      ) {
+        return false;
+      }
       row.verifierSalt = Buffer.from(verifierSalt);
       row.verifierHash = Buffer.from(verifierHash);
+      if (typeof newAuthSubject === 'string' && newAuthSubject && newAuthSubject !== found) {
+        verifiers.delete(found);
+        row.authSubject = newAuthSubject;
+        verifiers.set(newAuthSubject, row);
+      }
       for (const sess of sessions.values()) {
         if (
           sess.accountId === accountId &&
@@ -901,19 +915,42 @@ await withEnv(
       );
       eq(newLogin.status, 200, 'new auth_proof accepted after rotate');
 
-      const stale = await rotate.POST(
+      const movedSubject = subjectHex();
+      const movedProof = proofBytes();
+      const moved = await rotate.POST(
         jsonReq(
           {
             auth_subject: rotSubject,
-            auth_proof: b64url(oldProof),
-            new_auth_proof: b64url(proofBytes())
+            auth_proof: b64url(newProof),
+            new_auth_proof: b64url(movedProof),
+            new_auth_subject: movedSubject
           },
           { authorization: `Bearer ${newLogin.body.token}` }
         )
       );
+      eq(moved.status, 200, 'rotate can replace auth_subject');
+      const oldSubjectLogin = await login.POST(
+        jsonReq({ auth_subject: rotSubject, auth_proof: b64url(movedProof) })
+      );
+      eq(oldSubjectLogin.status, 401, 'previous auth_subject rejected after subject rotation');
+      const movedLogin = await login.POST(
+        jsonReq({ auth_subject: movedSubject, auth_proof: b64url(movedProof) })
+      );
+      eq(movedLogin.status, 200, 'replacement auth_subject accepted after rotation');
+
+      const stale = await rotate.POST(
+        jsonReq(
+          {
+            auth_subject: movedSubject,
+            auth_proof: b64url(newProof),
+            new_auth_proof: b64url(proofBytes())
+          },
+          { authorization: `Bearer ${movedLogin.body.token}` }
+        )
+      );
       eq(stale.status, 401, 'stale rotate after completed rotation -> 401');
       const stillNew = await login.POST(
-        jsonReq({ auth_subject: rotSubject, auth_proof: b64url(newProof) })
+        jsonReq({ auth_subject: movedSubject, auth_proof: b64url(movedProof) })
       );
       eq(stillNew.status, 200, 'completed rotation proof remains valid');
     }

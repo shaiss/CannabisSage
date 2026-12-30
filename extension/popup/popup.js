@@ -601,6 +601,13 @@
       showStatus(deleted.error || 'Delete failed');
       return;
     }
+    if (CSI.syncClient && typeof CSI.syncClient.forgetRecordType === 'function' && CSI.syncClient.isEnabled()) {
+      try {
+        await CSI.syncClient.forgetRecordType('taste_profile');
+      } catch (e) {
+        /* profile delete already succeeded; merge-base cleanup is best-effort */
+      }
+    }
     document.getElementById('profile-export-out').hidden = true;
     hideImportPreview();
     await loadProfileUi();
@@ -816,13 +823,21 @@
 
   document.getElementById('add-pref').addEventListener('click', () => addPrefRow());
   document.getElementById('save').addEventListener('click', async () => {
-    await chrome.storage.local.set({ csi_taste_map: readForm() });
-    showStatus('Saved');
+    try {
+      await CSI.storage.saveTasteMap(readForm());
+      showStatus('Saved');
+    } catch (e) {
+      showStatus('Could not save');
+    }
   });
   document.getElementById('reset').addEventListener('click', async () => {
     fillForm(DEFAULTS);
-    await chrome.storage.local.set({ csi_taste_map: DEFAULTS });
-    showStatus('Defaults restored');
+    try {
+      await CSI.storage.saveTasteMap(DEFAULTS);
+      showStatus('Defaults restored');
+    } catch (e) {
+      showStatus('Could not restore defaults');
+    }
   });
 
   document.getElementById('manage').addEventListener('click', () => CSI.entitlement.openManage());
@@ -846,9 +861,12 @@
   await loadProfileUi();
   await refreshLicenseUi();
 
-  // Offline vault UI is gated off by default (CSI.syncVault.ENABLED === false).
-  // When disabled, mountPopupUi performs no DOM changes.
+  // Offline vault + sync client UI are gated off by default (SYNC_VAULT_ENABLED === false).
+  // When disabled, mountPopupUi performs no DOM changes and makes no network calls.
   if (CSI.syncVault && typeof CSI.syncVault.mountPopupUi === 'function') {
     CSI.syncVault.mountPopupUi(document);
+  }
+  if (CSI.syncClient && typeof CSI.syncClient.mountPopupUi === 'function') {
+    CSI.syncClient.mountPopupUi(document);
   }
 })();

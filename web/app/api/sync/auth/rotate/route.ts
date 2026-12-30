@@ -56,8 +56,13 @@ export async function POST(req: NextRequest) {
     const authSubject = body.value.auth_subject;
     const currentProof = parseAuthProof(body.value.auth_proof);
     const newProof = parseAuthProof(body.value.new_auth_proof);
+    const newAuthSubject =
+      body.value.new_auth_subject == null ? null : body.value.new_auth_subject;
 
     if (!isValidAuthSubject(authSubject) || !currentProof || !newProof) {
+      return noStoreJson(SyncAuthErrors.badRequest, 400);
+    }
+    if (newAuthSubject != null && !isValidAuthSubject(newAuthSubject)) {
       return noStoreJson(SyncAuthErrors.badRequest, 400);
     }
 
@@ -84,7 +89,8 @@ export async function POST(req: NextRequest) {
       keepSessionId: auth.session.sessionId,
       expectedVerifierHash: row.verifierHash,
       verifierSalt: salt,
-      verifierHash: hash
+      verifierHash: hash,
+      newAuthSubject: newAuthSubject
     });
     if (!rotated) {
       return noStoreJson(SyncAuthErrors.unauthorized, 401);

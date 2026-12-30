@@ -133,9 +133,7 @@
     });
   }
 
-  async function loadCompare() {
-    const data = await storageGet([KEYS.COMPARE]);
-    const list = data[KEYS.COMPARE];
+  function normalizeCompareList(list) {
     if (!Array.isArray(list)) return [];
     return list
       .slice(0, CSI.MAX_COMPARE)
@@ -150,21 +148,37 @@
       .filter(Boolean);
   }
 
+  async function loadCompare() {
+    const data = await storageGet([KEYS.COMPARE]);
+    return normalizeCompareList(data[KEYS.COMPARE]);
+  }
+
+  async function loadCompareStrict() {
+    const data = await storageGetStrict([KEYS.COMPARE]);
+    return normalizeCompareList(data[KEYS.COMPARE]);
+  }
+
   async function saveCompare(list) {
-    const cleaned = (list || [])
-      .slice(0, CSI.MAX_COMPARE)
-      .map((p) => ({
-        ...p,
-        url: String(p.url || '')
-          .split(/[?#]/)[0]
-          .replace(/\/$/, '')
-      }))
-      .filter((p) => p.url);
-    await storageSetBestEffort({ [KEYS.COMPARE]: cleaned });
+    if (!syncedStoreUsesLocalQueue()) return proxySyncedStore('saveCompare', { list: list || [] });
+    return enqueueSyncedStore(KEYS.COMPARE, async () => {
+      const cleaned = (list || [])
+        .slice(0, CSI.MAX_COMPARE)
+        .map((p) => ({
+          ...p,
+          url: String(p.url || '')
+            .split(/[?#]/)[0]
+            .replace(/\/$/, '')
+        }))
+        .filter((p) => p.url);
+      await storageSet({ [KEYS.COMPARE]: cleaned });
+    });
   }
 
   async function clearCompare() {
-    await storageRemove([KEYS.COMPARE]);
+    if (!syncedStoreUsesLocalQueue()) return proxySyncedStore('clearCompare', {});
+    return enqueueSyncedStore(KEYS.COMPARE, async () => {
+      await storageRemove([KEYS.COMPARE]);
+    });
   }
 
   async function loadTasteMap() {
@@ -199,7 +213,10 @@
   }
 
   async function saveTasteMap(map) {
-    await storageSetBestEffort({ [KEYS.TASTE]: map });
+    if (!syncedStoreUsesLocalQueue()) return proxySyncedStore('saveTaste', { map: map });
+    return enqueueSyncedStore(KEYS.TASTE, async () => {
+      await storageSet({ [KEYS.TASTE]: map });
+    });
   }
 
   async function loadFilters() {
@@ -207,8 +224,16 @@
     return { ...DEFAULT_FILTERS, ...(data[KEYS.FILTERS] || {}) };
   }
 
+  async function loadFiltersStrict() {
+    const data = await storageGetStrict([KEYS.FILTERS]);
+    return { ...DEFAULT_FILTERS, ...(data[KEYS.FILTERS] || {}) };
+  }
+
   async function saveFilters(filters) {
-    await storageSetBestEffort({ [KEYS.FILTERS]: { ...DEFAULT_FILTERS, ...filters } });
+    if (!syncedStoreUsesLocalQueue()) return proxySyncedStore('saveFilters', { filters: filters });
+    return enqueueSyncedStore(KEYS.FILTERS, async () => {
+      await storageSet({ [KEYS.FILTERS]: { ...DEFAULT_FILTERS, ...filters } });
+    });
   }
 
   function cacheKey(url) {
@@ -946,6 +971,112 @@
     });
   }
 
+  function syncedCanonical(value) {
+    if (value === null || typeof value !== 'object') return JSON.stringify(value);
+    if (Array.isArray(value)) {
+      return '[' + value.map(syncedCanonical).join(',') + ']';
+    }
+    const keys = Object.keys(value).sort();
+    return (
+      '{' +
+      keys
+        .map(function (k) {
+          return JSON.stringify(k) + ':' + syncedCanonical(value[k]);
+        })
+        .join(',') +
+      '}'
+    );
+  }
+
+  function syncedStoreEqual(left, right) {
+    if (left === right) return true;
+    if (left == null || right == null) return left == null && right == null;
+    try {
+      return syncedCanonical(left) === syncedCanonical(right);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /**
+   * Compare-and-swap a synced store on the same queue as its normal writers.
+   * Returns conflict when the stored value changed after sync read it.
+   */
+  async function commitSyncedStore(key, expected, nextValue) {
+    const run = async () => {
+      const got = await storageGetStrict([key]);
+      const current = Object.prototype.hasOwnProperty.call(got, key) ? got[key] : null;
+      const unchanged =
+        expected == null ? current == null : current != null && syncedStoreEqual(current, expected);
+      if (!unchanged) return { ok: false, error: 'conflict' };
+      if (nextValue == null) await storageRemoveStrict([key]);
+      else {
+        const payload = {};
+        payload[key] = nextValue;
+        await storageSet(payload);
+      }
+      return { ok: true };
+    };
+    if (key === KEYS.PROFILE) return enqueueTasteProfile(run);
+    if (key === KEYS.SAVED_WATCH) return enqueueSavedWatch(run);
+    if (key === KEYS.TASTE || key === KEYS.FILTERS || key === KEYS.COMPARE) {
+      return enqueueSyncedStore(key, run);
+    }
+    return run();
+  }
+
+  /**
+   * Content scripts and the popup each have their own JS heap. Taste map,
+   * filters, and compare writes go through the service worker so they share
+   * the queue used by sync compare-and-swap.
+   */
+  const syncedStoreWrites = Object.create(null);
+
+  function syncedStoreUsesLocalQueue() {
+    if (typeof ServiceWorkerGlobalScope !== 'undefined') return true;
+    try {
+      return !chrome.runtime?.id;
+    } catch {
+      return true;
+    }
+  }
+
+  function enqueueSyncedStore(key, mutator) {
+    const prev = syncedStoreWrites[key] || Promise.resolve();
+    const run = prev.then(mutator, mutator);
+    syncedStoreWrites[key] = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  }
+
+  function proxySyncedStore(op, payload) {
+    return new Promise((resolve, reject) => {
+      try {
+        chrome.runtime.sendMessage(
+          { type: 'CSI_SYNCED_STORE', op, payload: payload || {} },
+          (response) => {
+            const err = chrome.runtime.lastError;
+            if (err || !response || response.ok === false) {
+              reject(
+                new Error(
+                  (err && err.message) ||
+                    (response && response.error) ||
+                    'store update failed'
+                )
+              );
+              return;
+            }
+            resolve(response);
+          }
+        );
+      } catch (e) {
+        reject(e);
+      }
+    });
+  }
+
   function enqueueSavedWatch(mutator) {
     const run = savedWatchWrite.then(mutator, mutator);
     savedWatchWrite = run.then(
@@ -1099,11 +1230,13 @@
     DEFAULT_TASTE,
     DEFAULT_FILTERS,
     loadCompare,
+    loadCompareStrict,
     saveCompare,
     clearCompare,
     loadTasteMap,
     saveTasteMap,
     loadFilters,
+    loadFiltersStrict,
     saveFilters,
     getPdpCache,
     setPdpCache,
@@ -1132,6 +1265,7 @@
     removeSavedItem,
     recordSavedObservation,
     commitSavedDigest,
-    previewSavedDigest
+    previewSavedDigest,
+    commitSyncedStore
   };
 })(typeof globalThis !== 'undefined' ? globalThis : window);

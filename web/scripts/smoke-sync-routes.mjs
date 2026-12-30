@@ -1,15 +1,21 @@
 #!/usr/bin/env node
 /**
- * Smoke suite for gated sync data routes (PR 5). Mock DB only - zero Neon, zero network.
+ * Smoke suite for gated sync data routes (PR 5 + PR 6 hardening).
+ * Mock DB only - zero Neon, zero network.
  *
  * Covers:
  *   - Fail-closed 404 unless SYNC_API_ENABLED === 'true' (before DB)
- *   - Bearer session required; auth_proof alone never authorizes
+ *   - Bearer session required; auth_proof alone never authorizes data writes
  *   - Key wraps / DEK wraps / records CRUD round trip on mocks
+ *   - Cursor pagination on list endpoints
+ *   - Strict parseKdfParams (exact key sets + PBKDF2 bounds)
+ *   - CRUD rate limits (IP + per-account + global)
+ *   - Monotonic wrap version checks (409 on downgrade)
+ *   - DELETE /account requires auth_proof in addition to bearer
  *   - Stale record_version -> 409; new rows start at version 1
  *   - Hard delete of account sync data
  *   - No logging of bodies / tokens / ciphertext
- *   - Static ASCII / gate / auth_proof checks on route sources
+ *   - Static ASCII / gate checks on route sources
  *
  * Run: node web/scripts/smoke-sync-routes.mjs
  */
@@ -65,6 +71,11 @@ function opaqueWrap() {
 
 function opaqueCiphertext() {
   return crypto.randomBytes(1040);
+}
+
+/** 16-byte salt as base64url-unpadded (22 chars), matching extension v1. */
+function validSalt() {
+  return b64url(crypto.randomBytes(16));
 }
 
 function makeMemoryAuthStore() {
@@ -129,6 +140,23 @@ function makeMemoryAuthStore() {
   };
 }
 
+function paginateSorted(items, cursorKey, opts) {
+  const limit = Math.min(Math.max(opts?.limit ?? 50, 1), 100);
+  const cursor = opts?.cursor || null;
+  let filtered = items.slice().sort((a, b) => {
+    const ka = String(a[cursorKey]);
+    const kb = String(b[cursorKey]);
+    return ka < kb ? -1 : ka > kb ? 1 : 0;
+  });
+  if (cursor) {
+    filtered = filtered.filter((row) => String(row[cursorKey]) > cursor);
+  }
+  const page = filtered.slice(0, limit);
+  const nextCursor =
+    filtered.length > limit ? String(page[page.length - 1][cursorKey]) : null;
+  return { items: page.map((r) => ({ ...r })), nextCursor };
+}
+
 function makeMemoryDataStore() {
   const keyWraps = new Map(); // accountId -> Map(wrapId -> row)
   const dekWraps = new Map(); // accountId -> Map(key -> row)
@@ -148,12 +176,26 @@ function makeMemoryDataStore() {
     ensureAccount(accountId) {
       accounts.add(accountId);
     },
-    async listKeyWraps(accountId) {
-      return [...(keyWraps.get(accountId)?.values() || [])].map((r) => ({ ...r }));
+    async listKeyWraps(accountId, opts) {
+      const items = [...(keyWraps.get(accountId)?.values() || [])];
+      return paginateSorted(items, 'wrapId', opts);
     },
     async putKeyWrap(accountId, row) {
       accounts.add(accountId);
       const m = accountKeyMap(keyWraps, accountId);
+      const existing = m.get(row.wrapId);
+      if (existing && existing.keyVersion > row.keyVersion) {
+        return { ok: false, conflict: true };
+      }
+      for (const other of m.values()) {
+        if (
+          other.wrapId !== row.wrapId &&
+          other.wrapKind === row.wrapKind &&
+          other.keyVersion === row.keyVersion
+        ) {
+          return { ok: false, conflict: true };
+        }
+      }
       const stored = {
         ...row,
         accountId,
@@ -162,21 +204,72 @@ function makeMemoryDataStore() {
         kdfParams: { ...row.kdfParams }
       };
       m.set(row.wrapId, stored);
-      return { ...stored };
+      return { ok: true, row: { ...stored } };
     },
-    async deleteKeyWrap(accountId, wrapId) {
+    async deleteKeyWrap(accountId, wrapId, expectedKeyVersion) {
       const m = keyWraps.get(accountId);
-      if (!m || !m.has(wrapId)) return false;
+      const row = m?.get(wrapId);
+      if (!row) return { ok: false, notFound: true };
+      if (row.keyVersion !== expectedKeyVersion) {
+        return { ok: false, conflict: true };
+      }
       m.delete(wrapId);
-      return true;
+      return { ok: true };
     },
-    async listDekWraps(accountId) {
-      return [...(dekWraps.get(accountId)?.values() || [])].map((r) => ({ ...r }));
+    async listDekWraps(accountId, opts) {
+      const items = [...(dekWraps.get(accountId)?.values() || [])];
+      const limit = Math.min(Math.max(opts?.limit ?? 50, 1), 100);
+      const cursor = opts?.cursor || null;
+      let sorted = items.slice().sort((a, b) => {
+        if (a.dekSlot !== b.dekSlot) return a.dekSlot - b.dekSlot;
+        if (a.umkKeyVersion !== b.umkKeyVersion) {
+          return a.umkKeyVersion - b.umkKeyVersion;
+        }
+        return a.dekKeyVersion - b.dekKeyVersion;
+      });
+      if (cursor) {
+        const parts = cursor.split(':').map(Number);
+        if (parts.length === 3) {
+          sorted = sorted.filter((row) => {
+            if (row.dekSlot > parts[0]) return true;
+            if (row.dekSlot < parts[0]) return false;
+            if (row.umkKeyVersion > parts[1]) return true;
+            if (row.umkKeyVersion < parts[1]) return false;
+            return row.dekKeyVersion > parts[2];
+          });
+        }
+      }
+      const page = sorted.slice(0, limit);
+      let nextCursor = null;
+      if (sorted.length > limit && page.length) {
+        const last = page[page.length - 1];
+        nextCursor = `${last.dekSlot}:${last.umkKeyVersion}:${last.dekKeyVersion}`;
+      }
+      return { items: page.map((r) => ({ ...r })), nextCursor };
     },
     async putDekWrap(accountId, row) {
       accounts.add(accountId);
       const m = accountKeyMap(dekWraps, accountId);
+      for (const existing of m.values()) {
+        if (existing.dekSlot !== row.dekSlot) continue;
+        if (
+          existing.umkKeyVersion > row.umkKeyVersion ||
+          (existing.umkKeyVersion === row.umkKeyVersion &&
+            existing.dekKeyVersion > row.dekKeyVersion)
+        ) {
+          return { ok: false, conflict: true };
+        }
+      }
       const key = `${row.dekSlot}:${row.umkKeyVersion}:${row.dekKeyVersion}`;
+      const prior = m.get(key);
+      if (
+        prior &&
+        (!prior.nonce.equals(Buffer.from(row.nonce)) ||
+          !prior.wrappedDek.equals(Buffer.from(row.wrappedDek)) ||
+          JSON.stringify(prior.kdfParams) !== JSON.stringify(row.kdfParams))
+      ) {
+        return { ok: false, conflict: true };
+      }
       const stored = {
         ...row,
         accountId,
@@ -185,7 +278,7 @@ function makeMemoryDataStore() {
         kdfParams: { ...row.kdfParams }
       };
       m.set(key, stored);
-      return { ...stored };
+      return { ok: true, row: { ...stored } };
     },
     async deleteDekWrap(accountId, dekSlot, umkKeyVersion, dekKeyVersion) {
       const m = dekWraps.get(accountId);
@@ -194,11 +287,20 @@ function makeMemoryDataStore() {
       m.delete(key);
       return true;
     },
-    async listRecords(accountId) {
-      return [...(records.get(accountId)?.values() || [])].map((r) => ({ ...r }));
+    async listRecords(accountId, opts) {
+      const items = [...(records.get(accountId)?.values() || [])];
+      return paginateSorted(items, 'recordId', opts);
     },
     async putRecord(accountId, input) {
       accounts.add(accountId);
+      const wraps = dekWraps.get(accountId);
+      if (wraps) {
+        for (const wrap of wraps.values()) {
+          if (wrap.dekSlot === input.dekSlot && wrap.dekKeyVersion > input.keyVersion) {
+            return { ok: false, conflict: true };
+          }
+        }
+      }
       const m = accountKeyMap(records, accountId);
       const existing = m.get(input.recordId);
       if (input.expectedRecordVersion === 0) {
@@ -252,7 +354,6 @@ function makeMemoryDataStore() {
     },
     async hardDeleteAccount(accountId) {
       if (!accounts.has(accountId) && !keyWraps.has(accountId) && !records.has(accountId)) {
-        // Still allow delete if any child maps exist or account was ensured.
         if (!dekWraps.has(accountId)) return false;
       }
       const had =
@@ -300,6 +401,11 @@ function loadRoutes(authStore, dataStore) {
     subject: makeLimiter(),
     global: makeLimiter()
   });
+  syncAuth.setCrudRateLimitersForTests({
+    ip: makeLimiter(),
+    subject: makeLimiter(),
+    global: makeLimiter()
+  });
 
   const syncDb = harness.load('lib/sync-db.ts');
   syncDb.setSyncDbForTests({
@@ -337,13 +443,14 @@ function jsonReq(body, headers = {}) {
   });
 }
 
-function bearerReq(token, body) {
+function bearerReq(token, body, extra = {}) {
   if (body === undefined) {
     return makeRequest({
-      headers: { authorization: `Bearer ${token}` }
+      headers: { authorization: `Bearer ${token}`, ...(extra.headers || {}) },
+      query: extra.query || {}
     });
   }
-  return jsonReq(body, { authorization: `Bearer ${token}` });
+  return jsonReq(body, { authorization: `Bearer ${token}`, ...(extra.headers || {}) });
 }
 
 async function seedSession(authStore, syncAuth) {
@@ -379,12 +486,26 @@ const routeFiles = [
   for (const rel of routeFiles) {
     const src = fs.readFileSync(path.join(webRoot, rel), 'utf8');
     assertAscii(rel, src);
-    ok(!/auth_proof/.test(src), `${rel} never references auth_proof`);
+    // account DELETE requires auth_proof; other data routes must not.
+    if (rel.endsWith('account/route.ts')) {
+      ok(/auth_proof/.test(src), `${rel} requires auth_proof on delete`);
+    } else if (rel.endsWith('route.ts')) {
+      ok(!/auth_proof/.test(src), `${rel} never references auth_proof`);
+    }
     ok(
       !/console\.(log|info|debug|warn|error)\s*\(/.test(src),
       `${rel} has no console logging`
     );
   }
+
+  const dataSrcEarly = fs.readFileSync(path.join(webRoot, 'lib/sync-data.ts'), 'utf8');
+  ok(dataSrcEarly.includes('parseListLimit'), 'pagination limit helper present');
+  ok(dataSrcEarly.includes('parseUuidListCursor'), 'uuid list cursor helper present');
+  ok(dataSrcEarly.includes('parseDekListCursor'), 'dek list cursor helper present');
+  ok(dataSrcEarly.includes('dekSlotLock'), 'dek slot advisory lock helper present');
+  ok(dataSrcEarly.includes('MAX_LIST_LIMIT'), 'list limit cap present');
+  ok(dataSrcEarly.includes('PBKDF2_MIN_ITERATIONS'), 'strict kdf iterations bound');
+  ok(/parseKdfParams\([\s\S]*kind/.test(dataSrcEarly), 'parseKdfParams is kind-aware');
 
   for (const rel of [
     'app/api/sync/key-wraps/route.ts',
@@ -393,6 +514,10 @@ const routeFiles = [
     'app/api/sync/account/route.ts'
   ]) {
     const src = fs.readFileSync(path.join(webRoot, rel), 'utf8');
+    ok(src.includes('getCrudIpRateLimiter'), `${rel} uses CRUD IP limiter`);
+    ok(src.includes('getCrudSubjectRateLimiter'), `${rel} uses CRUD account limiter`);
+    ok(src.includes('getCrudGlobalRateLimiter'), `${rel} uses CRUD global limiter`);
+    ok(!src.includes('getIpRateLimiter('), `${rel} does not reuse login IP limiter`);
     // Gate must appear before requireActiveSession / store access in each handler.
     const handlers = ['GET', 'PUT', 'DELETE', 'POST']
       .map((m) => {
@@ -543,19 +668,21 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
   const authStore = makeMemoryAuthStore();
   const dataStore = makeMemoryDataStore();
   const routes = loadRoutes(authStore, dataStore);
-  const { accountId, token } = await seedSession(authStore, routes.syncAuth);
+  const seeded = await seedSession(authStore, routes.syncAuth);
+  const { accountId, token } = seeded;
   dataStore.ensureAccount(accountId);
 
   const wrapId = crypto.randomUUID();
   const nonce = opaqueNonce();
   const wrapped = opaqueWrap();
+  const passSalt = validSalt();
   const putWrap = await routes.keyWraps.PUT(
     bearerReq(token, {
       wrap_id: wrapId,
       wrap_kind: 'passphrase',
       key_version: 1,
       format_version: 1,
-      kdf_params: { alg: 'PBKDF2-SHA-256', iterations: 600000, salt: 'abc' },
+      kdf_params: { alg: 'PBKDF2-SHA-256', iterations: 600000, salt: passSalt },
       nonce: b64url(nonce),
       wrapped_umk: b64url(wrapped)
     })
@@ -566,7 +693,7 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
       wrap_kind: 'passphrase',
       key_version: 2147483648,
       format_version: 1,
-      kdf_params: { alg: 'PBKDF2-SHA-256', iterations: 600000, salt: 'abc' },
+      kdf_params: { alg: 'PBKDF2-SHA-256', iterations: 600000, salt: passSalt },
       nonce: b64url(nonce),
       wrapped_umk: b64url(wrapped)
     })
@@ -578,7 +705,7 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
       wrap_kind: 'passphrase',
       key_version: 1e100,
       format_version: 1,
-      kdf_params: { alg: 'PBKDF2-SHA-256', iterations: 600000, salt: 'abc' },
+      kdf_params: { alg: 'PBKDF2-SHA-256', iterations: 600000, salt: passSalt },
       nonce: b64url(nonce),
       wrapped_umk: b64url(wrapped)
     })
@@ -594,14 +721,42 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
   const listWraps = await routes.keyWraps.GET(bearerReq(token));
   eq(listWraps.status, 200, 'list key wraps 200');
   eq(listWraps.body.wraps.length, 1, 'one key wrap listed');
+  eq(listWraps.body.next_cursor, null, 'single-page key wraps have null next_cursor');
 
+  const badKdf = await routes.keyWraps.PUT(
+    bearerReq(token, {
+      wrap_id: crypto.randomUUID(),
+      wrap_kind: 'passphrase',
+      key_version: 1,
+      format_version: 1,
+      kdf_params: { alg: 'PBKDF2-SHA-256', iterations: 100000, salt: passSalt },
+      nonce: b64url(opaqueNonce()),
+      wrapped_umk: b64url(opaqueWrap())
+    })
+  );
+  eq(badKdf.status, 400, 'passphrase iterations below floor -> 400');
+
+  const extraKdf = await routes.keyWraps.PUT(
+    bearerReq(token, {
+      wrap_id: crypto.randomUUID(),
+      wrap_kind: 'recovery',
+      key_version: 1,
+      format_version: 1,
+      kdf_params: { salt: validSalt(), extra: true },
+      nonce: b64url(opaqueNonce()),
+      wrapped_umk: b64url(opaqueWrap())
+    })
+  );
+  eq(extraKdf.status, 400, 'extra kdf_params keys -> 400');
+
+  const dekSalt = validSalt();
   const dekPut = await routes.dekWraps.PUT(
     bearerReq(token, {
       dek_slot: 0,
       umk_key_version: 1,
       dek_key_version: 1,
       format_version: 1,
-      kdf_params: { salt: 'xyz' },
+      kdf_params: { salt: dekSalt },
       nonce: b64url(opaqueNonce()),
       wrapped_dek: b64url(opaqueWrap())
     })
@@ -609,6 +764,7 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
   eq(dekPut.status, 200, 'put dek wrap 200');
   const dekList = await routes.dekWraps.GET(bearerReq(token));
   eq(dekList.body.wraps.length, 1, 'one dek wrap listed');
+  eq(dekList.body.next_cursor, null, 'single-page dek wraps have null next_cursor');
 
   const recordId = crypto.randomUUID();
   const ct1 = opaqueCiphertext();
@@ -692,6 +848,7 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
   eq(listed.status, 200, 'list records 200');
   eq(listed.body.records.length, 1, 'one record listed');
   eq(listed.body.records[0].record_version, 2, 'listed version is 2');
+  eq(listed.body.next_cursor, null, 'single-page records have null next_cursor');
 
   const staleDelete = await routes.records.DELETE(
     bearerReq(token, { record_id: recordId, expected_record_version: 1 })
@@ -715,7 +872,14 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
   );
   eq(gone.status, 404, 'delete missing record -> 404');
 
-  const delWrap = await routes.keyWraps.DELETE(bearerReq(token, { wrap_id: wrapId }));
+  const staleWrapDelete = await routes.keyWraps.DELETE(
+    bearerReq(token, { wrap_id: wrapId, key_version: 99 })
+  );
+  eq(staleWrapDelete.status, 409, 'key wrap delete version mismatch -> 409');
+
+  const delWrap = await routes.keyWraps.DELETE(
+    bearerReq(token, { wrap_id: wrapId, key_version: 1 })
+  );
   eq(delWrap.status, 200, 'delete key wrap 200');
   eq((await routes.keyWraps.GET(bearerReq(token))).body.wraps.length, 0, 'key wraps empty');
 
@@ -736,7 +900,7 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
       wrap_kind: 'recovery',
       key_version: 1,
       format_version: 1,
-      kdf_params: { salt: 'hard-delete' },
+      kdf_params: { salt: validSalt() },
       nonce: b64url(opaqueNonce()),
       wrapped_umk: b64url(opaqueWrap())
     })
@@ -756,7 +920,24 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
   ok(dataStore.records.get(accountId)?.size >= 1, 'record present before hard delete');
   ok(dataStore.keyWraps.get(accountId)?.size >= 1, 'key wrap present before hard delete');
 
-  const hard = await routes.account.DELETE(bearerReq(token));
+  const bearerOnlyDelete = await routes.account.DELETE(bearerReq(token, {}));
+  eq(bearerOnlyDelete.status, 400, 'account delete without auth_proof -> 400');
+
+  const wrongProofDelete = await routes.account.DELETE(
+    bearerReq(token, {
+      auth_subject: seeded.subject,
+      auth_proof: b64url(crypto.randomBytes(32))
+    })
+  );
+  eq(wrongProofDelete.status, 401, 'account delete bad auth_proof -> 401');
+  ok(dataStore.records.has(accountId), 'bad proof does not wipe records');
+
+  const hard = await routes.account.DELETE(
+    bearerReq(token, {
+      auth_subject: seeded.subject,
+      auth_proof: b64url(seeded.proof)
+    })
+  );
   eq(hard.status, 200, 'hard delete 200');
   eq(hard.body, { ok: true }, 'hard delete ok only (no backup claim)');
   ok(!/backup|pitr|erase/i.test(JSON.stringify(hard.body)), 'response omits backup claims');
@@ -806,6 +987,332 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
   ok(!joined.includes(secretToken), 'console never sees bearer token');
   ok(!joined.includes(secretCt), 'console never sees ciphertext');
   ok(!/Authorization/i.test(joined), 'console never sees Authorization');
+});
+
+// ---------------------------------------------------------------------------
+// 6. Cursor pagination
+// ---------------------------------------------------------------------------
+await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
+  const authStore = makeMemoryAuthStore();
+  const dataStore = makeMemoryDataStore();
+  const routes = loadRoutes(authStore, dataStore);
+  const { accountId, token } = await seedSession(authStore, routes.syncAuth);
+  dataStore.ensureAccount(accountId);
+
+  const ids = [];
+  for (let i = 0; i < 5; i++) {
+    const id = crypto.randomUUID();
+    ids.push(id);
+    const put = await routes.records.PUT(
+      bearerReq(token, {
+        record_id: id,
+        dek_slot: 0,
+        key_version: 1,
+        format_version: 1,
+        record_version: 1,
+        expected_record_version: 0,
+        nonce: b64url(opaqueNonce()),
+        ciphertext: b64url(opaqueCiphertext())
+      })
+    );
+    eq(put.status, 200, `pagination seed record ${i}`);
+  }
+  ids.sort();
+
+  const page1 = await routes.records.GET(
+    bearerReq(token, undefined, { query: { limit: '2' } })
+  );
+  eq(page1.status, 200, 'page1 200');
+  eq(page1.body.records.length, 2, 'page1 size 2');
+  ok(page1.body.next_cursor, 'page1 has next_cursor');
+  eq(page1.body.records[0].record_id, ids[0], 'page1 starts at lowest id');
+
+  const page2 = await routes.records.GET(
+    bearerReq(token, undefined, {
+      query: { limit: '2', cursor: page1.body.next_cursor }
+    })
+  );
+  eq(page2.body.records.length, 2, 'page2 size 2');
+  ok(page2.body.next_cursor, 'page2 has next_cursor');
+  eq(page2.body.records[0].record_id, ids[2], 'page2 continues after cursor');
+
+  const page3 = await routes.records.GET(
+    bearerReq(token, undefined, {
+      query: { limit: '2', cursor: page2.body.next_cursor }
+    })
+  );
+  eq(page3.body.records.length, 1, 'page3 final size 1');
+  eq(page3.body.next_cursor, null, 'page3 next_cursor null');
+
+  const capped = await routes.records.GET(
+    bearerReq(token, undefined, { query: { limit: '1000' } })
+  );
+  eq(capped.body.records.length, 5, 'limit capped; all fit in one page');
+  eq(capped.body.next_cursor, null, 'capped full page next_cursor null');
+
+  const bigIds = [];
+  for (let i = 0; i < 34; i++) {
+    const id = crypto.randomUUID();
+    bigIds.push(id);
+    const put = await routes.records.PUT(
+      bearerReq(token, {
+        record_id: id,
+        dek_slot: 0,
+        key_version: 1,
+        format_version: 1,
+        record_version: 1,
+        expected_record_version: 0,
+        nonce: b64url(opaqueNonce()),
+        ciphertext: b64url(crypto.randomBytes(65536))
+      })
+    );
+    eq(put.status, 200, `byte-budget seed ${i}`);
+  }
+  const budgetPage = await routes.records.GET(
+    bearerReq(token, undefined, { query: { limit: '100' } })
+  );
+  eq(budgetPage.status, 200, 'byte-budget page 200');
+  ok(budgetPage.body.records.length <= 32, 'record page capped at 32 rows');
+  ok(
+    Buffer.byteLength(JSON.stringify(budgetPage.body), 'utf8') <= Math.floor(2.5 * 1024 * 1024),
+    'record page stays within 2.5 MB'
+  );
+  ok(budgetPage.body.next_cursor, 'byte-budget page exposes next_cursor');
+
+  const badRecordCursor = await routes.records.GET(
+    bearerReq(token, undefined, { query: { cursor: 'not-a-uuid' } })
+  );
+  eq(badRecordCursor.status, 400, 'malformed record cursor -> 400');
+  eq(headerCache(badRecordCursor), 'no-store', 'malformed record cursor Cache-Control');
+
+  const badWrapCursor = await routes.keyWraps.GET(
+    bearerReq(token, undefined, { query: { cursor: 'not-a-uuid' } })
+  );
+  eq(badWrapCursor.status, 400, 'malformed key-wrap cursor -> 400');
+
+  const badDekCursor = await routes.dekWraps.GET(
+    bearerReq(token, undefined, { query: { cursor: 'not-a-cursor' } })
+  );
+  eq(badDekCursor.status, 400, 'malformed dek-wrap cursor -> 400');
+});
+
+// ---------------------------------------------------------------------------
+// 7. Monotonic wrap versions
+// ---------------------------------------------------------------------------
+await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
+  const authStore = makeMemoryAuthStore();
+  const dataStore = makeMemoryDataStore();
+  const routes = loadRoutes(authStore, dataStore);
+  const { token } = await seedSession(authStore, routes.syncAuth);
+
+  const wrapId = crypto.randomUUID();
+  const salt = validSalt();
+  const first = await routes.keyWraps.PUT(
+    bearerReq(token, {
+      wrap_id: wrapId,
+      wrap_kind: 'passphrase',
+      key_version: 2,
+      format_version: 1,
+      kdf_params: { alg: 'PBKDF2-SHA-256', iterations: 600000, salt },
+      nonce: b64url(opaqueNonce()),
+      wrapped_umk: b64url(opaqueWrap())
+    })
+  );
+  eq(first.status, 200, 'key wrap v2 ok');
+
+  const down = await routes.keyWraps.PUT(
+    bearerReq(token, {
+      wrap_id: wrapId,
+      wrap_kind: 'passphrase',
+      key_version: 1,
+      format_version: 1,
+      kdf_params: { alg: 'PBKDF2-SHA-256', iterations: 600000, salt },
+      nonce: b64url(opaqueNonce()),
+      wrapped_umk: b64url(opaqueWrap())
+    })
+  );
+  eq(down.status, 409, 'key wrap downgrade -> 409');
+
+  const dekSalt = validSalt();
+  eq(
+    (
+      await routes.dekWraps.PUT(
+        bearerReq(token, {
+          dek_slot: 1,
+          umk_key_version: 2,
+          dek_key_version: 1,
+          format_version: 1,
+          kdf_params: { salt: dekSalt },
+          nonce: b64url(opaqueNonce()),
+          wrapped_dek: b64url(opaqueWrap())
+        })
+      )
+    ).status,
+    200,
+    'dek wrap high version ok'
+  );
+  eq(
+    (
+      await routes.dekWraps.PUT(
+        bearerReq(token, {
+          dek_slot: 1,
+          umk_key_version: 1,
+          dek_key_version: 1,
+          format_version: 1,
+          kdf_params: { salt: validSalt() },
+          nonce: b64url(opaqueNonce()),
+          wrapped_dek: b64url(opaqueWrap())
+        })
+      )
+    ).status,
+    409,
+    'dek wrap lower umk version -> 409'
+  );
+
+  const rival = await routes.keyWraps.PUT(
+    bearerReq(token, {
+      wrap_id: crypto.randomUUID(),
+      wrap_kind: 'passphrase',
+      key_version: 2,
+      format_version: 1,
+      kdf_params: { alg: 'PBKDF2-SHA-256', iterations: 600000, salt },
+      nonce: b64url(opaqueNonce()),
+      wrapped_umk: b64url(opaqueWrap())
+    })
+  );
+  eq(rival.status, 409, 'second passphrase wrap at the same version -> 409');
+
+  const dekNonce = opaqueNonce();
+  const dekBody = b64url(opaqueWrap());
+  const dekSaltPublish = validSalt();
+  const dekFirst = await routes.dekWraps.PUT(
+    bearerReq(token, {
+      dek_slot: 2,
+      umk_key_version: 1,
+      dek_key_version: 1,
+      format_version: 1,
+      kdf_params: { salt: dekSaltPublish },
+      nonce: b64url(dekNonce),
+      wrapped_dek: dekBody
+    })
+  );
+  eq(dekFirst.status, 200, 'dek wrap first publish ok');
+  const dekRetry = await routes.dekWraps.PUT(
+    bearerReq(token, {
+      dek_slot: 2,
+      umk_key_version: 1,
+      dek_key_version: 1,
+      format_version: 1,
+      kdf_params: { salt: dekSaltPublish },
+      nonce: b64url(dekNonce),
+      wrapped_dek: dekBody
+    })
+  );
+  eq(dekRetry.status, 200, 'identical dek wrap retry ok');
+  const dekSaltClash = await routes.dekWraps.PUT(
+    bearerReq(token, {
+      dek_slot: 2,
+      umk_key_version: 1,
+      dek_key_version: 1,
+      format_version: 1,
+      kdf_params: { salt: validSalt() },
+      nonce: b64url(dekNonce),
+      wrapped_dek: dekBody
+    })
+  );
+  eq(dekSaltClash.status, 409, 'changed dek wrap salt at the same tuple -> 409');
+  const dekClash = await routes.dekWraps.PUT(
+    bearerReq(token, {
+      dek_slot: 2,
+      umk_key_version: 1,
+      dek_key_version: 1,
+      format_version: 1,
+      kdf_params: { salt: validSalt() },
+      nonce: b64url(opaqueNonce()),
+      wrapped_dek: b64url(opaqueWrap())
+    })
+  );
+  eq(dekClash.status, 409, 'different dek wrap at the same tuple -> 409');
+
+  const newerDek = await routes.dekWraps.PUT(
+    bearerReq(token, {
+      dek_slot: 2,
+      umk_key_version: 2,
+      dek_key_version: 2,
+      format_version: 1,
+      kdf_params: { salt: validSalt() },
+      nonce: b64url(opaqueNonce()),
+      wrapped_dek: b64url(opaqueWrap())
+    })
+  );
+  eq(newerDek.status, 200, 'newer dek generation ok');
+  const staleRecord = await routes.records.PUT(
+    bearerReq(token, {
+      record_id: crypto.randomUUID(),
+      dek_slot: 2,
+      key_version: 1,
+      format_version: 1,
+      record_version: 1,
+      expected_record_version: 0,
+      nonce: b64url(opaqueNonce()),
+      ciphertext: b64url(opaqueCiphertext())
+    })
+  );
+  eq(staleRecord.status, 409, 'record write older than the slot dek generation -> 409');
+});
+
+// ---------------------------------------------------------------------------
+// 8. CRUD rate limits
+// ---------------------------------------------------------------------------
+await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
+  const authStore = makeMemoryAuthStore();
+  const dataStore = makeMemoryDataStore();
+  const harness = createHarness({
+    mocks: {
+      'next/server': nextServerMock,
+      '@neondatabase/serverless': {
+        neon() {
+          throw new Error('smoke-sync-routes: unexpected Neon connection');
+        }
+      }
+    }
+  });
+  const syncAuth = harness.load('lib/sync-auth.ts');
+  syncAuth.setAuthStoreForTests(authStore);
+  const ipLimiter = syncAuth.createFixedWindowLimiter({ windowMs: 60_000, max: 1 });
+  const accountLimiter = syncAuth.createFixedWindowLimiter({ windowMs: 60_000, max: 100 });
+  const globalLimiter = syncAuth.createFixedWindowLimiter({ windowMs: 60_000, max: 100 });
+  syncAuth.setCrudRateLimitersForTests({
+    ip: ipLimiter,
+    subject: accountLimiter,
+    global: globalLimiter
+  });
+  const syncDb = harness.load('lib/sync-db.ts');
+  syncDb.setSyncDbForTests({
+    sql() {
+      throw new Error('unexpected');
+    },
+    async transaction() {
+      throw new Error('unexpected');
+    }
+  });
+  const syncData = harness.load('lib/sync-data.ts');
+  syncData.setSyncDataStoreForTests(dataStore);
+  const records = harness.load('app/api/sync/records/route.ts');
+
+  const { token } = await seedSession(authStore, syncAuth);
+  const first = await records.GET(
+    bearerReq(token, undefined, { headers: { 'x-forwarded-for': '203.0.113.50' } })
+  );
+  eq(first.status, 200, 'first records GET allowed');
+  const second = await records.GET(
+    bearerReq(token, undefined, { headers: { 'x-forwarded-for': '203.0.113.50' } })
+  );
+  eq(second.status, 429, 'second records GET same IP rate limited');
+  const unauth = await records.GET(
+    makeRequest({ headers: { 'x-forwarded-for': '203.0.113.50' } })
+  );
+  eq(unauth.status, 429, 'IP limit runs before session lookup');
 });
 
 console.log(`smoke-sync-routes: OK (${checks} checks)`);

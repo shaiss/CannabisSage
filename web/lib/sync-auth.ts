@@ -93,6 +93,7 @@ export type AuthStore = {
     expectedVerifierHash: Buffer;
     verifierSalt: Buffer;
     verifierHash: Buffer;
+    newAuthSubject?: string | null;
   }): Promise<boolean>;
 };
 
@@ -108,6 +109,9 @@ let injectedStore: AuthStore | null = null;
 let injectedIpLimiter: RateLimiter | null = null;
 let injectedSubjectLimiter: RateLimiter | null = null;
 let injectedGlobalLimiter: RateLimiter | null = null;
+let injectedCrudIpLimiter: RateLimiter | null = null;
+let injectedCrudSubjectLimiter: RateLimiter | null = null;
+let injectedCrudGlobalLimiter: RateLimiter | null = null;
 
 export function setAuthStoreForTests(store: AuthStore | null): void {
   injectedStore = store;
@@ -127,6 +131,22 @@ export function setRateLimitersForTests(opts: {
   if ('ip' in opts) injectedIpLimiter = opts.ip ?? null;
   if ('subject' in opts) injectedSubjectLimiter = opts.subject ?? opts.ip ?? null;
   if ('global' in opts) injectedGlobalLimiter = opts.global ?? null;
+}
+
+export function setCrudRateLimitersForTests(opts: {
+  ip?: RateLimiter | null;
+  subject?: RateLimiter | null;
+  global?: RateLimiter | null;
+} | null): void {
+  if (!opts) {
+    injectedCrudIpLimiter = null;
+    injectedCrudSubjectLimiter = null;
+    injectedCrudGlobalLimiter = null;
+    return;
+  }
+  if ('ip' in opts) injectedCrudIpLimiter = opts.ip ?? null;
+  if ('subject' in opts) injectedCrudSubjectLimiter = opts.subject ?? opts.ip ?? null;
+  if ('global' in opts) injectedCrudGlobalLimiter = opts.global ?? null;
 }
 
 export function isSyncApiEnabled(): boolean {
@@ -304,6 +324,11 @@ const defaultIpLimiter = createFixedWindowLimiter({ windowMs: 60_000, max: 20 })
 const defaultSubjectLimiter = createFixedWindowLimiter({ windowMs: 60_000, max: 10 });
 const defaultGlobalLimiter = createFixedWindowLimiter({ windowMs: 60_000, max: 120 });
 
+// CRUD sync is burstier than login: records upload one-by-one and lists paginate.
+const defaultCrudIpLimiter = createFixedWindowLimiter({ windowMs: 60_000, max: 300 });
+const defaultCrudSubjectLimiter = createFixedWindowLimiter({ windowMs: 60_000, max: 240 });
+const defaultCrudGlobalLimiter = createFixedWindowLimiter({ windowMs: 60_000, max: 2400 });
+
 export function getIpRateLimiter(): RateLimiter {
   return injectedIpLimiter ?? defaultIpLimiter;
 }
@@ -314,6 +339,18 @@ export function getSubjectRateLimiter(): RateLimiter {
 
 export function getGlobalRateLimiter(): RateLimiter {
   return injectedGlobalLimiter ?? defaultGlobalLimiter;
+}
+
+export function getCrudIpRateLimiter(): RateLimiter {
+  return injectedCrudIpLimiter ?? defaultCrudIpLimiter;
+}
+
+export function getCrudSubjectRateLimiter(): RateLimiter {
+  return injectedCrudSubjectLimiter ?? defaultCrudSubjectLimiter;
+}
+
+export function getCrudGlobalRateLimiter(): RateLimiter {
+  return injectedCrudGlobalLimiter ?? defaultCrudGlobalLimiter;
 }
 
 const UUID_RE =
@@ -537,12 +574,17 @@ function createDbAuthStore(): AuthStore {
     },
 
     async rotateVerifier(input): Promise<boolean> {
+      const nextSubject =
+        typeof input.newAuthSubject === 'string' && input.newAuthSubject
+          ? input.newAuthSubject
+          : null;
       const results = await tenantTransaction(input.accountId, (sql) => [
         sql`SELECT pg_advisory_xact_lock(hashtextextended(${input.accountId}, 0))`,
         sql`
           UPDATE sync_auth_verifiers
           SET verifier_salt = ${input.verifierSalt},
               verifier_hash = ${input.verifierHash},
+              auth_subject = COALESCE(${nextSubject}, auth_subject),
               updated_at = date_trunc('minute', now())
           WHERE account_id = ${input.accountId}::uuid
             AND verifier_hash = ${input.expectedVerifierHash}
@@ -553,6 +595,14 @@ function createDbAuthStore(): AuthStore {
                 AND account_id = ${input.accountId}::uuid
                 AND revoked_at IS NULL
                 AND expires_at > now()
+            )
+            AND (
+              ${nextSubject}::text IS NULL
+              OR NOT EXISTS (
+                SELECT 1
+                FROM sync_auth_lookup_subject(${nextSubject})
+                WHERE account_id <> ${input.accountId}::uuid
+              )
             )
           RETURNING account_id
         `,

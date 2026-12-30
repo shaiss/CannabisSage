@@ -1001,26 +1001,57 @@
       renderPanel(product);
     });
     panel.querySelector('.csi-pdp-compare').addEventListener('click', async () => {
-      const list = await CSI.storage.loadCompare();
-      if (list.some((p) => p.url === product.url)) {
-        panel.querySelector('.csi-pdp-compare').textContent = 'Already selected';
-        return;
+      const compareBtn = panel.querySelector('.csi-pdp-compare');
+      if (compareBtn.disabled) return;
+      compareBtn.disabled = true;
+      try {
+        const list = CSI.storage.loadCompareStrict
+          ? await CSI.storage.loadCompareStrict()
+          : await CSI.storage.loadCompare();
+        const compareUrl =
+          CSI.normalizeMenuUrl?.(product.url || location.href, location.origin) ||
+          String(product.url || '')
+            .split(/[?#]/)[0]
+            .replace(/\/$/, '');
+        const storedCompareUrl = (raw) =>
+          CSI.normalizeMenuUrl?.(raw, location.origin) ||
+          String(raw || '')
+            .split(/[?#]/)[0]
+            .replace(/\/$/, '');
+        if (list.some((p) => storedCompareUrl(p.url) === compareUrl)) {
+          compareBtn.textContent = 'Already selected';
+          compareBtn.disabled = false;
+          return;
+        }
+        if (list.length >= CSI.MAX_COMPARE) {
+          alert(`Maximum ${CSI.MAX_COMPARE} products in compare tray`);
+          compareBtn.disabled = false;
+          return;
+        }
+        list.push({
+          url: compareUrl,
+          name: product.name,
+          cannabinoids: product.cannabinoids,
+          terpenes: product.terpenes,
+          price: product.price,
+          onSale: product.onSale,
+          matchScore: product.matchScore
+        });
+        try {
+          await CSI.storage.saveCompare(list);
+        } catch (e) {
+          CSI.warn?.('saveCompare failed', e);
+          compareBtn.textContent = 'Could not add';
+          compareBtn.disabled = false;
+          return;
+        }
+        compareBtn.textContent = 'Added ✓';
+        compareBtn.disabled = false;
+      } catch (e) {
+        CSI.warn?.('loadCompare failed', e);
+        compareBtn.textContent = 'Could not add';
+        compareBtn.disabled = false;
       }
-      if (list.length >= CSI.MAX_COMPARE) {
-        alert(`Maximum ${CSI.MAX_COMPARE} products in compare tray`);
-        return;
-      }
-      list.push({
-        url: product.url,
-        name: product.name,
-        cannabinoids: product.cannabinoids,
-        terpenes: product.terpenes,
-        price: product.price,
-        onSale: product.onSale,
-        matchScore: product.matchScore
-      });
-      await CSI.storage.saveCompare(list);
-      panel.querySelector('.csi-pdp-compare').textContent = 'Added ✓';
     });
     const saveBtn = panel.querySelector('.csi-pdp-save');
     if (saveBtn && CSI.digest && CSI.storage?.toggleSavedItem) {

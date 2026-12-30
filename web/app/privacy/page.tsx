@@ -25,7 +25,7 @@ export default function PrivacyPage() {
         <article className="legal-article">
           <h1>Privacy Policy — CannabisSage</h1>
           <p className="legal-meta">
-            <strong>Last updated:</strong> December 5, 2026
+            <strong>Last updated:</strong> December 30, 2026
             <br />
             <strong>Extension version covered:</strong> 1.3.x
           </p>
@@ -84,10 +84,11 @@ export default function PrivacyPage() {
               listing prices you browse), <code>csi_soft_unlock_dismissed</code> (a flag that you
               dismissed an on-page upgrade prompt), and <code>csi_api_base</code> (a developer
               override of the API base URL, present only if you or a developer set it). Saved
-              products, the digest, and the taste profile never leave the browser: they are not
-              synced, not sent to CannabisSage servers, and not included in entitlement or
-              denylist/partners requests. CannabisSage does not poll menus in the background for
-              alerts.
+              products, the digest, and the taste profile stay in your browser unless you turn on
+              optional sync. They are not included in entitlement or denylist/partners requests. If
+              you turn on sync, the extension encrypts them on your device before sending them, as
+              described under &quot;Optional sync&quot; below. CannabisSage does not poll menus in the
+              background for alerts.
             </li>
             <li>
               <strong>Bundled JSON:</strong> Default taste-map seeds, terpene glossary, and API base
@@ -114,6 +115,42 @@ export default function PrivacyPage() {
               .
             </li>
           </ol>
+
+          <h2>Optional sync</h2>
+          <p>
+            Optional sync is not available yet. Sync is off unless you turn it on. If you turn on
+            optional sync, CannabisSage creates an encryption key on your device. Your taste profile
+            (including bought-before flags), taste-map preferences, listing filters, compare
+            selections, and saved products and digest are encrypted on your device before they are
+            sent to the CannabisSage server. Those encrypted payloads can include product names and
+            product page URLs from compare selections, saved products, and bought-before flags, plus
+            observation times for saved products you browse. The server stores the encrypted data and
+            encrypted copies of the keys. It does not receive your sync passphrase, your recovery
+            key, or the unencrypted data, and CannabisSage cannot decrypt it.
+          </p>
+          <p>
+            The server does store limited information needed to run sync: a random account
+            identifier that is not your email and is not linked to a license or checkout email; a
+            sign-in identifier and a salted verifier derived from your recovery key; the account
+            creation time (not rounded to the minute); sign-in session records (with creation times
+            rounded to the minute); for encrypted key wraps, the wrap kind, KDF parameters, and key
+            versions; and for each encrypted item an item identifier derived from the account
+            identifier and item kind, a type slot that distinguishes item kinds (for example taste
+            profile or compare), its encrypted size (padded to one of several fixed sizes), a version
+            number, and the time it was stored, rounded to the minute. This information can show
+            which kinds of items are stored and when they change, but not what they contain.
+          </p>
+          <p>
+            To use sync on another device, you sign in with your recovery key. Then you unlock the
+            synced data on that device with your sync passphrase or your recovery key. Without your
+            recovery key you cannot sign in to sync again, even if you still have your sync
+            passphrase. If you lose every unlocked device, your passphrase, and your recovery key,
+            the synced data cannot be recovered by anyone, including CannabisSage.
+          </p>
+          <p>
+            Sync sign-in is separate from Pro. Turning on sync does not link synced data to your
+            license or the email used to buy Pro.
+          </p>
 
           <h2>Payments &amp; Pro entitlement</h2>
           <ul>
@@ -245,7 +282,8 @@ export default function PrivacyPage() {
                   <td>
                     Primary production origin: entitlement activate/validate against the CannabisSage
                     API; Manage opens the account page (a stored license key is included in the URL
-                    fragment); remote denylist JSON; public partners JSON.
+                    fragment); remote denylist JSON; public partners JSON. If you turn on optional
+                    sync, encrypted sync API requests also go here.
                   </td>
                 </tr>
                 <tr>
@@ -270,7 +308,14 @@ export default function PrivacyPage() {
                   <td>
                     Persist compare, saved products and the on-device restock/deal digest, prefs,
                     optional local taste profile, filters, cache, denylist cache, partners cache, and
-                    license entitlement on device.
+                    license entitlement on device. If you turn on optional sync, the extension also
+                    stores sync status metadata on your device, such as a random sync account
+                    identifier, and encrypted key wraps. While sync is set up, the extension keeps a
+                    local copy of the last synced data to merge changes. That copy is stored
+                    unencrypted in extension storage. Delete synced data clears all of it; Delete
+                    profile clears only the taste profile part; other parts are replaced on the next
+                    successful sync. Unencrypted encryption keys are not stored in permanent
+                    extension storage.
                   </td>
                 </tr>
               </tbody>
@@ -305,12 +350,14 @@ export default function PrivacyPage() {
             <li>
               <strong>Vercel</strong> hosts the CannabisSage website and API (
               <code>cannabissage.app</code>), so it handles those requests, including license
-              activate/validate and the denylist and partners JSON.
+              activate/validate and the denylist and partners JSON. If you turn on optional sync, it
+              also handles encrypted sync API requests.
             </li>
             <li>
               <strong>Neon</strong> (Postgres) hosts the license database that holds license records
               (license key, status, Stripe customer and subscription ids, period end, and checkout
-              email).
+              email). If you turn on optional sync, Neon also stores the encrypted sync ciphertext
+              and wrapped keys described under Optional sync.
             </li>
           </ul>
 
@@ -330,8 +377,11 @@ export default function PrivacyPage() {
               compare list, saved products and the digest, the taste profile, and license
               information) stays in <code>chrome.storage.local</code> until you remove it:
               uninstalling the extension or clearing its storage removes it, removing a saved
-              product deletes that item, and the popup’s <strong>Delete profile</strong> button
-              wipes the taste profile.
+              product deletes that item from your active saved list, and the popup&apos;s{' '}
+              <strong>Delete profile</strong> button wipes the taste profile. While sync is set up,
+              the extension keeps a local copy of the last synced data to merge changes. Removed
+              items stay in that copy and on the server until the next successful sync or until you
+              delete synced data.
             </li>
             <li>
               <strong>On our server:</strong> CannabisSage keeps the license record (license key,
@@ -340,6 +390,31 @@ export default function PrivacyPage() {
               ask for your license record to be deleted by emailing{' '}
               <a href="mailto:support@cannabissage.app">support@cannabissage.app</a>. We do not state
               a deletion timeline here.
+            </li>
+            <li>
+              <strong>Synced data:</strong> If you use &quot;Delete synced data&quot;, CannabisSage deletes
+              your sync account and its encrypted items and encrypted keys from the live database,
+              and, once the server confirms, clears the whole local sync copy on your device. This asks for your recovery key as
+              confirmation. Data on your device is otherwise separate and stays until you remove it
+              with the extension&apos;s own delete controls, or by uninstalling the extension or clearing
+              its storage. Per-item controls on your device (for example removing a saved product)
+              update your local data right away, but while sync is set up those items stay in the
+              last synced copy and on the server until the next successful sync or until you delete
+              synced data. Delete profile wipes the taste profile and clears only the taste profile
+              part of the local sync copy.
+            </li>
+            <li>
+              <strong>Backups:</strong> Deleting synced data removes it from the live database.
+              Copies can remain in the database provider&apos;s point-in-time recovery history for up to 6
+              hours after deletion, and are then removed automatically. Those copies of the synced
+              contents stay encrypted and cannot be read without your sync passphrase or recovery
+              key. The limited sync metadata listed under Optional sync is not encrypted.
+            </li>
+            <li>
+              <strong>Server logs:</strong> Server request logs are kept for up to 30 days and never
+              contain your synced data or request bodies. Request logs record routes, status, timing,
+              and standard request metadata such as IP address and user agent; they do not record
+              contents.
             </li>
             <li>
               <strong>Stripe</strong> keeps its own payment records under its privacy policy.

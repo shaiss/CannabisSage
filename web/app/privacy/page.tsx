@@ -312,10 +312,10 @@ export default function PrivacyPage() {
                     stores sync status metadata on your device, such as a random sync account
                     identifier, and encrypted key wraps. While sync is set up, the extension keeps a
                     local copy of the last synced data to merge changes. That copy is stored
-                    unencrypted in extension storage. Delete synced data clears it. Delete profile
-                    removes only the taste profile entry from it. Other entries stay until the next
-                    sync replaces them or you delete synced data. Unencrypted encryption keys are
-                    not stored in permanent extension storage.
+                    unencrypted in extension storage. Delete synced data clears all of it; Delete
+                    profile clears only the taste profile part; other parts are replaced on the next
+                    successful sync. Unencrypted encryption keys are not stored in permanent
+                    extension storage.
                   </td>
                 </tr>
               </tbody>
@@ -380,8 +380,8 @@ export default function PrivacyPage() {
               product deletes that item from your active saved list, and the popup&apos;s{' '}
               <strong>Delete profile</strong> button wipes the taste profile. While sync is set up,
               the extension keeps a local copy of the last synced data to merge changes. Removed
-              items stay in that copy and on the server until the next sync or until you delete
-              synced data.
+              items stay in that copy and on the server until the next successful sync or until you
+              delete synced data.
             </li>
             <li>
               <strong>On our server:</strong> CannabisSage keeps the license record (license key,
@@ -399,9 +399,9 @@ export default function PrivacyPage() {
               with the extension&apos;s own delete controls, or by uninstalling the extension or clearing
               its storage. Per-item controls on your device (for example removing a saved product)
               update your local data right away, but while sync is set up those items stay in the
-              last synced copy and on the server until the next sync or until you delete synced data.
-              Delete profile wipes the taste profile and removes only that entry from the local sync
-              copy.
+              last synced copy and on the server until the next successful sync or until you delete
+              synced data. Delete profile wipes the taste profile and clears only the taste profile
+              part of the local sync copy.
             </li>
             <li>
               <strong>Backups:</strong> Deleting synced data removes it from the live database.

@@ -70,13 +70,12 @@ separate from license or checkout email.
 
 ### Authentication information
 
-- The existing Pro license-key activation and validation flow needs its own
-  dashboard check (license key stored on device and sent to activate/validate
-  APIs; portal access uses the same key).
-- **Yes** (conservative) from the release that lets any user enable sync. Sync
-  sign-in sends a derived auth proof from the recovery key and uses a bearer
-  session token for sync API calls. Confirm the dashboard category wording
-  against the live privacy page before flipping the checkbox at enablement.
+- **Yes** regardless of sync state. Existing Pro users enter a license key that
+  the extension stores and sends to the activate and validate APIs; the same key
+  authorizes portal access (`extension/lib/csi-entitlement.js`). From the release
+  that lets any user enable sync, sync sign-in also sends a derived auth proof
+  from the recovery key and uses a bearer session token. Confirm the dashboard
+  category wording against the live privacy page before flipping any checkbox.
 
 ### User activity
 
@@ -95,10 +94,9 @@ If you turn on optional sync, the extension also stores sync status information 
 your device, such as a random sync account identifier, and encrypted key wraps.
 While sync is set up, the extension keeps a local copy of the last synced data to
 merge changes (`csi_sync_client_bases`). That copy is stored unencrypted in
-extension storage. Delete synced data clears it. Delete profile removes only the
-taste profile entry from it. Other entries stay until the next sync replaces them
-or you delete synced data. Unencrypted encryption keys are not stored in
-permanent extension storage.
+extension storage. Delete synced data clears all of it; Delete profile clears
+only the taste profile part; other parts are replaced on the next successful
+sync. Unencrypted encryption keys are not stored in permanent extension storage.
 
 ### Host: `https://cannabissage.app/*` (addition when sync ships)
 
@@ -122,7 +120,9 @@ The data is encrypted on your device before it is sent.
 Source of truth for what sync uploads: `extension/lib/csi-sync-client.js`
 `SYNC_STORES` reads these `chrome.storage.local` keys and encrypts the stored
 value as the record payload. Fields below are what those stored values contain
-when written by the extension.
+when written by the extension. Encrypted record envelopes also carry
+`record_type` and `schema_version` (`extension/lib/csi-sync-crypto.js`) inside
+the ciphertext with the payload.
 
 Legend for CWS-relevant flags:
 
@@ -168,9 +168,6 @@ Object. Schema v2 via `CSI.profile.normalize` (`extension/lib/csi-profile.js`).
 | `dealsOnly` | boolean | user prefs | No | No | No |
 | `boughtBefore` | object | user bought-before flags | No | n/a | No |
 | `boughtBefore[<productUrl>]` | `"rebuy"\|"fine"\|"never"` | user flag; **key is allowlisted product URL** | No | Yes | No |
-
-Encrypted record envelopes also carry `record_type` and `schema_version`
-(`extension/lib/csi-sync-crypto.js`) inside the ciphertext with the payload.
 
 ### 2. `taste_map` (`csi_taste_map`)
 
@@ -272,10 +269,9 @@ Object. Normalized by `CSI.digest.normalizeWatch` (`extension/lib/csi-digest.js`
 | `compare` | Yes (`name`, chem) | Yes | No |
 | `saved_watch` | Yes (`name`) | Yes | Yes (`seenAt`) |
 
-Once any user can enable sync in a shipped build: Health **Yes**, Website content
-**Yes**, Web history **Yes**, and (conservative) Authentication information **Yes**
-and User activity **Yes**. While sync remains locked off in every shipped build:
-Health, Website content, Web history, and User activity stay **No**. Authentication
-information still needs its own check for the existing license-key flow. Confirm
-Authentication information and User activity against the live privacy page before
-enablement.
+Authentication information is **Yes** regardless of sync state because of the
+existing license-key flow. Once any user can enable sync in a shipped build:
+Health **Yes**, Website content **Yes**, Web history **Yes**, and (conservative)
+User activity **Yes**. While sync remains locked off in every shipped build:
+Health, Website content, Web history, and User activity stay **No**. Confirm User
+activity against the live privacy page before enablement.

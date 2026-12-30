@@ -2,7 +2,9 @@
 
 Prepared text for the Chrome Web Store Developer Dashboard Privacy Practices
 fields. This file is documentation only. It is **not** entered in the dashboard.
-Dashboard edits are a separate enablement step after sync is approved for users.
+Sync-related dashboard edits are a separate enablement step after sync is approved
+for users. Confirm the existing license-key (Authentication information) answer
+independently of sync.
 
 Privacy policy URL: `https://cannabissage.app/privacy`
 
@@ -46,8 +48,8 @@ separate from license or checkout email.
 
 ### Health
 
-- **No** only while sync is compiled out or locked off in every shipped build
-  (current state).
+- Builds with sync locked off: not set here; keep the currently published
+  dashboard answer until the sync-enabling release.
 - **Yes** from the release that lets any user enable sync. Synced taste-profile
   and related preference data can include cannabinoid, terpene, format, goal, and
   bought-before preferences. Do not answer No for that release on the theory that
@@ -79,8 +81,8 @@ separate from license or checkout email.
 
 ### User activity
 
-- **No** only while sync is compiled out or locked off in every shipped build
-  (current state).
+- Builds with sync locked off: not set here; keep the currently published
+  dashboard answer until the sync-enabling release.
 - **Yes** (conservative) from the release that lets any user enable sync. Sync
   creates sign-in sessions and updates per-item store times and versions when
   synced data changes. Confirm the dashboard category wording against the live
@@ -272,6 +274,7 @@ Object. Normalized by `CSI.digest.normalizeWatch` (`extension/lib/csi-digest.js`
 Authentication information is **Yes** regardless of sync state because of the
 existing license-key flow. Once any user can enable sync in a shipped build:
 Health **Yes**, Website content **Yes**, Web history **Yes**, and (conservative)
-User activity **Yes**. While sync remains locked off in every shipped build:
-Health, Website content, Web history, and User activity stay **No**. Confirm User
-activity against the live privacy page before enablement.
+User activity **Yes**. This file does not set answers for builds where sync is
+locked off; those dashboard answers stay as currently published until the
+sync-enabling release. Confirm User activity against the live privacy page before
+enablement.

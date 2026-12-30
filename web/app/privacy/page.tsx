@@ -394,7 +394,7 @@ export default function PrivacyPage() {
             <li>
               <strong>Synced data:</strong> If you use &quot;Delete synced data&quot;, CannabisSage deletes
               your sync account and its encrypted items and encrypted keys from the live database,
-              and clears the whole local sync copy on your device. This asks for your recovery key as
+              and, once the server confirms, clears the whole local sync copy on your device. This asks for your recovery key as
               confirmation. Data on your device is otherwise separate and stays until you remove it
               with the extension&apos;s own delete controls, or by uninstalling the extension or clearing
               its storage. Per-item controls on your device (for example removing a saved product)

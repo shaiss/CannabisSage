@@ -93,7 +93,7 @@ What it does not do
 • Remote code / sideloaded plugins
 
 Privacy
-• See PRIVACY.md — retailer page reads, optional license email if you already have a Pro key, on-device storage; optional encrypted sync when available (off by default)
+• See PRIVACY.md — retailer page reads, optional license email if you already have a Pro key, on-device storage; optional encrypted sync when available (off by default; can include encrypted product names and URLs from compare/save)
 
 Packaging
 • Upload the zip from ./scripts/pack-extension.sh

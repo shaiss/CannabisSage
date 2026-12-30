@@ -122,9 +122,11 @@ export default function PrivacyPage() {
             optional sync, CannabisSage creates an encryption key on your device. Your taste profile
             (including bought-before flags), taste-map preferences, listing filters, compare
             selections, and saved products and digest are encrypted on your device before they are
-            sent to the CannabisSage server. The server stores the encrypted data and encrypted
-            copies of the keys. It does not receive your sync passphrase, your recovery key, or the
-            unencrypted data, and CannabisSage cannot decrypt it.
+            sent to the CannabisSage server. Those encrypted payloads can include product names and
+            product page URLs from compare selections, saved products, and bought-before flags, plus
+            observation times for saved products you browse. The server stores the encrypted data and
+            encrypted copies of the keys. It does not receive your sync passphrase, your recovery
+            key, or the unencrypted data, and CannabisSage cannot decrypt it.
           </p>
           <p>
             The server does store limited information needed to run sync: a random account

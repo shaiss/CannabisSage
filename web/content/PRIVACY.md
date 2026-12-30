@@ -23,11 +23,9 @@ When you use CannabisSage on a supported store page:
 
 Optional sync is not available yet. Sync is off unless you turn it on. If you turn on optional sync, CannabisSage creates an encryption key on your device. Your taste profile (including bought-before flags), taste-map preferences, listing filters, compare selections, and saved products and digest are encrypted on your device before they are sent to the CannabisSage server. Those encrypted payloads can include product names and product page URLs from compare selections, saved products, and bought-before flags, plus observation times for saved products you browse. The server stores the encrypted data and encrypted copies of the keys. It does not receive your sync passphrase, your recovery key, or the unencrypted data, and CannabisSage cannot decrypt it.
 
-The server does store limited information needed to run sync: a random account identifier that is not your email and is not linked to a license or checkout email, sign-in session records, and for each encrypted item a random item identifier, its encrypted size (padded to a fixed size), a version number, and the time it was stored, rounded to the minute. This information can show how many items are stored and when they change, but not what they contain.
+The server does store limited information needed to run sync: a random account identifier that is not your email and is not linked to a license or checkout email, sign-in session records, and for each encrypted item a random item identifier, a type slot that distinguishes item kinds (for example taste profile or compare), its encrypted size (padded to one of several fixed sizes), a version number, and the time it was stored, rounded to the minute. This information can show which kinds of items are stored and when they change, but not what they contain.
 
-To use sync on another device, you unlock it with your sync passphrase or your recovery key. If you lose every unlocked device, your passphrase, and your recovery key, the synced data cannot be recovered by anyone, including CannabisSage.
-
-You can export your synced data from the extension as a file. The export is created on your device.
+To use sync on another device, you sign in with your recovery key. Then you unlock the synced data on that device with your sync passphrase or your recovery key. If you lose every unlocked device, your passphrase, and your recovery key, the synced data cannot be recovered by anyone, including CannabisSage.
 
 Sync sign-in is separate from Pro. Turning on sync does not link synced data to your license or the email used to buy Pro.
 
@@ -61,7 +59,7 @@ CannabisSage does **not**:
 | `https://cannabissage.app/*` | Primary production origin: entitlement activate/validate against the CannabisSage API; Manage opens the account page (a stored license key is included in the URL fragment); remote denylist JSON; public partners JSON. If you turn on optional sync, encrypted sync API requests also go here. |
 | `https://cannabissage.vercel.app/*` | Declared as an alternate address for the same entitlement APIs, denylist JSON, and partners JSON. The extension does not use it by default: its API base is `https://cannabissage.app`, and requests go to another base only if `csi_api_base` is set to it. |
 | Optional `https://*.vercel.app/*` | Declared as an optional host permission for CannabisSage preview deployments. The extension never requests it at runtime (no code calls the permissions API), so it is not granted during normal use. |
-| `storage` | Persist compare, saved products and the on-device restock/deal digest, prefs, optional local taste profile, filters, cache, denylist cache, partners cache, and license entitlement on device. If you turn on optional sync, the extension also stores sync status metadata on your device, such as a random sync account identifier. Encryption keys are not stored in permanent extension storage. |
+| `storage` | Persist compare, saved products and the on-device restock/deal digest, prefs, optional local taste profile, filters, cache, denylist cache, partners cache, and license entitlement on device. If you turn on optional sync, the extension also stores sync status metadata on your device, such as a random sync account identifier, and encrypted key wraps. Unencrypted encryption keys are not stored in permanent extension storage. |
 
 The Chrome Web Store package does not include localhost host permissions. Unpacked local development can add `http://localhost:3000/*` and `https://localhost:3000/*` via `scripts/prepare-unpacked-dev.sh` (dev overlay); that path is never used by the store pack step.
 
@@ -80,7 +78,7 @@ The Chrome Web Store package does not include localhost host permissions. Unpack
 - **On our server:** CannabisSage keeps the license record (license key, status, Stripe customer and subscription ids, period end, and checkout email) for as long as the license exists. The website code does not delete it automatically. You can ask for your license record to be deleted by emailing [support@cannabissage.app](mailto:support@cannabissage.app). We do not state a deletion timeline here.
 - **Synced data:** If you use “Delete synced data”, CannabisSage deletes your sync account and its encrypted items and encrypted keys from the live database. This asks for your recovery key as confirmation. Data on your device is separate and stays until you remove it with the extension’s own delete controls, or by uninstalling the extension or clearing its storage.
 - **Backups:** Deleting synced data removes it from the live database. Copies can remain in the database provider’s point-in-time recovery history for up to 6 hours after deletion, and are then removed automatically. Those copies stay encrypted and cannot be read without your sync passphrase or recovery key.
-- **Server logs:** Server request logs are kept for up to 30 days and never contain your synced data or request bodies. Request logs record routes, status, and timing, not record contents.
+- **Server logs:** Server request logs are kept for up to 30 days and never contain your synced data or request bodies. Request logs record routes, status, timing, and standard request metadata such as IP address and user agent; they do not record contents.
 - **Stripe** keeps its own payment records under its privacy policy.
 
 ## Children

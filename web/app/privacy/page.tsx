@@ -131,19 +131,17 @@ export default function PrivacyPage() {
           <p>
             The server does store limited information needed to run sync: a random account
             identifier that is not your email and is not linked to a license or checkout email,
-            sign-in session records, and for each encrypted item a random item identifier, its
-            encrypted size (padded to a fixed size), a version number, and the time it was stored,
-            rounded to the minute. This information can show how many items are stored and when they
-            change, but not what they contain.
+            sign-in session records, and for each encrypted item a random item identifier, a type
+            slot that distinguishes item kinds (for example taste profile or compare), its encrypted
+            size (padded to one of several fixed sizes), a version number, and the time it was
+            stored, rounded to the minute. This information can show which kinds of items are stored
+            and when they change, but not what they contain.
           </p>
           <p>
-            To use sync on another device, you unlock it with your sync passphrase or your recovery
-            key. If you lose every unlocked device, your passphrase, and your recovery key, the
-            synced data cannot be recovered by anyone, including CannabisSage.
-          </p>
-          <p>
-            You can export your synced data from the extension as a file. The export is created on
-            your device.
+            To use sync on another device, you sign in with your recovery key. Then you unlock the
+            synced data on that device with your sync passphrase or your recovery key. If you lose
+            every unlocked device, your passphrase, and your recovery key, the synced data cannot be
+            recovered by anyone, including CannabisSage.
           </p>
           <p>
             Sync sign-in is separate from Pro. Turning on sync does not link synced data to your
@@ -308,7 +306,8 @@ export default function PrivacyPage() {
                     optional local taste profile, filters, cache, denylist cache, partners cache, and
                     license entitlement on device. If you turn on optional sync, the extension also
                     stores sync status metadata on your device, such as a random sync account
-                    identifier. Encryption keys are not stored in permanent extension storage.
+                    identifier, and encrypted key wraps. Unencrypted encryption keys are not stored
+                    in permanent extension storage.
                   </td>
                 </tr>
               </tbody>
@@ -396,8 +395,9 @@ export default function PrivacyPage() {
             </li>
             <li>
               <strong>Server logs:</strong> Server request logs are kept for up to 30 days and never
-              contain your synced data or request bodies. Request logs record routes, status, and
-              timing, not record contents.
+              contain your synced data or request bodies. Request logs record routes, status, timing,
+              and standard request metadata such as IP address and user agent; they do not record
+              contents.
             </li>
             <li>
               <strong>Stripe</strong> keeps its own payment records under its privacy policy.

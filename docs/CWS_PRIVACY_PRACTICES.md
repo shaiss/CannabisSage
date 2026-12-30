@@ -33,7 +33,9 @@ Keep all three certifications:
 
 Add this statement wherever the dashboard allows clarifying text: sync data is
 opt-in, end-to-end encrypted on the device before upload, and unreadable by
-CannabisSage. The server stores only ciphertext and wrapped keys. The sync
+CannabisSage. Synced payload contents are stored only as ciphertext and wrapped
+keys; the server also stores limited sync metadata (account identifier, session
+records, item type slot, padded size, version, and rounded timestamps). The sync
 account is separate from license or checkout email.
 
 ## Data usage checkboxes (sync-aware)
@@ -67,8 +69,8 @@ account is separate from license or checkout email.
 ### `storage` (addition when sync ships)
 
 If you turn on optional sync, the extension also stores sync status information on
-your device, such as a random sync account identifier. Encryption keys are not
-stored in permanent extension storage.
+your device, such as a random sync account identifier, and encrypted key wraps.
+Unencrypted encryption keys are not stored in permanent extension storage.
 
 ### Host: `https://cannabissage.app/*` (addition when sync ships)
 

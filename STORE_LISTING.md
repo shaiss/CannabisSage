@@ -72,7 +72,7 @@ Free features:
 • Hover tooltips and basic chem badges
 • Compare tray (up to 3 products)
 • Product detail panel on supported menus
-• Optional on-device taste profile (opt-in; never leaves the browser)
+• Optional on-device taste profile (opt-in; stays on device unless you turn on optional sync when available)
 
 Pro features (coming soon; not available for purchase yet):
 • Taste-map match, listing filters & sort

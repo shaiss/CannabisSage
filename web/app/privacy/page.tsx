@@ -87,7 +87,7 @@ export default function PrivacyPage() {
               products, the digest, and the taste profile stay in your browser unless you turn on
               optional sync. They are not included in entitlement or denylist/partners requests. If
               you turn on sync, the extension encrypts them on your device before sending them, as
-              described under “Optional sync” below. CannabisSage does not poll menus in the
+              described under &quot;Optional sync&quot; below. CannabisSage does not poll menus in the
               background for alerts.
             </li>
             <li>
@@ -381,15 +381,15 @@ export default function PrivacyPage() {
               a deletion timeline here.
             </li>
             <li>
-              <strong>Synced data:</strong> If you use “Delete synced data”, CannabisSage deletes
+              <strong>Synced data:</strong> If you use &quot;Delete synced data&quot;, CannabisSage deletes
               your sync account and its encrypted items and encrypted keys from the live database.
               This asks for your recovery key as confirmation. Data on your device is separate and
-              stays until you remove it with the extension’s own delete controls, or by uninstalling
+              stays until you remove it with the extension&apos;s own delete controls, or by uninstalling
               the extension or clearing its storage.
             </li>
             <li>
               <strong>Backups:</strong> Deleting synced data removes it from the live database.
-              Copies can remain in the database provider’s point-in-time recovery history for up to 6
+              Copies can remain in the database provider&apos;s point-in-time recovery history for up to 6
               hours after deletion, and are then removed automatically. Those copies stay encrypted
               and cannot be read without your sync passphrase or recovery key.
             </li>

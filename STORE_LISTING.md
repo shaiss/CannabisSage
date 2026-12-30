@@ -72,7 +72,7 @@ Free features:
 • Hover tooltips and basic chem badges
 • Compare tray (up to 3 products)
 • Product detail panel on supported menus
-• Optional on-device taste profile (opt-in; stays on device unless you turn on optional sync when available)
+- Optional on-device taste profile (opt-in; stays on device unless you turn on optional sync when available)
 
 Pro features (coming soon; not available for purchase yet):
 • Taste-map match, listing filters & sort
@@ -93,7 +93,7 @@ What it does not do
 • Remote code / sideloaded plugins
 
 Privacy
-• See PRIVACY.md — retailer page reads, optional license email if you already have a Pro key, on-device storage; optional encrypted sync when available (off by default; can include encrypted product names and URLs from compare/save)
+- See PRIVACY.md - retailer page reads, optional license email if you already have a Pro key, on-device storage; optional encrypted sync when available (off by default; can include encrypted product names and URLs from compare/save)
 
 Packaging
 • Upload the zip from ./scripts/pack-extension.sh

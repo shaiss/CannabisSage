@@ -84,9 +84,7 @@ The data is encrypted on your device before it is sent.
    text.
 2. Do not enable sync for users until disclosures and remaining enablement items
    are complete.
-3. Do not state whether HIPAA, state consumer-health laws, or the FTC Health
-   Breach Notification Rule apply.
-4. Re-check the appendix against `extension/lib/csi-sync-client.js` `SYNC_STORES`
+3. Re-check the appendix against `extension/lib/csi-sync-client.js` `SYNC_STORES`
    and the storage/profile/digest writers before flipping any checkbox to Yes.
 
 ---
@@ -140,7 +138,7 @@ Object. Schema v2 via `CSI.profile.normalize` (`extension/lib/csi-profile.js`).
 | `watchedStores` | string[] store ids | user prefs | No | No | No |
 | `dealTier` | string enum | user prefs | No | No | No |
 | `dealsOnly` | boolean | user prefs | No | No | No |
-| `boughtBefore` | object | user bought-before flags | No | — | No |
+| `boughtBefore` | object | user bought-before flags | No | n/a | No |
 | `boughtBefore[<productUrl>]` | `"rebuy"\|"fine"\|"never"` | user flag; **key is allowlisted product URL** | No | Yes | No |
 
 A disabled bare profile may be stored as `{ enabled: false }` only.
@@ -190,10 +188,10 @@ Object. Normalized by `CSI.digest.normalizeWatch` (`extension/lib/csi-digest.js`
 
 | Field | Type | Source | Retailer text | URL | Visit ts |
 | --- | --- | --- | --- | --- | --- |
-| `items` | object[] (max 40) | user-saved products | — | — | — |
-| `byUrl` | object keyed by product URL | commercial observations while browsing | — | Yes (keys) | — |
+| `items` | object[] (max 40) | user-saved products | n/a | n/a | n/a |
+| `byUrl` | object keyed by product URL | commercial observations while browsing | n/a | Yes (keys) | n/a |
 | `lastIssuedAt` | number\|null (ms) | digest issuance clock | No | No | No |
-| `issued` | object\|null | last issued digest snapshot | — | — | — |
+| `issued` | object\|null | last issued digest snapshot | n/a | n/a | n/a |
 
 #### `items[i]`
 

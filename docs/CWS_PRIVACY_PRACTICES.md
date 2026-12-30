@@ -70,8 +70,9 @@ separate from license or checkout email.
 
 ### Authentication information
 
-- **No** only while sync is compiled out or locked off in every shipped build
-  (current state).
+- The existing Pro license-key activation and validation flow needs its own
+  dashboard check (license key stored on device and sent to activate/validate
+  APIs; portal access uses the same key).
 - **Yes** (conservative) from the release that lets any user enable sync. Sync
   sign-in sends a derived auth proof from the recovery key and uses a bearer
   session token for sync API calls. Confirm the dashboard category wording
@@ -94,9 +95,10 @@ If you turn on optional sync, the extension also stores sync status information 
 your device, such as a random sync account identifier, and encrypted key wraps.
 While sync is set up, the extension keeps a local copy of the last synced data to
 merge changes (`csi_sync_client_bases`). That copy is stored unencrypted in
-extension storage and is cleared when you use Delete synced data or Delete
-profile, or replaced on the next sync. Unencrypted encryption keys are not stored
-in permanent extension storage.
+extension storage. Delete synced data clears it. Delete profile removes only the
+taste profile entry from it. Other entries stay until the next sync replaces them
+or you delete synced data. Unencrypted encryption keys are not stored in
+permanent extension storage.
 
 ### Host: `https://cannabissage.app/*` (addition when sync ships)
 
@@ -273,5 +275,7 @@ Object. Normalized by `CSI.digest.normalizeWatch` (`extension/lib/csi-digest.js`
 Once any user can enable sync in a shipped build: Health **Yes**, Website content
 **Yes**, Web history **Yes**, and (conservative) Authentication information **Yes**
 and User activity **Yes**. While sync remains locked off in every shipped build:
-those stay **No**. Confirm Authentication information and User activity against
-the live privacy page before enablement.
+Health, Website content, Web history, and User activity stay **No**. Authentication
+information still needs its own check for the existing license-key flow. Confirm
+Authentication information and User activity against the live privacy page before
+enablement.

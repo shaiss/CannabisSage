@@ -40,7 +40,11 @@
   const DEFAULT_PAGE_LIMIT = 50;
   const RECORD_PAGE_LIMIT = 32;
   const MAX_CONFLICT_RETRIES = 3;
-  const MAX_PAGE_ROUNDS = 64;
+  // List paging continues until the server omits next_cursor. A repeated cursor
+  // is treated as a failed download so a buggy page cannot loop forever.
+  function assertCursorAdvanced(previous, next) {
+    if (next && previous && next === previous) throw SyncClientError('download_failed');
+  }
   const HEX = '0123456789abcdef';
 
   let apiBaseOverride = null;
@@ -1673,8 +1677,15 @@
         slotToRecordType: slotToRecordType
       });
       const remotePayload = decrypted.payload;
-      const bases = await loadBases();
-      const decision = mergePayloads(bases[opts.recordId], localPayload, remotePayload);
+      // Restore rewrite uploads run before the accepted restore payload is
+      // written as the durable merge base. Callers pass that payload here so a
+      // 409 still three-way merges instead of treating a missing base as conflict.
+      let mergeBase = opts.mergeBase;
+      if (!Object.prototype.hasOwnProperty.call(opts, 'mergeBase')) {
+        const bases = await loadBases();
+        mergeBase = bases[opts.recordId];
+      }
+      const decision = mergePayloads(mergeBase, localPayload, remotePayload);
       payload = decision.payload;
       merged = decision.merged;
       recordType = opts.recordType || decrypted.record_type;
@@ -1759,7 +1770,7 @@
     const out = [];
     let cursor = null;
     const limit = pageLimit || DEFAULT_PAGE_LIMIT;
-    for (let round = 0; round < MAX_PAGE_ROUNDS; round++) {
+    for (;;) {
       const q =
         path +
         '?limit=' +
@@ -1773,6 +1784,7 @@
         out.push(res.body[collectionKey][i]);
       }
       if (!res.body.next_cursor) break;
+      assertCursorAdvanced(cursor, res.body.next_cursor);
       cursor = res.body.next_cursor;
     }
     return out;
@@ -1790,8 +1802,7 @@
     let tombstoneCursor = null;
     let needRecords = true;
     let needTombstones = true;
-    for (let round = 0; round < MAX_PAGE_ROUNDS; round++) {
-      if (!needRecords && !needTombstones) break;
+    while (needRecords || needTombstones) {
       const params = ['limit=' + RECORD_PAGE_LIMIT];
       if (needRecords && recordCursor) {
         params.push('cursor=' + encodeURIComponent(recordCursor));
@@ -1806,17 +1817,20 @@
       if (needRecords) {
         if (!Array.isArray(res.body.records)) throw SyncClientError('download_failed');
         for (let i = 0; i < res.body.records.length; i++) records.push(res.body.records[i]);
-        if (res.body.next_cursor) recordCursor = res.body.next_cursor;
-        else needRecords = false;
+        if (res.body.next_cursor) {
+          assertCursorAdvanced(recordCursor, res.body.next_cursor);
+          recordCursor = res.body.next_cursor;
+        } else needRecords = false;
       }
       if (needTombstones) {
         const page = Array.isArray(res.body.tombstones) ? res.body.tombstones : [];
         for (let i = 0; i < page.length; i++) tombstones.push(page[i]);
-        if (res.body.tombstone_next_cursor) tombstoneCursor = res.body.tombstone_next_cursor;
-        else needTombstones = false;
+        if (res.body.tombstone_next_cursor) {
+          assertCursorAdvanced(tombstoneCursor, res.body.tombstone_next_cursor);
+          tombstoneCursor = res.body.tombstone_next_cursor;
+        } else needTombstones = false;
       }
     }
-    if (needRecords || needTombstones) throw SyncClientError('download_failed');
     return { records: records, tombstones: tombstones };
   }
 
@@ -2167,7 +2181,8 @@
           payload: mergedAgain,
           localPayload: currentAfterUpload,
           expectedRecordVersion: uploadedVersion,
-          persistBase: false
+          persistBase: false,
+          mergeBase: uploadedPayload
         });
         uploadedPayload = rewritten.payload !== undefined ? rewritten.payload : mergedAgain;
         uploadedVersion = rewritten.recordVersion;
@@ -2401,7 +2416,8 @@
           payload: mergedAgain,
           localPayload: currentAfterUpload,
           expectedRecordVersion: uploadedVersion,
-          persistBase: false
+          persistBase: false,
+          mergeBase: uploadedPayload
         });
         uploadedPayload = rewritten.payload !== undefined ? rewritten.payload : mergedAgain;
         uploadedVersion = rewritten.recordVersion;

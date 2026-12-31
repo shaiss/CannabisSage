@@ -216,7 +216,14 @@
     if (!hasLegacy) return emptyState();
     const migrated = migrateLegacyRoot(got);
     await storageSet(local, { [STATE_KEY]: migrated });
-    await storageRemove(local, LEGACY_KEYS);
+    // Keep the legacy rotation snapshot until the journal load/save path
+    // consumes it. Deleting it here loses an in-flight rollback after upgrade.
+    await storageRemove(
+      local,
+      LEGACY_KEYS.filter(function (key) {
+        return key !== LEGACY_ROTATION_ROLLBACK_KEY;
+      })
+    );
     return migrated;
   }
 
@@ -575,13 +582,15 @@
 
   function openRollbackDb() {
     const idb = global.indexedDB;
+    // Local storage is the journal only when IndexedDB is absent. If IndexedDB
+    // exists but fails to open, abort instead of forking a second snapshot.
     if (!idb || typeof idb.open !== 'function') return Promise.resolve(null);
-    return new Promise(function (resolve) {
+    return new Promise(function (resolve, reject) {
       let req;
       try {
         req = idb.open(ROTATION_JOURNAL_DB, 1);
       } catch (e) {
-        resolve(null);
+        reject(SyncStateError());
         return;
       }
       req.onupgradeneeded = function () {
@@ -592,7 +601,7 @@
         resolve(req.result);
       };
       req.onerror = function () {
-        resolve(null);
+        reject(SyncStateError());
       };
     });
   }
@@ -622,25 +631,41 @@
     });
   }
 
+  async function readLocalRollbackSnapshot() {
+    const local = storageArea('local');
+    if (!local) return null;
+    const got = await storageGet(local, [LEGACY_ROTATION_ROLLBACK_KEY]);
+    const legacy = got[LEGACY_ROTATION_ROLLBACK_KEY];
+    return legacy && typeof legacy === 'object' ? legacy : null;
+  }
+
   async function loadRotationRollback() {
+    // A local snapshot written after an IndexedDB save is the later journal,
+    // because a successful IndexedDB write always removes the local key.
+    const localSnap = await readLocalRollbackSnapshot();
     const db = await openRollbackDb();
     if (db) {
       try {
+        if (localSnap) {
+          const tx = db.transaction('journal', 'readwrite');
+          const done = idbTransactionDone(tx);
+          tx.objectStore('journal').put(localSnap, ROTATION_ROLLBACK_KEY);
+          await done;
+          const local = storageArea('local');
+          if (local) await storageRemove(local, [LEGACY_ROTATION_ROLLBACK_KEY]);
+          return localSnap;
+        }
         const tx = db.transaction('journal', 'readonly');
         const done = idbTransactionDone(tx);
         const row = await idbRequest(tx.objectStore('journal').get(ROTATION_ROLLBACK_KEY));
         await done;
         if (row && typeof row === 'object') return row;
+        return null;
       } finally {
         db.close();
       }
     }
-    const local = storageArea('local');
-    if (!local) return null;
-    const got = await storageGet(local, [LEGACY_ROTATION_ROLLBACK_KEY, STATE_KEY]);
-    const legacy = got[LEGACY_ROTATION_ROLLBACK_KEY];
-    if (legacy && typeof legacy === 'object') return legacy;
-    return null;
+    return localSnap;
   }
 
   async function saveRotationRollback(snapshot) {

@@ -24,9 +24,10 @@ Source builds keep `SYNC_VAULT_ENABLED = false`. The harness opts in through
 
 ```bash
 cd web && npm ci
+export SYNC_CI_ADMIN_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres
+export SYNC_DATABASE_URL=postgres://sync_app:sync_app_ci@127.0.0.1:5432/cannabissage_sync_ci
 node ../web/scripts/apply-sync-schema-ci.mjs
-SYNC_DATABASE_URL=postgres://sync_app:sync_app_ci@127.0.0.1:5432/cannabissage_sync_ci \
-  node ../scripts/e2e-sync-chrome.mjs
+node ../scripts/e2e-sync-chrome.mjs
 ```
 
 ## CI

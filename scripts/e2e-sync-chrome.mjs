@@ -36,6 +36,8 @@ try {
   const dbHost = (parsedDb.hostname || '').toLowerCase();
   if (
     (parsedDb.protocol !== 'postgres:' && parsedDb.protocol !== 'postgresql:') ||
+    parsedDb.searchParams.has('host') ||
+    parsedDb.searchParams.has('hostaddr') ||
     (dbHost !== '127.0.0.1' && dbHost !== 'localhost' && dbHost !== '::1' && dbHost !== '[::1]')
   ) {
     console.error('SYNC_DATABASE_URL must be a loopback Postgres URL');
@@ -560,11 +562,15 @@ async function main() {
       });
       // Align with remote before intentional delete + recreate.
       await client.syncNow();
+      const beforeDelete = await client.downloadAndDecryptRecords();
+      const tasteBefore = beforeDelete.find((row) => row.record_type === 'taste_profile');
       await chrome.storage.local.remove('csi_taste_profile');
       await client.forgetRecordType('taste_profile');
       await client.syncNow();
       const afterDelete = await client._testOnly.downloadRecordsAndServerTombstones();
-      const liveTaste = afterDelete.records.filter((row) => row.record_type === 'taste_profile');
+      const liveTaste = afterDelete.records.filter(
+        (row) => tasteBefore && row.record_id === tasteBefore.record_id
+      );
       await chrome.storage.local.set({
         csi_taste_profile: {
           schemaVersion: 2,

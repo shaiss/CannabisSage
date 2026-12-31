@@ -1635,16 +1635,16 @@ async function main() {
     };
     const restoreFetch = api.fetchFn;
     let editedDuringRestore = false;
+    let peerUpdatedAfterRestore = false;
     client._testOnly.setFetch(async (url, init) => {
       const path = new URL(url).pathname;
-      if (
-        !editedDuringRestore &&
+      const isRestorePut =
         path === '/api/sync/records' &&
         init &&
         init.method === 'PUT' &&
         init.body &&
-        String(init.body).includes('"restore_deleted":true')
-      ) {
+        String(init.body).includes('"restore_deleted":true');
+      if (!editedDuringRestore && isRestorePut) {
         editedDuringRestore = true;
         chrome.storage.local._store.csi_taste_profile = {
           schemaVersion: 2,
@@ -1655,14 +1655,46 @@ async function main() {
           boughtBefore: {}
         };
       }
-      return restoreFetch(url, init);
+      const res = await restoreFetch(url, init);
+      if (isRestorePut && res && res.ok && !peerUpdatedAfterRestore) {
+        peerUpdatedAfterRestore = true;
+        const chromePeer = makeChromeMock();
+        const peer = loadClient(chromePeer, restoreFetch);
+        peer.client._testOnly.setEnabled(true);
+        peer.vault._testOnly.setEnabled(true);
+        await peer.client.login({
+          authSubject: reg.authSubject,
+          recoveryKey: recovery.display,
+          vaultRecoveryKey: prepared.recoveryDisplay,
+          passphrase: PASSPHRASE
+        });
+        await peer.client.syncNow();
+        chromePeer.storage.local._store.csi_taste_profile = {
+          schemaVersion: 2,
+          goals: ['calm', 'relaxation'],
+          note: 'restore-start',
+          updatedAt: 32,
+          rev: 32,
+          boughtBefore: {}
+        };
+        const peerSynced = await peer.client.syncNow();
+        assert(peerSynced.ok, 'peer updates the restored profile before the rewrite upload');
+      }
+      return res;
     });
     const restoreRaced = await client.syncNow();
     client._testOnly.setFetch(restoreFetch);
-    assert(restoreRaced.ok && editedDuringRestore, 'sync saw an edit during restore');
+    assert(
+      restoreRaced.ok && editedDuringRestore && peerUpdatedAfterRestore,
+      'sync saw an edit during restore and a concurrent peer update'
+    );
     assert(
       chrome.storage.local._store.csi_taste_profile.note === 'during-restore',
       'restore adopt keeps a profile edit saved during restore_deleted'
+    );
+    assert(
+      chrome.storage.local._store.csi_taste_profile.goals.indexOf('relaxation') !== -1,
+      'restore rewrite 409 merges against the accepted restore payload'
     );
 
     const beforeLimit = (await client.downloadAndDecryptRecords()).find(
@@ -2264,6 +2296,62 @@ async function main() {
         live.record_ids.indexOf('44444444-4444-4444-8444-444444444444') !== -1,
       'stale forget clear does not drop a concurrent live-account marker'
     );
+  }
+
+  {
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, state: store } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    chrome.storage.local._store.csi_sync_client_meta = {
+      account_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      auth_subject: 'a'.repeat(32)
+    };
+    chrome.storage.local._store.csi_sync_client_rotation_rollback = {
+      rotationId: 'legacy-rot',
+      phase: 'wraps_deleted',
+      uploaded: [],
+      records: []
+    };
+    const migrated = await store.loadState();
+    assert(migrated && migrated.v === 1, 'legacy keys migrate into versioned state');
+    assert(
+      chrome.storage.local._store.csi_sync_client_rotation_rollback &&
+        chrome.storage.local._store.csi_sync_client_rotation_rollback.phase === 'wraps_deleted',
+      'migration keeps the legacy rotation rollback snapshot'
+    );
+    const loaded = await store.loadRotationRollback();
+    assert(
+      loaded && loaded.rotationId === 'legacy-rot',
+      'journal load still reads the preserved rollback snapshot'
+    );
+  }
+
+  {
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const prepared = await vault.prepareSetup();
+    await vault.completeSetup({
+      passphrase: PASSPHRASE,
+      recoveryKeySavedConfirmed: true,
+      recoveryConfirm: prepared.recoveryDisplay
+    });
+    const recovery = await sc.generateRecoveryKey();
+    const reg = await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: prepared.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    api.state.tombstones.set(reg.accountId, new Map());
+    for (let i = 0; i < 2081; i++) {
+      const id = '00000000-0000-4000-8000-' + String(i).padStart(12, '0');
+      api.state.tombstones.get(reg.accountId).set(id, { record_id: id, record_version: 1 });
+    }
+    const listed = await client._testOnly.downloadRecordsAndServerTombstones();
+    assert(listed.tombstones.length === 2081, 'tombstone download pages past the old 64-page cap');
   }
 
   console.log(`smoke-sync-client: OK (${checks} checks)`);

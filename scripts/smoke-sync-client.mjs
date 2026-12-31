@@ -218,13 +218,17 @@ function makeMockApi() {
 
     const sess = token ? state.sessions.get(token) : null;
     if (path === '/api/sync/account' && method === 'DELETE' && !sess) {
-      const accountId = body && body.account_id;
-      const live =
-        accountId &&
-        [...state.subjects.values()].some(function (row) {
-          return row.accountId === accountId;
-        });
-      if (accountId && !live) return json(404, { error: 'not_found' });
+      const subject = body && body.auth_subject;
+      const proof = body && body.auth_proof;
+      const row = subject ? state.subjects.get(subject) : null;
+      if (!row || !proof || row.proof !== proof) return json(401, { error: 'unauthorized' });
+      if (body.account_id && body.account_id !== row.accountId) {
+        return json(401, { error: 'unauthorized' });
+      }
+      const live = [...state.subjects.values()].some(function (entry) {
+        return entry.accountId === row.accountId;
+      });
+      if (!live) return json(404, { error: 'not_found' });
       return json(401, { error: 'unauthorized' });
     }
     if (!sess && path.startsWith('/api/sync/')) {
@@ -2047,10 +2051,11 @@ async function main() {
     const chrome = makeChromeMock();
     let deleteCalls = 0;
     const fetchFn = async function (url, init) {
-      const res = await api.fetchFn(url, init);
       if (String(url).indexOf('/api/sync/account') !== -1 && init && init.method === 'DELETE') {
         deleteCalls += 1;
         if (deleteCalls === 1) {
+          // Simulate a lost success: the server deletes, but the client sees 500.
+          await api.fetchFn(url, init);
           return {
             ok: false,
             status: 500,
@@ -2061,7 +2066,7 @@ async function main() {
           };
         }
       }
-      return res;
+      return api.fetchFn(url, init);
     };
     const { client, vault, crypto: sc } = loadClient(chrome, fetchFn);
     client._testOnly.setEnabled(true);
@@ -2522,8 +2527,9 @@ async function main() {
       restored && restored.payload.note === 'pre-logout',
       'keep local uploads the local profile after reconcile'
     );
+    await client.syncNow();
     const st = await client.status();
-    assert(st.lastSuccessfulSyncAt, 'status reports last successful sync');
+    assert(st.lastSuccessfulSyncAt, 'status reports last successful sync after Sync now');
     assert(st.hasUnsyncedLocalChanges === false, 'status reports no pending local changes');
   }
 

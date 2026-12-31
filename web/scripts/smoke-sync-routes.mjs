@@ -963,7 +963,9 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
       auth_proof: b64url(seeded.proof)
     })
   );
-  eq(repeatDelete.status, 404, 'repeat delete of a missing account -> 404');
+  // Subject was removed with the account, so an unauthenticated probe cannot
+  // confirm deletion without becoming an existence oracle on account_id.
+  eq(repeatDelete.status, 401, 'repeat delete without a live subject -> 401');
 });
 
 await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {

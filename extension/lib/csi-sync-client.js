@@ -310,10 +310,10 @@
       sealed.dek_key_version !== dekKeyVersion
     ) {
       // Rotation replaced the DEK; old sealed bases are unreadable by design.
-      return {};
+      return null;
     }
     const dek = keys.deks[sealed.dek_slot];
-    if (!dek) return {};
+    if (!dek) return null;
     try {
       const nonce = base64UrlToBytes(sealed.nonce);
       const ciphertext = base64UrlToBytes(sealed.ciphertext);
@@ -332,7 +332,7 @@
       const parsed = JSON.parse(new TextDecoder().decode(plaintext));
       return parsed && typeof parsed === 'object' ? parsed : {};
     } catch (e) {
-      return {};
+      return null;
     }
   }
 
@@ -346,7 +346,8 @@
     if (!root || typeof root !== 'object') return {};
     const sealed = root[accountId];
     if (sealed == null) return {};
-    return openBasesMap(accountId, sealed);
+    const opened = await openBasesMap(accountId, sealed);
+    return opened && typeof opened === 'object' ? opened : {};
   }
 
   async function saveBases(map) {
@@ -936,7 +937,9 @@
       auth_subject: existing.auth_subject || null,
       pending_auth_subject: authSubject,
       enabled_at: existing.enabled_at || Date.now(),
-      record_ids: existing.record_ids || null
+      record_ids: existing.record_ids || null,
+      reconcile_pending: !!existing.reconcile_pending,
+      last_successful_sync_at: existing.last_successful_sync_at || null
     });
 
     const reg = await apiRequest('POST', '/api/sync/auth/register', {
@@ -1110,14 +1113,20 @@
     }
     try {
       await clearBearer();
-      // After login, download/reconcile before any create-upload. Local data
-      // with no known server base must not silently recreate a deleted row.
+      // After a history-free login (for example post-logout), download/reconcile
+      // before any create-upload. Intact local sync history from a vault lock
+      // or expired session must not be treated as a blank slate.
+      const hasSyncHistory = !!(
+        meta.record_ids &&
+        typeof meta.record_ids === 'object' &&
+        Object.keys(meta.record_ids).length
+      );
       await saveMeta({
         account_id: accountId,
         auth_subject: authSubject,
         enabled_at: meta.enabled_at || Date.now(),
         record_ids: meta.record_ids || null,
-        reconcile_pending: true,
+        reconcile_pending: hasSyncHistory ? !!meta.reconcile_pending : true,
         last_successful_sync_at: meta.last_successful_sync_at || null
       });
       await saveBearer(pendingBearer);
@@ -1174,12 +1183,15 @@
         // Cleanup can retry on the next unlocked sync.
       }
     }
+    let restored = false;
     try {
-      await restoreBasesAfterRotation();
+      restored = await restoreBasesAfterRotation();
     } catch (e) {
-      // Bases sealed before the commit may need the next sync to rebuild.
+      restored = false;
     }
-    await clearRotationRollback();
+    // Keep the journal until promotion succeeds so a transient lock or
+    // storage failure can still recover the staged merge-base seal.
+    if (restored) await clearRotationRollback();
   }
 
   async function readAccountSeal(storageKey) {
@@ -1208,7 +1220,9 @@
       return null;
     }
     const opened = await openBasesMap(accountId, sealed);
-    return opened && typeof opened === 'object' ? opened : null;
+    // null means the seal could not be opened; do not treat that as empty.
+    if (opened == null) return null;
+    return typeof opened === 'object' ? opened : null;
   }
 
   async function savePendingBases(map, keys) {
@@ -1229,7 +1243,23 @@
   async function clearPendingBases() {
     const local = storageArea('local');
     if (!local) return;
-    await storageRemove(local, [LOCAL_BASES_PENDING_KEY]);
+    const accountId = await currentAccountId();
+    if (!accountId) {
+      await storageRemove(local, [LOCAL_BASES_PENDING_KEY]);
+      return;
+    }
+    const got = await storageGet(local, [LOCAL_BASES_PENDING_KEY]);
+    const root =
+      got[LOCAL_BASES_PENDING_KEY] && typeof got[LOCAL_BASES_PENDING_KEY] === 'object'
+        ? got[LOCAL_BASES_PENDING_KEY]
+        : null;
+    if (!root || !Object.prototype.hasOwnProperty.call(root, accountId)) return;
+    delete root[accountId];
+    if (Object.keys(root).length === 0) {
+      await storageRemove(local, [LOCAL_BASES_PENDING_KEY]);
+      return;
+    }
+    await storageSet(local, { [LOCAL_BASES_PENDING_KEY]: root });
   }
 
   async function restoreBasesAfterRotation() {
@@ -1237,25 +1267,32 @@
     if (pending) {
       await saveBases(pending);
       await clearPendingBases();
-      return;
+      return true;
     }
-    const sealed = await readAccountSeal(LOCAL_BASES_KEY);
-    if (!sealed) {
+    const sealed = await readAccountSeal(LOCAL_BASES_PENDING_KEY);
+    if (sealed) {
+      // Pending seal exists but could not be opened yet; keep retrying.
+      return false;
+    }
+    const liveSeal = await readAccountSeal(LOCAL_BASES_KEY);
+    if (!liveSeal) {
       await saveBases({});
-      return;
+      return true;
     }
     const accountId = await currentAccountId();
-    const opened = await openBasesMap(accountId, sealed);
+    const opened = await openBasesMap(accountId, liveSeal);
     const keys = await vault.getUnlockedSyncKeys();
     const version = keys && typeof keys.dekKeyVersion === 'number' ? keys.dekKeyVersion : 1;
     const readable =
-      !sealed.enc ||
-      typeof sealed.dek_key_version !== 'number' ||
-      sealed.dek_key_version === version;
+      !liveSeal.enc ||
+      typeof liveSeal.dek_key_version !== 'number' ||
+      liveSeal.dek_key_version === version;
     // An unreadable seal from the previous key generation must stay in place
     // until a re-encrypted copy is available.
-    if (!readable) return;
-    await saveBases(opened && typeof opened === 'object' ? opened : {});
+    if (!readable) return false;
+    if (opened == null) return false;
+    await saveBases(typeof opened === 'object' ? opened : {});
+    return true;
   }
 
   async function rotationUnresolved() {
@@ -1875,6 +1912,19 @@
       })
     };
     await saveRotationRollback(snapshot);
+    // Reserve the re-encrypted merge-base copy before the server accepts the
+    // new recovery key, so a near-quota device cannot rotate remote auth and
+    // then fail to stage the only readable bases seal.
+    try {
+      const basesSnapshot = await loadBases();
+      if (basesSnapshot && typeof basesSnapshot === 'object' && vault.pendingSyncKeys) {
+        const pendingKeys = await vault.pendingSyncKeys({ passphrase: opts.passphrase });
+        await savePendingBases(basesSnapshot, pendingKeys);
+      }
+    } catch (e) {
+      await rollbackFailedRotation(session, snapshot);
+      throw SyncClientError('rotate_failed');
+    }
     let serverRotated = false;
     let resolvedState = null;
     try {
@@ -3133,6 +3183,12 @@
       }
       throw SyncClientError('unauthorized');
     }
+    // A transport or 5xx failure after the delete request may hide a successful
+    // server delete. Keep a local purge marker so retry can finish without an
+    // unauthenticated account-existence probe.
+    if (res && res.status >= 500) {
+      await saveDeletePending((meta && meta.account_id) || null);
+    }
     throw SyncClientError('delete_failed');
   }
 
@@ -3418,6 +3474,7 @@
     const latest = await loadMeta();
     if (!latest || latest.account_id !== accountId) throw SyncClientError('not_configured');
     const liveTombstones = await loadTombstones();
+    const liveBases = await loadBases();
     const liveIds = Object.keys(liveTombstones);
     for (let t = 0; t < liveIds.length; t++) {
       const id = liveIds[t];
@@ -3426,13 +3483,23 @@
       if (started != null && sameTombstone(started, liveTombstones[id])) continue;
       tombstones[id] = liveTombstones[id];
     }
+    // A concurrent forgetRecordType may have dropped a base while this resolve
+    // held a stale in-memory map. Do not write that base back.
+    const baseIds = Object.keys(bases);
+    for (let b = 0; b < baseIds.length; b++) {
+      const id = baseIds[b];
+      if (tombstones[id] != null && liveBases[id] === undefined) {
+        delete bases[id];
+      }
+    }
     await saveAccountMap(LOCAL_VERSIONS_KEY, versions, accountId);
     await saveBases(bases);
     await saveAccountMap(LOCAL_TOMBSTONES_KEY, tombstones, accountId);
     await saveAccountMap(LOCAL_NONCES_KEY, nonces, accountId);
     latest.record_ids = recordIds;
     latest.reconcile_pending = false;
-    latest.last_successful_sync_at = Date.now();
+    // Do not stamp last_successful_sync_at here: resolve only handles the
+    // conflict snapshot, and other stores may still need a full Sync now.
     await saveMeta(latest);
     await clearConflictSnapshot();
     return { ok: true, choice: choice };
@@ -3632,7 +3699,7 @@
     const hint = doc.createElement('p');
     hint.className = 'hint';
     hint.textContent =
-      'Optional encrypted sync stays off until you enable it here. Changes upload only when you choose Sync now; sync is not automatic backup. Delete removes live server ciphertext for this account; it does not claim backups or point-in-time recovery history are erased.';
+      'Optional encrypted sync stays off until you enable it here. One sync runs when you enable sync or sign in; later changes upload when you choose Sync now. Sync is not continuous automatic backup. Delete removes live server ciphertext for this account; it does not claim backups or point-in-time recovery history are erased.';
     section.appendChild(hint);
 
     const statusEl = doc.createElement('p');
@@ -3855,7 +3922,7 @@
         }
         sendOp('syncNow', {}, function () {
           statusEl.textContent =
-            'Sync: enabled. Later changes upload when you choose Sync now.';
+            'Sync: enabled and synced once. Later changes upload when you choose Sync now.';
         });
       });
     });
@@ -3872,14 +3939,15 @@
       }, function () {
         sendOp('syncNow', {}, function () {
           statusEl.textContent =
-            'Sync: logged in. Later changes upload when you choose Sync now.';
+            'Sync: signed in and synced once. Later changes upload when you choose Sync now.';
         });
       });
     });
 
     syncBtn.addEventListener('click', function () {
       sendOp('syncNow', {}, function () {
-        statusEl.textContent = 'Sync: complete. Changes upload when you choose Sync now.';
+        statusEl.textContent =
+          'Sync: complete. Later changes upload when you choose Sync now.';
       });
     });
 
@@ -3973,6 +4041,31 @@
       clearSensitive();
       sendOp('deleteSyncedData', { recoveryKey: recoveryKey, passphrase: passphrase });
     });
+
+    const chromeApi = getChrome();
+    if (
+      chromeApi &&
+      chromeApi.storage &&
+      chromeApi.storage.onChanged &&
+      typeof chromeApi.storage.onChanged.addListener === 'function'
+    ) {
+      chromeApi.storage.onChanged.addListener(function (changes, area) {
+        if (area !== 'local' || !changes) return;
+        if (
+          changes.csi_taste_profile ||
+          changes.csi_taste_map ||
+          changes.csi_listing_filters ||
+          changes.csi_compare ||
+          changes.csi_saved_watch ||
+          changes.csi_sync_client_meta ||
+          changes.csi_sync_client_bases ||
+          changes.csi_sync_client_versions ||
+          changes.csi_sync_client_tombstones
+        ) {
+          refresh();
+        }
+      });
+    }
 
     refresh();
     return true;

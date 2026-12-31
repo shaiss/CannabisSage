@@ -41,14 +41,32 @@ export async function DELETE(req: NextRequest) {
     const auth = await requireActiveSession(req);
     if (!auth.ok) {
       // A lost delete response can leave the client with a dead session.
-      // Report 404 only when that account row is already gone. A missing
-      // subject alone is not enough, because rotation can replace the subject
+      // Confirm deletion only with the recovery-derived subject and proof so
+      // a bare account UUID is not an unauthenticated existence oracle.
+      // A missing subject must not become 404: rotation can replace the subject
       // while the account remains.
       const probe = await readJsonBody(req);
-      if (probe.ok && isCanonicalUuid(probe.value.account_id)) {
-        const exists = await getSyncDataStore().accountExists(probe.value.account_id);
-        if (!exists) return noStoreJson(SyncAuthErrors.notFound, 404);
+      if (!probe.ok) return auth.response;
+      const authSubject = probe.value.auth_subject;
+      const authProof = parseAuthProof(probe.value.auth_proof);
+      if (!isValidAuthSubject(authSubject) || !authProof) return auth.response;
+      const verifier = await getAuthStore().lookupSubject(authSubject);
+      if (!verifier) return noStoreJson(SyncAuthErrors.unauthorized, 401);
+      const proofOk = await verifyAuthProof(
+        authProof,
+        verifier.verifierSalt,
+        verifier.verifierHash
+      );
+      if (!proofOk) return noStoreJson(SyncAuthErrors.unauthorized, 401);
+      const accountId = verifier.accountId;
+      if (
+        isCanonicalUuid(probe.value.account_id) &&
+        probe.value.account_id !== accountId
+      ) {
+        return noStoreJson(SyncAuthErrors.unauthorized, 401);
       }
+      const exists = await getSyncDataStore().accountExists(accountId);
+      if (!exists) return noStoreJson(SyncAuthErrors.notFound, 404);
       return auth.response;
     }
 

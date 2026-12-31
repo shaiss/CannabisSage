@@ -15,7 +15,7 @@ Use this copy when submitting **v1.3+** to the Chrome Web Store. Keep claims fac
 
 ## Release notes (v1.3.35)
 
-Optional encrypted sync is available when you turn it on. Sync stays off until you opt in. Changes upload only when you choose Sync now; sync is not automatic backup. You can export a local copy and delete synced data from the extension. Privacy copy and store disclosures match that opt-in sync. The sync API stays disabled unless the server flag is enabled. No new permissions.
+Optional encrypted sync is available when you turn it on. Sync stays off until you opt in. One sync runs when you enable sync or sign in; later changes upload when you choose Sync now. Sync is not continuous automatic backup. You can export a local copy and delete synced data from the extension. Privacy copy and store disclosures match that opt-in sync. The sync API stays disabled unless the server flag is enabled. No new permissions.
 
 ## Release notes (v1.3.34)
 

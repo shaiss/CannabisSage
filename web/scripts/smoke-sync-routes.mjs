@@ -80,12 +80,72 @@ function validSalt() {
 
 function makeMemoryAuthStore() {
   const verifiers = new Map();
+  const deletedSubjects = new Map();
   const sessions = new Map();
   const byTokenHash = new Map();
 
   return {
+    deletedSubjects,
     async lookupSubject(authSubject) {
       return verifiers.get(authSubject) || null;
+    },
+    async rememberDeletedSubject({ authSubject, accountId, verifierSalt, verifierHash }) {
+      const cutoff = Date.now() - 90 * 24 * 60 * 60 * 1000;
+      for (const [key, row] of [...deletedSubjects.entries()]) {
+        if (row.deletedAt < cutoff) deletedSubjects.delete(key);
+      }
+      deletedSubjects.set(authSubject + ':' + accountId, {
+        accountId,
+        authSubject,
+        verifierSalt: Buffer.from(verifierSalt),
+        verifierHash: Buffer.from(verifierHash),
+        deletedAt: Date.now()
+      });
+    },
+    async lookupDeletedSubject(authSubject, accountId) {
+      const cutoff = Date.now() - 90 * 24 * 60 * 60 * 1000;
+      for (const [key, row] of [...deletedSubjects.entries()]) {
+        if (row.deletedAt < cutoff) deletedSubjects.delete(key);
+      }
+      if (accountId) return deletedSubjects.get(authSubject + ':' + accountId) || null;
+      for (const row of deletedSubjects.values()) {
+        if (row.authSubject === authSubject) return row;
+      }
+      return null;
+    },
+    async forgetDeletedSubject(authSubject) {
+      for (const key of [...deletedSubjects.keys()]) {
+        if (key.startsWith(authSubject + ':')) deletedSubjects.delete(key);
+      }
+    },
+    async deleteAccountRememberingSubject({ authSubject, accountId, verifierHash }) {
+      const cutoff = Date.now() - 90 * 24 * 60 * 60 * 1000;
+      for (const [key, marker] of [...deletedSubjects.entries()]) {
+        if (marker.deletedAt < cutoff) deletedSubjects.delete(key);
+      }
+      const row = verifiers.get(authSubject);
+      if (
+        !row ||
+        row.accountId !== accountId ||
+        !row.verifierHash.equals(Buffer.from(verifierHash))
+      ) {
+        return false;
+      }
+      deletedSubjects.set(authSubject + ':' + row.accountId, {
+        accountId: row.accountId,
+        authSubject,
+        verifierSalt: Buffer.from(row.verifierSalt),
+        verifierHash: Buffer.from(row.verifierHash),
+        deletedAt: Date.now()
+      });
+      verifiers.delete(authSubject);
+      for (const [sessionId, session] of sessions.entries()) {
+        if (session.accountId === accountId) {
+          sessions.delete(sessionId);
+          byTokenHash.delete(Buffer.from(session.tokenHash).toString('hex'));
+        }
+      }
+      return true;
     },
     async registerAccount({ authSubject, verifierSalt, verifierHash }) {
       const accountId = crypto.randomUUID();
@@ -161,6 +221,7 @@ function makeMemoryDataStore() {
   const keyWraps = new Map(); // accountId -> Map(wrapId -> row)
   const dekWraps = new Map(); // accountId -> Map(key -> row)
   const records = new Map(); // accountId -> Map(recordId -> row)
+  const tombstones = new Map(); // accountId -> Map(recordId -> row)
   const accounts = new Set();
 
   function accountKeyMap(root, accountId) {
@@ -291,19 +352,66 @@ function makeMemoryDataStore() {
       const items = [...(records.get(accountId)?.values() || [])];
       return paginateSorted(items, 'recordId', opts);
     },
+    async listRecordTombstones(accountId, opts) {
+      const items = [...(tombstones.get(accountId)?.values() || [])];
+      return paginateSorted(items, 'recordId', {
+        limit: Math.min(Math.max(opts?.limit ?? 50, 1), 32),
+        cursor: opts?.cursor || null
+      });
+    },
     async putRecord(accountId, input) {
       accounts.add(accountId);
-      const wraps = dekWraps.get(accountId);
-      if (wraps) {
-        for (const wrap of wraps.values()) {
+      const m = accountKeyMap(records, accountId);
+      const existing = m.get(input.recordId);
+      const marked = tombstones.get(accountId)?.get(input.recordId);
+      if (input.restoreDeleted) {
+        if (
+          existing &&
+          existing.recordVersion === input.recordVersion &&
+          existing.formatVersion === input.formatVersion &&
+          existing.dekSlot === input.dekSlot &&
+          existing.keyVersion === input.keyVersion &&
+          Buffer.compare(existing.nonce, input.nonce) === 0 &&
+          Buffer.compare(existing.ciphertext, input.ciphertext) === 0
+        ) {
+          return { ok: true, row: { ...existing } };
+        }
+      }
+      const wrapsNow = dekWraps.get(accountId);
+      if (wrapsNow) {
+        for (const wrap of wrapsNow.values()) {
           if (wrap.dekSlot === input.dekSlot && wrap.dekKeyVersion > input.keyVersion) {
             return { ok: false, conflict: true };
           }
         }
       }
-      const m = accountKeyMap(records, accountId);
-      const existing = m.get(input.recordId);
-      if (input.expectedRecordVersion === 0) {
+      if (input.restoreDeleted) {
+        if (
+          existing ||
+          !marked ||
+          marked.recordVersion !== input.expectedRecordVersion ||
+          input.recordVersion !== input.expectedRecordVersion + 1
+        ) {
+          return { ok: false, conflict: true };
+        }
+        tombstones.get(accountId).delete(input.recordId);
+        const restored = {
+          accountId,
+          recordId: input.recordId,
+          dekSlot: input.dekSlot,
+          keyVersion: input.keyVersion,
+          recordVersion: input.recordVersion,
+          formatVersion: input.formatVersion,
+          nonce: Buffer.from(input.nonce),
+          ciphertext: Buffer.from(input.ciphertext),
+          serverWrittenAt: new Date(Date.UTC(2026, 0, 1, 12, 2, 0))
+        };
+        m.set(input.recordId, restored);
+        return { ok: true, row: { ...restored } };
+      } else if (input.expectedRecordVersion === 0 && marked) {
+        return { ok: false, conflict: true };
+      }
+      if (input.expectedRecordVersion === 0 && !input.restoreDeleted) {
         if (input.recordVersion !== 1 || existing) {
           return { ok: false, conflict: true };
         }
@@ -350,6 +458,10 @@ function makeMemoryDataStore() {
         return { ok: false, conflict: true };
       }
       m.delete(recordId);
+      accountKeyMap(tombstones, accountId).set(recordId, {
+        recordId,
+        recordVersion: expectedRecordVersion
+      });
       return { ok: true };
     },
     async hardDeleteAccount(accountId) {
@@ -365,7 +477,11 @@ function makeMemoryDataStore() {
       keyWraps.delete(accountId);
       dekWraps.delete(accountId);
       records.delete(accountId);
+      tombstones.delete(accountId);
       return had;
+    },
+    async accountExists(accountId) {
+      return accounts.has(accountId);
     }
   };
 }
@@ -518,6 +634,16 @@ const routeFiles = [
     ok(src.includes('getCrudSubjectRateLimiter'), `${rel} uses CRUD account limiter`);
     ok(src.includes('getCrudGlobalRateLimiter'), `${rel} uses CRUD global limiter`);
     ok(!src.includes('getIpRateLimiter('), `${rel} does not reuse login IP limiter`);
+    if (rel.endsWith('account/route.ts')) {
+      ok(
+        src.includes('getAccountProbeIpRateLimiter'),
+        `${rel} uses account-probe IP limiter for sessionless confirm`
+      );
+      ok(
+        src.includes('dummyVerifyAuthProof'),
+        `${rel} dummy-verifies unknown subjects on sessionless confirm`
+      );
+    }
     // Gate must appear before requireActiveSession / store access in each handler.
     const handlers = ['GET', 'PUT', 'DELETE', 'POST']
       .map((m) => {
@@ -578,9 +704,14 @@ const routeFiles = [
   );
   ok(/FOR UPDATE/.test(deleteFn), 'delete locks the row before classifying conflict');
   ok(dataSrc.includes('pg_advisory_xact_lock'), 'advisory lock SQL is present');
-  ok(/recordLock\(/.test(createBranch), 'record create takes a transaction advisory lock');
+  ok(/recordLock\(/.test(putFn), 'record create takes a transaction advisory lock');
   ok(/recordLock\(/.test(updateBranch), 'record update takes a transaction advisory lock');
   ok(/recordLock\(/.test(deleteFn), 'record delete takes a transaction advisory lock');
+  const dekDeleteFn = dataSrc.slice(
+    dataSrc.indexOf('async deleteDekWrap'),
+    dataSrc.indexOf('async listRecords')
+  );
+  ok(/dekSlotLock\(/.test(dekDeleteFn), 'dek wrap delete takes the slot lock');
   ok(dataSrc.includes('parsePgInt'), 'INTEGER version columns use a bounded parser');
 
   // Auth helpers used by follow-ups stay ASCII in the three named files.
@@ -620,7 +751,11 @@ await withEnv({ SYNC_API_ENABLED: undefined }, async () => {
     const res = await fn();
     eq(res.status, 404, `${name} disabled -> 404`);
     eq(headerCache(res), 'no-store', `${name} disabled Cache-Control`);
-    eq(res.body, { error: 'not_found' }, `${name} disabled generic body`);
+    if (name === 'account.DELETE') {
+      eq(res.body, { error: 'unavailable' }, 'account delete disabled body');
+    } else {
+      eq(res.body, { error: 'not_found' }, `${name} disabled generic body`);
+    }
   }
   ok(!dbTouched, 'disabled gate does not touch data store');
 });
@@ -865,10 +1000,49 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
     bearerReq(token, { record_id: recordId, expected_record_version: 2 })
   );
   eq(delRec.status, 200, 'delete record 200');
-  eq((await routes.records.GET(bearerReq(token))).body.records.length, 0, 'records empty');
+  const afterDelete = await routes.records.GET(bearerReq(token));
+  eq(afterDelete.body.records.length, 0, 'records empty');
+  eq(afterDelete.body.tombstones.length, 1, 'delete lists a tombstone');
+  eq(afterDelete.body.tombstones[0].record_id, recordId, 'tombstone record id');
+  eq(afterDelete.body.tombstones[0].record_version, 2, 'tombstone keeps deleted version');
+  eq(afterDelete.body.tombstone_next_cursor, null, 'single tombstone page has null cursor');
 
+  const resurrect = await routes.records.PUT(
+    bearerReq(token, {
+      record_id: recordId,
+      dek_slot: 0,
+      key_version: 1,
+      format_version: 1,
+      record_version: 1,
+      expected_record_version: 0,
+      nonce: b64url(opaqueNonce()),
+      ciphertext: b64url(opaqueCiphertext())
+    })
+  );
+  eq(resurrect.status, 409, 'fresh create cannot resurrect a deleted record');
+
+  const restoreBody = {
+    record_id: recordId,
+    dek_slot: 0,
+    key_version: 1,
+    format_version: 1,
+    record_version: 3,
+    expected_record_version: 2,
+    restore_deleted: true,
+    nonce: b64url(opaqueNonce()),
+    ciphertext: b64url(opaqueCiphertext())
+  };
+  const restored = await routes.records.PUT(bearerReq(token, restoreBody));
+  eq(restored.status, 200, 'explicit restore recreates a deleted record');
+  const restoreRetry = await routes.records.PUT(bearerReq(token, restoreBody));
+  eq(restoreRetry.status, 200, 'identical restore retry stays successful');
+
+  const delRestored = await routes.records.DELETE(
+    bearerReq(token, { record_id: recordId, expected_record_version: 3 })
+  );
+  eq(delRestored.status, 200, 'delete restored record 200');
   const gone = await routes.records.DELETE(
-    bearerReq(token, { record_id: recordId, expected_record_version: 2 })
+    bearerReq(token, { record_id: recordId, expected_record_version: 3 })
   );
   eq(gone.status, 404, 'delete missing record -> 404');
 
@@ -945,6 +1119,232 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
   eq(dataStore.keyWraps.has(accountId), false, 'key wraps cleared');
   eq(dataStore.dekWraps.has(accountId), false, 'dek wraps cleared');
   eq(dataStore.accounts.has(accountId), false, 'account cleared');
+
+  for (const row of authStore._sessions.values()) row.revokedAt = new Date();
+  authStore._verifiers.delete(seeded.subject);
+
+  const repeatDelete = await routes.account.DELETE(
+    bearerReq(token, {
+      account_id: accountId,
+      auth_subject: seeded.subject,
+      auth_proof: b64url(seeded.proof)
+    })
+  );
+  // Deleted subjects are retained so a lost success can be confirmed with
+  // subject+proof without probing bare account_id existence.
+  eq(repeatDelete.status, 200, 'repeat delete after cascade confirms the wipe');
+  eq(repeatDelete.body, { ok: true }, 'repeat delete body confirms the wipe');
+
+  const missingAccountConfirm = await routes.account.DELETE(
+    bearerReq(token, {
+      auth_subject: seeded.subject,
+      auth_proof: b64url(seeded.proof)
+    })
+  );
+  eq(missingAccountConfirm.status, 400, 'delete confirmation without account_id -> 400');
+
+  const wrongDeletedProof = await routes.account.DELETE(
+    bearerReq(token, {
+      account_id: accountId,
+      auth_subject: seeded.subject,
+      auth_proof: b64url(crypto.randomBytes(32))
+    })
+  );
+  eq(wrongDeletedProof.status, 401, 'deleted subject with wrong proof -> 401');
+});
+
+await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
+  const authStore = makeMemoryAuthStore();
+  const dataStore = makeMemoryDataStore();
+  const routes = loadRoutes(authStore, dataStore);
+  const seeded = await seedSession(authStore, routes.syncAuth);
+  dataStore.ensureAccount(seeded.accountId);
+  const verifier = authStore._verifiers.get(seeded.subject);
+  await authStore.rememberDeletedSubject({
+    authSubject: seeded.subject,
+    accountId: seeded.accountId,
+    verifierSalt: verifier.verifierSalt,
+    verifierHash: verifier.verifierHash
+  });
+  authStore._verifiers.delete(seeded.subject);
+  const prematureRemember = await routes.account.DELETE(
+    bearerReq('dead-session', {
+      account_id: seeded.accountId,
+      auth_subject: seeded.subject,
+      auth_proof: b64url(seeded.proof)
+    })
+  );
+  eq(
+    prematureRemember.status,
+    401,
+    'remembered subject on a still-live account does not confirm delete'
+  );
+  ok(dataStore.accounts.has(seeded.accountId), 'premature remember leaves the live account');
+});
+
+await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
+  const authStore = makeMemoryAuthStore();
+  const dataStore = makeMemoryDataStore();
+  const routes = loadRoutes(authStore, dataStore);
+  const seeded = await seedSession(authStore, routes.syncAuth);
+  dataStore.ensureAccount(seeded.accountId);
+  const originalDelete = authStore.deleteAccountRememberingSubject.bind(authStore);
+  authStore.deleteAccountRememberingSubject = async () => false;
+  const failedLive = await routes.account.DELETE(
+    bearerReq(seeded.token, {
+      account_id: seeded.accountId,
+      auth_subject: seeded.subject,
+      auth_proof: b64url(seeded.proof)
+    })
+  );
+  eq(failedLive.status, 401, 'failed delete while the account is live is not reported missing');
+  ok(dataStore.accounts.has(seeded.accountId), 'failed delete leaves the live account');
+  authStore.deleteAccountRememberingSubject = originalDelete;
+});
+
+await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
+  const authStore = makeMemoryAuthStore();
+  const dataStore = makeMemoryDataStore();
+  const routes = loadRoutes(authStore, dataStore);
+  const first = await seedSession(authStore, routes.syncAuth);
+  dataStore.ensureAccount(first.accountId);
+  const hard = await routes.account.DELETE(
+    bearerReq(first.token, {
+      account_id: first.accountId,
+      auth_subject: first.subject,
+      auth_proof: b64url(first.proof)
+    })
+  );
+  eq(hard.status, 200, 'first account delete succeeds before subject reuse');
+  const replacementId = crypto.randomUUID();
+  const salt = crypto.randomBytes(16);
+  const hash = await routes.syncAuth.hashAuthProof(first.proof, salt);
+  authStore._verifiers.set(first.subject, {
+    accountId: replacementId,
+    authSubject: first.subject,
+    verifierSalt: salt,
+    verifierHash: hash
+  });
+  dataStore.ensureAccount(replacementId);
+  const reused = await routes.account.DELETE(
+    bearerReq('dead-session', {
+      account_id: first.accountId,
+      auth_subject: first.subject,
+      auth_proof: b64url(first.proof)
+    })
+  );
+  eq(reused.status, 200, 'lost delete can still be confirmed after the subject is reused');
+  ok(dataStore.accounts.has(replacementId), 'confirming the earlier wipe leaves the replacement account');
+  const second = await seedSession(authStore, routes.syncAuth);
+  // Keep the replacement subject and proof from the first account.
+  authStore._verifiers.delete(second.subject);
+  const replacement = authStore._verifiers.get(first.subject);
+  const { token: replacementToken, tokenHash } = routes.syncAuth.createBearerToken();
+  await authStore.createSession({
+    accountId: replacement.accountId,
+    tokenHash,
+    expiresAt: routes.syncAuth.sessionExpiryFromNow()
+  });
+  const deleteReplacement = await routes.account.DELETE(
+    bearerReq(replacementToken, {
+      account_id: replacementId,
+      auth_subject: first.subject,
+      auth_proof: b64url(first.proof)
+    })
+  );
+  eq(deleteReplacement.status, 200, 'replacement account can be deleted');
+  const confirmFirst = await routes.account.DELETE(
+    bearerReq('dead-session', {
+      account_id: first.accountId,
+      auth_subject: first.subject,
+      auth_proof: b64url(first.proof)
+    })
+  );
+  eq(confirmFirst.status, 200, 'deleting the replacement does not erase the earlier marker');
+});
+
+await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
+  const authStore = makeMemoryAuthStore();
+  const dataStore = makeMemoryDataStore();
+  const routes = loadRoutes(authStore, dataStore);
+  const seeded = await seedSession(authStore, routes.syncAuth);
+  dataStore.ensureAccount(seeded.accountId);
+  const hard = await routes.account.DELETE(
+    bearerReq(seeded.token, {
+      account_id: seeded.accountId,
+      auth_subject: seeded.subject,
+      auth_proof: b64url(seeded.proof)
+    })
+  );
+  eq(hard.status, 200, 'delete succeeds before retention expiry check');
+  const marker = await authStore.lookupDeletedSubject(seeded.subject, seeded.accountId);
+  ok(marker, 'fresh delete marker is retained');
+  marker.deletedAt = Date.now() - 91 * 24 * 60 * 60 * 1000;
+  const expired = await routes.account.DELETE(
+    bearerReq('dead-session', {
+      account_id: seeded.accountId,
+      auth_subject: seeded.subject,
+      auth_proof: b64url(seeded.proof)
+    })
+  );
+  eq(expired.status, 401, 'marker older than 90 days does not confirm delete');
+  eq(
+    await authStore.lookupDeletedSubject(seeded.subject, seeded.accountId),
+    null,
+    'expired delete marker is removed on lookup'
+  );
+});
+
+await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
+  const authStore = makeMemoryAuthStore();
+  const dataStore = makeMemoryDataStore();
+  const routes = loadRoutes(authStore, dataStore);
+  const stale = await seedSession(authStore, routes.syncAuth);
+  dataStore.ensureAccount(stale.accountId);
+  const staleDelete = await routes.account.DELETE(
+    bearerReq(stale.token, {
+      account_id: stale.accountId,
+      auth_subject: stale.subject,
+      auth_proof: b64url(stale.proof)
+    })
+  );
+  eq(staleDelete.status, 200, 'first delete retains a confirmation marker');
+  const staleMarker = authStore.deletedSubjects.get(stale.subject + ':' + stale.accountId);
+  ok(staleMarker, 'first delete marker is stored');
+  staleMarker.deletedAt = Date.now() - 91 * 24 * 60 * 60 * 1000;
+  const fresh = await seedSession(authStore, routes.syncAuth);
+  dataStore.ensureAccount(fresh.accountId);
+  const freshDelete = await routes.account.DELETE(
+    bearerReq(fresh.token, {
+      account_id: fresh.accountId,
+      auth_subject: fresh.subject,
+      auth_proof: b64url(fresh.proof)
+    })
+  );
+  eq(freshDelete.status, 200, 'later authenticated delete succeeds');
+  eq(
+    authStore.deletedSubjects.get(stale.subject + ':' + stale.accountId),
+    undefined,
+    'authenticated delete prunes markers older than 90 days'
+  );
+});
+
+await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
+  const authStore = makeMemoryAuthStore();
+  const dataStore = makeMemoryDataStore();
+  const routes = loadRoutes(authStore, dataStore);
+  const seeded = await seedSession(authStore, routes.syncAuth);
+  dataStore.ensureAccount(seeded.accountId);
+  authStore._verifiers.delete(seeded.subject);
+  const missingSubject = await routes.account.DELETE(
+    bearerReq('dead-session', {
+      account_id: seeded.accountId,
+      auth_subject: seeded.subject,
+      auth_proof: b64url(seeded.proof)
+    })
+  );
+  eq(missingSubject.status, 401, 'missing subject on a live account -> 401');
+  ok(dataStore.accounts.has(seeded.accountId), 'missing subject does not delete the live account');
 });
 
 // ---------------------------------------------------------------------------
@@ -1035,6 +1435,8 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
   eq(page2.body.records.length, 2, 'page2 size 2');
   ok(page2.body.next_cursor, 'page2 has next_cursor');
   eq(page2.body.records[0].record_id, ids[2], 'page2 continues after cursor');
+  eq(page2.body.tombstones.length, 0, 'record continuation does not restart tombstones');
+  eq(page2.body.tombstone_next_cursor, null, 'record continuation leaves tombstone cursor idle');
 
   const page3 = await routes.records.GET(
     bearerReq(token, undefined, {
@@ -1049,6 +1451,40 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
   );
   eq(capped.body.records.length, 5, 'limit capped; all fit in one page');
   eq(capped.body.next_cursor, null, 'capped full page next_cursor null');
+
+  for (const id of ids) {
+    const del = await routes.records.DELETE(
+      bearerReq(token, { record_id: id, expected_record_version: 1 })
+    );
+    eq(del.status, 200, `pagination seed delete ${id}`);
+  }
+  const tombPage1 = await routes.records.GET(
+    bearerReq(token, undefined, { query: { limit: '2' } })
+  );
+  eq(tombPage1.body.tombstones.length, 2, 'tombstone page1 size 2');
+  ok(tombPage1.body.tombstone_next_cursor, 'tombstone page1 has next cursor');
+  eq(tombPage1.body.tombstones[0].record_id, ids[0], 'tombstone page1 starts at lowest id');
+  const tombPage2 = await routes.records.GET(
+    bearerReq(token, undefined, {
+      query: { limit: '2', tombstone_cursor: tombPage1.body.tombstone_next_cursor }
+    })
+  );
+  eq(tombPage2.body.tombstones.length, 2, 'tombstone page2 size 2');
+  ok(tombPage2.body.tombstone_next_cursor, 'tombstone page2 has next cursor');
+  eq(tombPage2.body.tombstones[0].record_id, ids[2], 'tombstone page2 continues after cursor');
+  eq(tombPage2.body.records.length, 0, 'tombstone continuation does not restart records');
+  eq(tombPage2.body.next_cursor, null, 'tombstone continuation leaves record cursor idle');
+  const tombPage3 = await routes.records.GET(
+    bearerReq(token, undefined, {
+      query: { limit: '2', tombstone_cursor: tombPage2.body.tombstone_next_cursor }
+    })
+  );
+  eq(tombPage3.body.tombstones.length, 1, 'tombstone page3 final size 1');
+  eq(tombPage3.body.tombstone_next_cursor, null, 'tombstone page3 next cursor null');
+  const badTombstoneCursor = await routes.records.GET(
+    bearerReq(token, undefined, { query: { tombstone_cursor: 'not-a-cursor' } })
+  );
+  eq(badTombstoneCursor.status, 400, 'malformed tombstone cursor -> 400');
 
   const bigIds = [];
   for (let i = 0; i < 34; i++) {
@@ -1314,5 +1750,33 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
   );
   eq(unauth.status, 429, 'IP limit runs before session lookup');
 });
+
+await withEnv(
+  { NODE_ENV: 'production', VERCEL_ENV: 'production', SYNC_CURSOR_HMAC_SECRET: undefined },
+  async () => {
+    const harness = createHarness({
+      mocks: {
+        'next/server': nextServerMock,
+        '@neondatabase/serverless': {
+          neon() {
+            throw new Error('smoke-sync-routes: unexpected Neon connection');
+          }
+        }
+      }
+    });
+    const syncData = harness.load('lib/sync-data.ts');
+    let threw = false;
+    try {
+      syncData.encodeOpaqueCursor(
+        '00000000-0000-4000-8000-000000000001',
+        'uuid',
+        '00000000-0000-4000-8000-000000000002'
+      );
+    } catch (err) {
+      threw = /SYNC_CURSOR_HMAC_SECRET is required/.test(String(err && err.message));
+    }
+    ok(threw, 'production cursor HMAC fails closed without SYNC_CURSOR_HMAC_SECRET');
+  }
+);
 
 console.log(`smoke-sync-routes: OK (${checks} checks)`);

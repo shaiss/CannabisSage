@@ -14,7 +14,8 @@ import {
   parseAuthProof,
   clientIp,
   readJsonBody,
-  syncDisabledResponse
+  syncDisabledResponse,
+  allowRate
 } from '@/lib/sync-auth';
 import { randomBytes } from 'crypto';
 
@@ -28,11 +29,11 @@ export async function POST(req: NextRequest) {
 
   try {
     const ip = clientIp(req);
-    if (!getIpRateLimiter().check(`register:ip:${ip}`)) {
+    if (!(await allowRate(getIpRateLimiter(), `register:ip:${ip}`))) {
       return noStoreJson(SyncAuthErrors.tooMany, 429);
     }
 
-    if (!getGlobalRateLimiter().check('register:global')) {
+    if (!(await allowRate(getGlobalRateLimiter(), 'register:global'))) {
       return noStoreJson(SyncAuthErrors.tooMany, 429);
     }
 
@@ -46,7 +47,7 @@ export async function POST(req: NextRequest) {
       return noStoreJson(SyncAuthErrors.badRequest, 400);
     }
 
-    if (!getSubjectRateLimiter().check(`register:subject:${authSubject}`)) {
+    if (!(await allowRate(getSubjectRateLimiter(), `register:subject:${authSubject}`))) {
       return noStoreJson(SyncAuthErrors.tooMany, 429);
     }
 

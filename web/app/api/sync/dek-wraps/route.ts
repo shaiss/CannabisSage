@@ -9,11 +9,13 @@ import {
   noStoreJson,
   readJsonBody,
   requireActiveSession,
-  syncDisabledResponse
+  syncDisabledResponse,
+  allowRate
 } from '@/lib/sync-auth';
 import {
   MAX_SYNC_DATA_BODY_BYTES,
   MIN_WRAPPED_BYTES,
+  MAX_WRAPPED_KEY_BYTES,
   NONCE_BYTES,
   conflictResponse,
   encodeDekWrap,
@@ -21,26 +23,27 @@ import {
   parseByteField,
   parseDekSlot,
   parseKdfParams,
-  parseDekListCursor,
   parseListLimit,
-  parsePgInt
+  parsePgInt,
+  decodeOpaqueCursor,
+  encodeOpaqueCursor
 } from '@/lib/sync-data';
 
 export const dynamic = 'force-dynamic';
 
-function ipRateLimited(req: NextRequest, action: string): Response | null {
+async function ipRateLimited(req: NextRequest, action: string): Promise<Response | null> {
   const ip = clientIp(req);
-  if (!getCrudIpRateLimiter().check(`${action}:ip:${ip}`)) {
+  if (!(await allowRate(getCrudIpRateLimiter(), `${action}:ip:${ip}`))) {
     return noStoreJson(SyncAuthErrors.tooMany, 429);
   }
   return null;
 }
 
-function accountRateLimited(accountId: string, action: string): Response | null {
-  if (!getCrudSubjectRateLimiter().check(`${action}:account:${accountId}`)) {
+async function accountRateLimited(accountId: string, action: string): Promise<Response | null> {
+  if (!(await allowRate(getCrudSubjectRateLimiter(), `${action}:account:${accountId}`))) {
     return noStoreJson(SyncAuthErrors.tooMany, 429);
   }
-  if (!getCrudGlobalRateLimiter().check(`${action}:global`)) {
+  if (!(await allowRate(getCrudGlobalRateLimiter(), `${action}:global`))) {
     return noStoreJson(SyncAuthErrors.tooMany, 429);
   }
   return null;
@@ -52,17 +55,21 @@ export async function GET(req: NextRequest) {
   }
 
   try {
-    const ipLimited = ipRateLimited(req, 'dek-wraps');
+    const ipLimited = await ipRateLimited(req, 'dek-wraps');
     if (ipLimited) return ipLimited;
 
     const auth = await requireActiveSession(req);
     if (!auth.ok) return auth.response;
 
-    const limited = accountRateLimited(auth.session.accountId, 'dek-wraps');
+    const limited = await accountRateLimited(auth.session.accountId, 'dek-wraps');
     if (limited) return limited;
 
     const limit = parseListLimit(req.nextUrl.searchParams.get('limit'));
-    const parsedCursor = parseDekListCursor(req.nextUrl.searchParams.get('cursor'));
+    const parsedCursor = decodeOpaqueCursor(
+      auth.session.accountId,
+      'dek',
+      req.nextUrl.searchParams.get('cursor')
+    );
     if (!parsedCursor.ok) {
       return noStoreJson(SyncAuthErrors.badRequest, 400);
     }
@@ -74,7 +81,7 @@ export async function GET(req: NextRequest) {
     });
     return noStoreJson({
       wraps: page.items.map(encodeDekWrap),
-      next_cursor: page.nextCursor
+      next_cursor: encodeOpaqueCursor(auth.session.accountId, 'dek', page.nextCursor)
     });
   } catch {
     return noStoreJson(SyncAuthErrors.server, 500);
@@ -87,13 +94,13 @@ export async function PUT(req: NextRequest) {
   }
 
   try {
-    const ipLimited = ipRateLimited(req, 'dek-wraps');
+    const ipLimited = await ipRateLimited(req, 'dek-wraps');
     if (ipLimited) return ipLimited;
 
     const auth = await requireActiveSession(req);
     if (!auth.ok) return auth.response;
 
-    const limited = accountRateLimited(auth.session.accountId, 'dek-wraps');
+    const limited = await accountRateLimited(auth.session.accountId, 'dek-wraps');
     if (limited) return limited;
 
     const body = await readJsonBody(req, MAX_SYNC_DATA_BODY_BYTES);
@@ -115,7 +122,8 @@ export async function PUT(req: NextRequest) {
       !kdfParams ||
       !nonce ||
       !wrappedDek ||
-      wrappedDek.length < MIN_WRAPPED_BYTES
+      wrappedDek.length < MIN_WRAPPED_BYTES ||
+      wrappedDek.length > MAX_WRAPPED_KEY_BYTES
     ) {
       return noStoreJson(SyncAuthErrors.badRequest, 400);
     }
@@ -144,13 +152,13 @@ export async function DELETE(req: NextRequest) {
   }
 
   try {
-    const ipLimited = ipRateLimited(req, 'dek-wraps');
+    const ipLimited = await ipRateLimited(req, 'dek-wraps');
     if (ipLimited) return ipLimited;
 
     const auth = await requireActiveSession(req);
     if (!auth.ok) return auth.response;
 
-    const limited = accountRateLimited(auth.session.accountId, 'dek-wraps');
+    const limited = await accountRateLimited(auth.session.accountId, 'dek-wraps');
     if (limited) return limited;
 
     const body = await readJsonBody(req, MAX_SYNC_DATA_BODY_BYTES);

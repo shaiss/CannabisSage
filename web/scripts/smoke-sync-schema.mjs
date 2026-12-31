@@ -167,6 +167,61 @@ const migrationBody = stripSqlComments(migration);
 assertAscii('003_sync.sql', migration);
 assertAscii('003_sync.dry-run.sql', dryRun);
 assertAscii('smoke-sync-schema.mjs', fs.readFileSync(path.join(__dirname, 'smoke-sync-schema.mjs'), 'utf8'));
+const limitsMigration = readWeb('db/migrations/005_sync_limits.sql');
+assertAscii('005_sync_limits.sql', limitsMigration);
+assert(
+  /FOR UPDATE SKIP LOCKED/.test(limitsMigration),
+  '005_sync_limits.sql must skip locked expired rate-limit rows during cleanup'
+);
+assert(
+  /GRANT EXECUTE ON FUNCTION public\.sync_auth_rotate_verifier\(uuid, bytea, bytea, bytea, uuid, text\) TO sync_app;/.test(
+    limitsMigration
+  ),
+  '005_sync_limits.sql manual role setup must grant verifier rotation'
+);
+const deletedSubjectsMigration = readWeb('db/migrations/006_sync_deleted_subjects.sql');
+assertAscii('006_sync_deleted_subjects.sql', deletedSubjectsMigration);
+assert(
+  /sync_deleted_auth_subjects/.test(deletedSubjectsMigration) &&
+    /sync_auth_remember_deleted_subject/.test(deletedSubjectsMigration) &&
+    /sync_auth_lookup_deleted_subject/.test(deletedSubjectsMigration) &&
+    /sync_auth_forget_deleted_subject/.test(deletedSubjectsMigration) &&
+    /sync_auth_delete_account_remembering/.test(deletedSubjectsMigration),
+  '006_sync_deleted_subjects.sql must retain, forget, and atomically delete with remembered subjects'
+);
+assert(
+  /PRIMARY KEY \(auth_subject, account_id\)/.test(deletedSubjectsMigration) &&
+    /sync_auth_prune_deleted_subjects/.test(deletedSubjectsMigration) &&
+    /INTERVAL '90 days'/.test(deletedSubjectsMigration) &&
+    /LIMIT 1000/.test(deletedSubjectsMigration) &&
+    /SET search_path = pg_catalog/.test(deletedSubjectsMigration) &&
+    !/SET search_path = public/.test(deletedSubjectsMigration) &&
+    /NOT APPLIED AUTOMATICALLY/.test(deletedSubjectsMigration),
+  '006_sync_deleted_subjects.sql must squash reuse and 90-day retention with pg_catalog search_path'
+);
+for (const companion of [
+  '005_sync_limits.dry-run.sql',
+  '005_sync_limits.down.sql',
+  '006_sync_deleted_subjects.dry-run.sql',
+  '006_sync_deleted_subjects.down.sql',
+  '007_sync_record_tombstones.sql',
+  '007_sync_record_tombstones.dry-run.sql',
+  '007_sync_record_tombstones.down.sql'
+]) {
+  assertAscii(companion, readWeb('db/migrations/' + companion));
+}
+assert(
+  !fs.existsSync(path.join(webRoot, 'db/migrations/007_sync_deleted_subjects_reuse.sql')) &&
+    !fs.existsSync(path.join(webRoot, 'db/migrations/008_sync_deleted_subjects_retention.sql')),
+  'deleted-subject patches must stay folded into 006_sync_deleted_subjects.sql'
+);
+const tombstoneMigration = readWeb('db/migrations/007_sync_record_tombstones.sql');
+assert(
+  /sync_record_tombstones/.test(tombstoneMigration) &&
+    /NOT APPLIED AUTOMATICALLY/.test(tombstoneMigration) &&
+    /expected_record_version/.test(tombstoneMigration),
+  '007_sync_record_tombstones.sql must keep deleted record ids and document the create rule'
+);
 
 // Manual-apply convention (match 002): marked NOT APPLIED AUTOMATICALLY; db.ts must not auto-run it.
 assert(
@@ -276,8 +331,14 @@ assert(
 );
 
 assert(
-  /CREATE ROLE cannabissage_sync|cannabissage_sync LOGIN/i.test(migration),
-  '003_sync.sql must document least-privilege sync role creation'
+  /CREATE ROLE sync_app|sync_app LOGIN|CREATE ROLE cannabissage_sync|cannabissage_sync LOGIN/i.test(
+    migration
+  ),
+  '003_sync.sql must document least-privilege sync role creation (sync_app)'
+);
+assert(
+  /Canonical role name is sync_app|cannabissage_sync/i.test(migration),
+  '003_sync.sql must reconcile sync_app with the legacy cannabissage_sync name'
 );
 assert(
   /GRANT SELECT,\s*INSERT,\s*UPDATE,\s*DELETE ON/i.test(migration),
@@ -319,6 +380,33 @@ assert(
 assert(
   !/(?:^|;)\s*END(?:\s+(?:WORK|TRANSACTION))?(?:\s+AND\s+(?:NO\s+)?CHAIN)?\s*;/i.test(dryBody),
   '003_sync.dry-run.sql must not END the transaction (END / END WORK / END TRANSACTION / AND CHAIN commit)'
+);
+
+const limitsDryRun = readWeb('db/migrations/005_sync_limits.dry-run.sql');
+assertAscii('005_sync_limits.dry-run.sql', limitsDryRun);
+assert(
+  /to_regclass\('public\.licenses'\)/.test(limitsDryRun) &&
+    /sync_app_can_select_licenses/.test(limitsDryRun),
+  '005 dry-run treats a missing licenses table as inaccessible'
+);
+
+const syncDbSource = readWeb('lib/sync-db.ts');
+const applySource = fs.readFileSync(
+  path.join(webRoot, 'scripts/apply-sync-schema-ci.mjs'),
+  'utf8'
+);
+const isolationSource = fs.readFileSync(
+  path.join(webRoot, 'scripts/smoke-sync-isolation.mjs'),
+  'utf8'
+);
+assert(
+  /params\.has\('host'\)/.test(syncDbSource) &&
+    /params\.has\('hostaddr'\)/.test(syncDbSource) &&
+    /searchParams\.has\('host'\)/.test(applySource) &&
+    /searchParams\.has\('hostaddr'\)/.test(applySource) &&
+    /searchParams\.has\('host'\)/.test(isolationSource) &&
+    /searchParams\.has\('hostaddr'\)/.test(isolationSource),
+  'loopback Postgres URLs reject a host or hostaddr query override'
 );
 
 console.log('smoke-sync-schema: OK');

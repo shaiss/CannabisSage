@@ -1,6 +1,6 @@
 import { createHash, randomBytes, scrypt, timingSafeEqual } from 'crypto';
 import { NextResponse } from 'next/server';
-import { getSyncDb, type SyncSql } from './sync-db';
+import { getSyncDb, hasSyncDatabaseUrl, type SyncSql } from './sync-db';
 
 function scryptAsync(
   password: Buffer,
@@ -59,8 +59,36 @@ export type SessionRow = {
   lastUsedAt: Date | null;
 };
 
+export type DeletedVerifierRow = {
+  accountId: string;
+  authSubject: string;
+  verifierSalt: Buffer;
+  verifierHash: Buffer;
+};
+
 export type AuthStore = {
   lookupSubject(authSubject: string): Promise<VerifierRow | null>;
+  rememberDeletedSubject(input: {
+    authSubject: string;
+    accountId: string;
+    verifierSalt: Buffer;
+    verifierHash: Buffer;
+  }): Promise<void>;
+  lookupDeletedSubject(
+    authSubject: string,
+    accountId?: string | null
+  ): Promise<DeletedVerifierRow | null>;
+  forgetDeletedSubject(authSubject: string): Promise<void>;
+  /**
+   * Atomically remember the subject for post-delete confirmation and hard-delete
+   * the account. Returns false when the subject is no longer current or the
+   * account is already gone.
+   */
+  deleteAccountRememberingSubject(input: {
+    authSubject: string;
+    accountId: string;
+    verifierHash: Buffer;
+  }): Promise<boolean>;
   registerAccount(input: {
     authSubject: string;
     verifierSalt: Buffer;
@@ -99,11 +127,29 @@ export type AuthStore = {
 
 export type RateLimiter = {
   /** Returns true when the key is allowed; false when limited. */
-  check(key: string): boolean;
+  check(key: string): boolean | Promise<boolean>;
   reset(): void;
   /** Number of keys currently retained (for smoke / diagnostics). */
   size(): number;
 };
+
+/** Normalize sync or async limiter results. */
+export async function allowRate(limiter: RateLimiter, key: string): Promise<boolean> {
+  return await limiter.check(key);
+}
+
+export const LOGIN_RATE_WINDOW_MS = 60_000;
+export const LOGIN_IP_MAX = 20;
+export const LOGIN_SUBJECT_MAX = 10;
+export const LOGIN_GLOBAL_MAX = 120;
+export const LOGOUT_IP_MAX = 60;
+export const LOGOUT_GLOBAL_MAX = 600;
+export const ROTATE_IP_MAX = 20;
+export const ROTATE_SUBJECT_MAX = 10;
+export const ROTATE_GLOBAL_MAX = 120;
+export const CRUD_IP_MAX = 300;
+export const CRUD_SUBJECT_MAX = 240;
+export const CRUD_GLOBAL_MAX = 2400;
 
 let injectedStore: AuthStore | null = null;
 let injectedIpLimiter: RateLimiter | null = null;
@@ -112,6 +158,12 @@ let injectedGlobalLimiter: RateLimiter | null = null;
 let injectedCrudIpLimiter: RateLimiter | null = null;
 let injectedCrudSubjectLimiter: RateLimiter | null = null;
 let injectedCrudGlobalLimiter: RateLimiter | null = null;
+const liveIp = { value: null as RateLimiter | null };
+const liveSubject = { value: null as RateLimiter | null };
+const liveGlobal = { value: null as RateLimiter | null };
+const liveCrudIp = { value: null as RateLimiter | null };
+const liveCrudSubject = { value: null as RateLimiter | null };
+const liveCrudGlobal = { value: null as RateLimiter | null };
 
 export function setAuthStoreForTests(store: AuthStore | null): void {
   injectedStore = store;
@@ -126,6 +178,9 @@ export function setRateLimitersForTests(opts: {
     injectedIpLimiter = null;
     injectedSubjectLimiter = null;
     injectedGlobalLimiter = null;
+    liveIp.value = null;
+    liveSubject.value = null;
+    liveGlobal.value = null;
     return;
   }
   if ('ip' in opts) injectedIpLimiter = opts.ip ?? null;
@@ -142,6 +197,9 @@ export function setCrudRateLimitersForTests(opts: {
     injectedCrudIpLimiter = null;
     injectedCrudSubjectLimiter = null;
     injectedCrudGlobalLimiter = null;
+    liveCrudIp.value = null;
+    liveCrudSubject.value = null;
+    liveCrudGlobal.value = null;
     return;
   }
   if ('ip' in opts) injectedCrudIpLimiter = opts.ip ?? null;
@@ -320,37 +378,129 @@ export function createFixedWindowLimiter(opts: {
   };
 }
 
-const defaultIpLimiter = createFixedWindowLimiter({ windowMs: 60_000, max: 20 });
-const defaultSubjectLimiter = createFixedWindowLimiter({ windowMs: 60_000, max: 10 });
-const defaultGlobalLimiter = createFixedWindowLimiter({ windowMs: 60_000, max: 120 });
+/**
+ * Postgres-backed fixed-window limiter shared across serverless instances.
+ * Falls closed (deny) when the database call fails.
+ */
+export function createDbFixedWindowLimiter(opts: {
+  windowMs: number;
+  max: number;
+}): RateLimiter {
+  let lastSize = 0;
+  return {
+    async check(key: string): Promise<boolean> {
+      try {
+        const db = getSyncDb();
+        const storedKey = createHash('sha256').update(String(key), 'utf8').digest('hex');
+        const rows = (await db.sql`
+          SELECT public.sync_rate_limit_hit(
+            ${storedKey},
+            ${opts.windowMs},
+            ${opts.max}
+          ) AS allowed
+        `) as Array<{ allowed: boolean }>;
+        const allowed = Boolean(rows?.[0]?.allowed);
+        lastSize = allowed ? lastSize + 1 : lastSize;
+        return allowed;
+      } catch (err) {
+        // Fail closed, but do not disguise a database failure as a used-up budget.
+        throw err;
+      }
+    },
+    reset(): void {
+      lastSize = 0;
+    },
+    size(): number {
+      return lastSize;
+    }
+  };
+}
 
-// CRUD sync is burstier than login: records upload one-by-one and lists paginate.
-const defaultCrudIpLimiter = createFixedWindowLimiter({ windowMs: 60_000, max: 300 });
-const defaultCrudSubjectLimiter = createFixedWindowLimiter({ windowMs: 60_000, max: 240 });
-const defaultCrudGlobalLimiter = createFixedWindowLimiter({ windowMs: 60_000, max: 2400 });
+function pickLimiter(
+  injected: RateLimiter | null,
+  cache: { value: RateLimiter | null },
+  memory: RateLimiter,
+  dbFactory: () => RateLimiter
+): RateLimiter {
+  if (injected) return injected;
+  if (!cache.value) {
+    cache.value = hasSyncDatabaseUrl() ? dbFactory() : memory;
+  }
+  return cache.value;
+}
+
+const memoryIpLimiter = createFixedWindowLimiter({
+  windowMs: LOGIN_RATE_WINDOW_MS,
+  max: LOGIN_IP_MAX
+});
+const memorySubjectLimiter = createFixedWindowLimiter({
+  windowMs: LOGIN_RATE_WINDOW_MS,
+  max: LOGIN_SUBJECT_MAX
+});
+const memoryGlobalLimiter = createFixedWindowLimiter({
+  windowMs: LOGIN_RATE_WINDOW_MS,
+  max: LOGIN_GLOBAL_MAX
+});
+const memoryCrudIpLimiter = createFixedWindowLimiter({
+  windowMs: LOGIN_RATE_WINDOW_MS,
+  max: CRUD_IP_MAX
+});
+const memoryCrudSubjectLimiter = createFixedWindowLimiter({
+  windowMs: LOGIN_RATE_WINDOW_MS,
+  max: CRUD_SUBJECT_MAX
+});
+const memoryCrudGlobalLimiter = createFixedWindowLimiter({
+  windowMs: LOGIN_RATE_WINDOW_MS,
+  max: CRUD_GLOBAL_MAX
+});
 
 export function getIpRateLimiter(): RateLimiter {
-  return injectedIpLimiter ?? defaultIpLimiter;
+  return pickLimiter(injectedIpLimiter, liveIp, memoryIpLimiter, () =>
+    createDbFixedWindowLimiter({ windowMs: LOGIN_RATE_WINDOW_MS, max: LOGIN_IP_MAX })
+  );
 }
 
 export function getSubjectRateLimiter(): RateLimiter {
-  return injectedSubjectLimiter ?? defaultSubjectLimiter;
+  return pickLimiter(injectedSubjectLimiter, liveSubject, memorySubjectLimiter, () =>
+    createDbFixedWindowLimiter({ windowMs: LOGIN_RATE_WINDOW_MS, max: LOGIN_SUBJECT_MAX })
+  );
 }
 
 export function getGlobalRateLimiter(): RateLimiter {
-  return injectedGlobalLimiter ?? defaultGlobalLimiter;
+  return pickLimiter(injectedGlobalLimiter, liveGlobal, memoryGlobalLimiter, () =>
+    createDbFixedWindowLimiter({ windowMs: LOGIN_RATE_WINDOW_MS, max: LOGIN_GLOBAL_MAX })
+  );
 }
 
 export function getCrudIpRateLimiter(): RateLimiter {
-  return injectedCrudIpLimiter ?? defaultCrudIpLimiter;
+  return pickLimiter(injectedCrudIpLimiter, liveCrudIp, memoryCrudIpLimiter, () =>
+    createDbFixedWindowLimiter({ windowMs: LOGIN_RATE_WINDOW_MS, max: CRUD_IP_MAX })
+  );
 }
 
 export function getCrudSubjectRateLimiter(): RateLimiter {
-  return injectedCrudSubjectLimiter ?? defaultCrudSubjectLimiter;
+  return pickLimiter(injectedCrudSubjectLimiter, liveCrudSubject, memoryCrudSubjectLimiter, () =>
+    createDbFixedWindowLimiter({ windowMs: LOGIN_RATE_WINDOW_MS, max: CRUD_SUBJECT_MAX })
+  );
 }
 
 export function getCrudGlobalRateLimiter(): RateLimiter {
-  return injectedCrudGlobalLimiter ?? defaultCrudGlobalLimiter;
+  return pickLimiter(injectedCrudGlobalLimiter, liveCrudGlobal, memoryCrudGlobalLimiter, () =>
+    createDbFixedWindowLimiter({ windowMs: LOGIN_RATE_WINDOW_MS, max: CRUD_GLOBAL_MAX })
+  );
+}
+
+/** Sessionless delete-confirmation probes share login budgets (not CRUD). */
+export function getAccountProbeIpRateLimiter(): RateLimiter {
+  return getIpRateLimiter();
+}
+
+export function getAccountProbeSubjectRateLimiter(): RateLimiter {
+  return getSubjectRateLimiter();
+}
+
+export function getAccountProbeGlobalRateLimiter(): RateLimiter {
+  return getGlobalRateLimiter();
 }
 
 const UUID_RE =
@@ -377,6 +527,16 @@ async function tenantTransaction(
     ...build(sql)
   ]);
   return results.slice(1);
+}
+
+function isMissingRotateHelper(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { code?: string; message?: string };
+  if (e.code === '42883') return true;
+  return (
+    typeof e.message === 'string' &&
+    /function .*sync_auth_rotate_verifier.* does not exist/i.test(e.message)
+  );
 }
 
 export function isUniqueViolation(err: unknown): boolean {
@@ -418,6 +578,60 @@ function createDbAuthStore(): AuthStore {
         verifierSalt: asBuffer(row.verifier_salt),
         verifierHash: asBuffer(row.verifier_hash)
       };
+    },
+
+    async rememberDeletedSubject(input): Promise<void> {
+      await db.sql`SELECT sync_auth_prune_deleted_subjects()`;
+      await db.sql`
+        SELECT sync_auth_remember_deleted_subject(
+          ${input.authSubject},
+          ${input.accountId}::uuid,
+          ${input.verifierSalt},
+          ${input.verifierHash}
+        )
+      `;
+    },
+
+    async lookupDeletedSubject(
+      authSubject: string,
+      accountId?: string | null
+    ): Promise<DeletedVerifierRow | null> {
+      await db.sql`SELECT sync_auth_prune_deleted_subjects()`;
+      const rows = (await db.sql`
+        SELECT account_id, verifier_salt, verifier_hash
+        FROM sync_auth_lookup_deleted_subject(
+          ${authSubject},
+          ${accountId || null}::uuid
+        )
+      `) as Array<{
+        account_id: string;
+        verifier_salt: unknown;
+        verifier_hash: unknown;
+      }>;
+      if (!rows.length) return null;
+      const row = rows[0];
+      return {
+        accountId: String(row.account_id),
+        authSubject,
+        verifierSalt: asBuffer(row.verifier_salt),
+        verifierHash: asBuffer(row.verifier_hash)
+      };
+    },
+
+    async forgetDeletedSubject(authSubject: string): Promise<void> {
+      await db.sql`SELECT sync_auth_forget_deleted_subject(${authSubject})`;
+    },
+
+    async deleteAccountRememberingSubject(input): Promise<boolean> {
+      await db.sql`SELECT sync_auth_prune_deleted_subjects()`;
+      const rows = (await db.sql`
+        SELECT sync_auth_delete_account_remembering(
+          ${input.authSubject},
+          ${input.accountId}::uuid,
+          ${input.verifierHash}
+        ) AS deleted
+      `) as Array<{ deleted: boolean | null }>;
+      return rows[0]?.deleted === true;
     },
 
     async registerAccount(input): Promise<{ accountId: string }> {
@@ -578,6 +792,24 @@ function createDbAuthStore(): AuthStore {
         typeof input.newAuthSubject === 'string' && input.newAuthSubject
           ? input.newAuthSubject
           : null;
+      // Prefer the 005 helper so sync_accounts.auth_subject stays aligned.
+      try {
+        const rows = (await db.sql`
+          SELECT public.sync_auth_rotate_verifier(
+            ${input.accountId}::uuid,
+            ${input.expectedVerifierHash},
+            ${input.verifierSalt},
+            ${input.verifierHash},
+            ${input.keepSessionId}::uuid,
+            ${nextSubject}
+          ) AS ok
+        `) as Array<{ ok: boolean }>;
+        if (typeof rows?.[0]?.ok === 'boolean') return Boolean(rows[0].ok);
+      } catch (err) {
+        // Fall back only when 005 is not applied. Any other failure, including a
+        // lost response after the helper committed, must not run the legacy update.
+        if (!isMissingRotateHelper(err)) throw err;
+      }
       const results = await tenantTransaction(input.accountId, (sql) => [
         sql`SELECT pg_advisory_xact_lock(hashtextextended(${input.accountId}, 0))`,
         sql`
@@ -605,6 +837,18 @@ function createDbAuthStore(): AuthStore {
               )
             )
           RETURNING account_id
+        `,
+        sql`
+          UPDATE sync_accounts
+          SET auth_subject = ${nextSubject}
+          WHERE account_id = ${input.accountId}::uuid
+            AND ${nextSubject}::text IS NOT NULL
+            AND EXISTS (
+              SELECT 1
+              FROM sync_auth_verifiers
+              WHERE account_id = ${input.accountId}::uuid
+                AND verifier_hash = ${input.verifierHash}
+            )
         `,
         sql`
           UPDATE sync_sessions

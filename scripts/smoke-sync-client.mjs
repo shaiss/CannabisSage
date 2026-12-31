@@ -712,6 +712,28 @@ async function main() {
     assert(bundle.format === 'cannabissage-sync-export', 'export format');
     assert(bundle.records.length === 1, 'export has records');
     assert(api.state.calls.length === beforeCalls, 'export never hits network');
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'local-export',
+      updatedAt: 1,
+      rev: 1
+    };
+    const localBundle = await client.exportPlaintextBundle({});
+    assert(
+      localBundle.records.some((row) => row.record_type === 'taste_profile' && row.payload && row.payload.note === 'local-export'),
+      'export without caller records includes local synced stores'
+    );
+    assert(api.state.calls.length === beforeCalls, 'local export never hits network');
+
+    const otherRec = await sc.generateRecoveryKey();
+    let wrongDeleteFailed = false;
+    try {
+      await client.deleteSyncedData({ recoveryKey: otherRec.display });
+    } catch (e) {
+      wrongDeleteFailed = true;
+    }
+    assert(wrongDeleteFailed, 'wrong recovery key does not delete synced data');
+    assert(await client._testOnly.loadMeta(), 'wrong recovery key keeps local sync meta');
 
     const del = await client.deleteSyncedData({ recoveryKey: rec.display });
     assert(del.ok, 'delete synced data ok');
@@ -1217,11 +1239,16 @@ async function main() {
     assert(remoteAfterUpload.length === 1, 'first sync creates one profile record');
     const recordId = remoteAfterUpload[0].record_id;
 
+    assert(
+      Object.prototype.hasOwnProperty.call(await client._testOnly.loadBases(), recordId),
+      'profile base exists before delete'
+    );
     delete chrome.storage.local._store.csi_taste_profile;
     await client.forgetRecordType('taste_profile');
-    const basesAfterDelete = chrome.storage.local._store.csi_sync_client_bases;
-    const baseDump = JSON.stringify(basesAfterDelete || {});
-    assert(baseDump.indexOf('calm') === -1, 'deleted profile is cleared from merge bases');
+    assert(
+      !Object.prototype.hasOwnProperty.call(await client._testOnly.loadBases(), recordId),
+      'deleted profile is cleared from merge bases'
+    );
     await client.syncNow();
     const remoteAfterDelete = await client.downloadRecords();
     assert(
@@ -1439,11 +1466,12 @@ async function main() {
     const basesNow = await client._testOnly.loadBases();
     const baseProfile = basesNow[remoteRecreated.record_id];
     assert(baseProfile, 'deletion conflict leaves the synced profile base');
+    assert(typeof baseProfile.note === 'string', 'synced profile base has a note to search for');
     const sealedRoot = chrome.storage.local._store.csi_sync_client_bases || {};
     const sealed = sealedRoot[reg.accountId];
     assert(sealed && sealed.enc === 1, 'merge bases are stored encrypted');
     assert(
-      JSON.stringify(sealed).indexOf('edited-after-sync') === -1,
+      JSON.stringify(sealed).indexOf(baseProfile.note) === -1,
       'encrypted bases do not contain plaintext profile fields'
     );
     chrome.storage.local._store.csi_taste_profile = structuredClone(baseProfile);

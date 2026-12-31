@@ -121,6 +121,15 @@ BEGIN
   RETURNING hit_count, window_start, expires_at
   INTO v_count, v_start, v_expires;
 
+  DELETE FROM public.sync_rate_limits
+  WHERE bucket_key IN (
+    SELECT bucket_key
+    FROM public.sync_rate_limits
+    WHERE expires_at < v_now
+    ORDER BY expires_at
+    LIMIT 32
+  );
+
   RETURN v_count <= p_max_hits;
 END;
 $$;
@@ -155,6 +164,8 @@ BEGIN
   ) THEN
     RETURN false;
   END IF;
+
+  PERFORM pg_advisory_xact_lock(hashtextextended(p_account_id::text, 0));
 
   UPDATE public.sync_auth_verifiers
   SET verifier_salt = p_verifier_salt,

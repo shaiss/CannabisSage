@@ -13,9 +13,9 @@ import pg from 'pg';
  * run as a single Postgres transaction (required so transaction-local
  * set_config('app.account_id', ..., true) applies to the following statements).
  *
- * Local disposable Postgres URLs (postgres:// / postgresql:// without a Neon
- * host) use the `pg` Pool adapter so Chrome and isolation smokes can run
- * without a remote database.
+ * Loopback Postgres URLs (127.0.0.1, localhost, or ::1) use the `pg` Pool
+ * adapter so Chrome and isolation smokes can run without a remote database.
+ * Other non-Neon Postgres hosts are rejected.
  */
 
 export type SyncSql = NeonQueryFunction<false, false>;
@@ -57,12 +57,21 @@ function isNeonHttpUrl(url: string): boolean {
   }
 }
 
-function isLocalPostgresUrl(url: string): boolean {
-  const lower = url.toLowerCase();
-  if (!(lower.startsWith('postgres://') || lower.startsWith('postgresql://'))) {
+function isLoopbackPostgresUrl(url: string): boolean {
+  try {
+    const u = new URL(url);
+    if (u.protocol !== 'postgres:' && u.protocol !== 'postgresql:') return false;
+    if (isNeonHttpUrl(url)) return false;
+    const host = (u.hostname || '').toLowerCase();
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  } catch {
     return false;
   }
-  return !isNeonHttpUrl(url);
+}
+
+function isPostgresUrl(url: string): boolean {
+  const lower = url.toLowerCase();
+  return lower.startsWith('postgres://') || lower.startsWith('postgresql://');
 }
 
 type QueryRunner = {
@@ -159,9 +168,13 @@ export function getSyncDb(): SyncDbClient {
     throw new Error('SYNC_DATABASE_URL is required for sync auth');
   }
   if (!cached) {
-    cached = isLocalPostgresUrl(url)
-      ? createPgSyncDb(url)
-      : createNeonSyncDb(url);
+    if (isLoopbackPostgresUrl(url)) {
+      cached = createPgSyncDb(url);
+    } else if (isPostgresUrl(url) && !isNeonHttpUrl(url)) {
+      throw new Error('SYNC_DATABASE_URL host is not supported');
+    } else {
+      cached = createNeonSyncDb(url);
+    }
   }
   return cached;
 }

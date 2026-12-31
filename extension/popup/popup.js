@@ -601,9 +601,17 @@
       showStatus(deleted.error || 'Delete failed');
       return;
     }
-    if (CSI.syncClient && typeof CSI.syncClient.forgetRecordType === 'function' && CSI.syncClient.isEnabled()) {
+    if (CSI.syncClient && CSI.syncClient.isEnabled() && chrome.runtime && chrome.runtime.sendMessage) {
       try {
-        await CSI.syncClient.forgetRecordType('taste_profile');
+        await new Promise((resolve) => {
+          chrome.runtime.sendMessage(
+            { type: 'CSI_SYNC_CLIENT', op: 'forgetRecordType', payload: { recordType: 'taste_profile' } },
+            () => {
+              void chrome.runtime.lastError;
+              resolve();
+            }
+          );
+        });
       } catch (e) {
         /* profile delete already succeeded; merge-base cleanup is best-effort */
       }

@@ -927,6 +927,7 @@ function createDbSyncDataStore(): SyncDataStore {
         }
         try {
           const results = await tenantTransaction(accountId, (sql) => [
+            sql`SELECT pg_advisory_xact_lock(hashtextextended(${accountId}, 0))`,
             dekSlotLock(sql, accountId, input.dekSlot),
             recordLock(sql, accountId, input.recordId),
             sql`
@@ -960,7 +961,7 @@ function createDbSyncDataStore(): SyncDataStore {
                         format_version, nonce, ciphertext, server_written_at
             `
           ]);
-          const rows = results[2] as Array<Record<string, unknown>>;
+          const rows = results[3] as Array<Record<string, unknown>>;
           const out = rows?.[0];
           if (!out) return { ok: false as const, conflict: true as const };
           return {

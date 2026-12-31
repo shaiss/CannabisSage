@@ -363,9 +363,10 @@ export function createDbFixedWindowLimiter(opts: {
     async check(key: string): Promise<boolean> {
       try {
         const db = getSyncDb();
+        const storedKey = createHash('sha256').update(String(key), 'utf8').digest('hex');
         const rows = (await db.sql`
           SELECT public.sync_rate_limit_hit(
-            ${key},
+            ${storedKey},
             ${opts.windowMs},
             ${opts.max}
           ) AS allowed

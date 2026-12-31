@@ -30,6 +30,20 @@ if (!SYNC_DATABASE_URL) {
   console.error('SYNC_DATABASE_URL is required');
   process.exit(2);
 }
+try {
+  const parsedDb = new URL(SYNC_DATABASE_URL);
+  const dbHost = (parsedDb.hostname || '').toLowerCase();
+  if (
+    (parsedDb.protocol !== 'postgres:' && parsedDb.protocol !== 'postgresql:') ||
+    (dbHost !== '127.0.0.1' && dbHost !== 'localhost' && dbHost !== '::1')
+  ) {
+    console.error('SYNC_DATABASE_URL must be a loopback Postgres URL');
+    process.exit(2);
+  }
+} catch {
+  console.error('SYNC_DATABASE_URL must be a loopback Postgres URL');
+  process.exit(2);
+}
 
 const PORT = Number(process.env.CSI_E2E_PORT || 3456);
 const API_BASE = 'http://127.0.0.1:' + PORT;
@@ -40,19 +54,38 @@ function sleep(ms) {
 }
 
 function waitForHttp(url, timeoutMs) {
-  const started = Date.now();
+  const deadline = Date.now() + timeoutMs;
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      fn(value);
+    };
     const tick = () => {
+      if (Date.now() > deadline) {
+        finish(reject, new Error('server did not become ready'));
+        return;
+      }
       const req = http.get(url, (res) => {
         res.resume();
-        resolve(res.statusCode);
+        finish(resolve, res.statusCode);
       });
+      const timer = setTimeout(() => {
+        req.destroy();
+        finish(reject, new Error('server did not become ready'));
+      }, Math.max(1, deadline - Date.now()));
       req.on('error', () => {
-        if (Date.now() - started > timeoutMs) {
-          reject(new Error('server did not become ready'));
+        clearTimeout(timer);
+        if (settled) return;
+        if (Date.now() > deadline) {
+          finish(reject, new Error('server did not become ready'));
           return;
         }
         setTimeout(tick, 250);
+      });
+      req.on('response', () => {
+        clearTimeout(timer);
       });
     };
     tick();
@@ -317,12 +350,12 @@ async function main() {
       const realRemove = chrome.storage.session.remove.bind(chrome.storage.session);
       let failedOnce = false;
       chrome.storage.session.remove = function (keys, cb) {
-        if (!failedOnce) {
+        const list = Array.isArray(keys) ? keys : [keys];
+        if (!failedOnce && list.indexOf('csi_sync_client_bearer') !== -1) {
           failedOnce = true;
-          chrome.runtime.lastError = { message: 'injected session failure' };
-          if (typeof cb === 'function') cb();
-          chrome.runtime.lastError = null;
-          return;
+          // chrome.runtime.lastError is not writable here, so fail the call
+          // synchronously. storageRemove treats a thrown remove as an error.
+          throw new Error('injected session failure');
         }
         return realRemove(keys, cb);
       };
@@ -333,15 +366,25 @@ async function main() {
         firstError = e && e.message ? e.message : 'error';
       }
       chrome.storage.session.remove = realRemove;
+      const afterFirst = await chrome.storage.local.get([
+        'csi_sync_client_meta',
+        'csi_sync_client_bases',
+        'csi_sync_client_versions',
+        'csi_sync_delete_pending'
+      ]);
       const retry = await client.deleteSyncedData({ recoveryKey: payload.syncRecovery });
       const local = await chrome.storage.local.get([
         'csi_sync_client_meta',
         'csi_sync_client_bases',
         'csi_sync_client_versions',
-        'csi_compare'
+        'csi_compare',
+        'csi_sync_delete_pending'
       ]);
       return {
         firstError,
+        injectionFired: failedOnce,
+        firstPending: afterFirst.csi_sync_delete_pending === true,
+        pendingAfterRetry: local.csi_sync_delete_pending === true,
         retryOk: !!(retry && retry.ok),
         meta: local.csi_sync_client_meta || null,
         bases: local.csi_sync_client_bases || null,
@@ -349,7 +392,11 @@ async function main() {
         compare: local.csi_compare || null
       };
     }, { syncRecovery: accountA.syncRecovery });
+    assert(deleteRecover.injectionFired, 'injected session failure reaches deleteSyncedData');
+    assert(deleteRecover.firstError, 'first delete reports a failure');
+    assert(deleteRecover.firstPending, 'confirmed server delete leaves a local purge marker');
     assert(deleteRecover.retryOk, 'delete retry succeeds after injected failure');
+    assert(!deleteRecover.pendingAfterRetry, 'delete retry clears the local purge marker');
     assert(deleteRecover.meta == null, 'Delete synced data clears sync meta');
     assert(deleteRecover.bases == null, 'Delete synced data clears sync bases');
     assert(deleteRecover.versions == null, 'Delete synced data clears sync versions');
@@ -422,7 +469,9 @@ async function main() {
         passphrase: payload.passphrase
       });
       await client.syncLocalWraps();
+      await client.syncNow();
       const wrapsA = await client.downloadKeyWraps();
+      const recordsA = await client.downloadRecords();
       const bearerA = await chrome.storage.session.get('csi_sync_client_bearer');
       const tokenA =
         bearerA && bearerA.csi_sync_client_bearer
@@ -439,7 +488,9 @@ async function main() {
         passphrase: payload.passphrase
       });
       await client.syncLocalWraps();
+      await client.syncNow();
       const wrapsB = await client.downloadKeyWraps();
+      const recordsB = await client.downloadRecords();
       // A's prior bearer must not authorize reads after logout / account switch.
       let staleStatus = null;
       if (tokenA) {
@@ -452,11 +503,17 @@ async function main() {
         });
         staleStatus = res.status;
       }
+      const idsA = recordsA.map((row) => row.record_id);
+      const idsB = recordsB.map((row) => row.record_id);
+      const overlap = idsA.filter((id) => idsB.indexOf(id) !== -1);
       return {
         accountA: a.accountId,
         accountB: b.accountId,
         wrapsA: wrapsA.length,
         wrapsB: wrapsB.length,
+        recordsA: idsA.length,
+        recordsB: idsB.length,
+        overlap: overlap.length,
         distinct: a.accountId !== b.accountId,
         staleStatus: staleStatus
       };
@@ -464,6 +521,9 @@ async function main() {
     assert(isolation.distinct, 'two accounts are distinct');
     assert(isolation.wrapsA >= 1, 'account A uploaded wraps');
     assert(isolation.wrapsB >= 1, 'account B uploaded wraps');
+    assert(isolation.recordsA >= 1, 'account A uploaded records');
+    assert(isolation.recordsB >= 1, 'account B uploaded records');
+    assert(isolation.overlap === 0, 'account B records do not include account A record ids');
     assert(
       isolation.staleStatus === 401 || isolation.staleStatus === 403,
       'prior account bearer is rejected after logout'

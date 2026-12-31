@@ -27,6 +27,7 @@
   const LOCAL_NONCES_KEY = 'csi_sync_client_nonces';
   const ROTATION_CLEANUP_KEY = 'csi_sync_client_rotation_cleanup';
   const ROTATION_ROLLBACK_KEY = 'csi_sync_client_rotation_rollback';
+  const DELETE_PENDING_KEY = 'csi_sync_delete_pending';
   const LOGOUT_TIMEOUT_MS = 4000;
   const DEFAULT_REQUEST_TIMEOUT_MS = 20000;
   const DEFAULT_PAGE_LIMIT = 50;
@@ -1101,8 +1102,17 @@
     };
   }
 
+  async function rotationUnresolved() {
+    if (vault.hasPendingRotation && (await vault.hasPendingRotation())) return true;
+    const rollback = await loadRotationRollback();
+    return !!(rollback && typeof rollback === 'object');
+  }
+
   async function logout() {
     assertEnabled();
+    // An unresolved rotation still needs the local journal and pending keys.
+    // Clearing them on sign-out can leave server records unreadable.
+    if (await rotationUnresolved()) throw SyncClientError('rotation_pending');
     // Sign-out drops the session and the local sync copy (meta/bases/versions).
     // Working data (taste profile, compare, saved items) is left untouched.
     await clearSessionBearer();
@@ -1569,10 +1579,19 @@
       previousUmkWraps: snapshot.previousUmkWraps || [],
       previousDekWraps: snapshot.previousDekWraps || []
     });
+    let basesSnapshot = null;
+    try {
+      basesSnapshot = await loadBases();
+    } catch (e) {
+      basesSnapshot = null;
+    }
     await vault.commitRecoveryRotation({
       passphrase: passphrase,
       rotationId: snapshot && snapshot.rotationId
     });
+    if (basesSnapshot && typeof basesSnapshot === 'object') {
+      await saveBases(basesSnapshot);
+    }
     await resumeRotationCleanup(session);
     await clearRotationRollback();
   }
@@ -2578,16 +2597,37 @@
   /**
    * Client-side plaintext export while unlocked. Never touches the server.
    */
+  async function collectLocalExportRecords() {
+    const meta = await loadMeta();
+    const recordIds = meta && meta.record_ids && typeof meta.record_ids === 'object' ? meta.record_ids : {};
+    const stores = await syncStores();
+    const records = [];
+    for (let i = 0; i < stores.length; i++) {
+      const store = stores[i];
+      const payload = await readLocalStore(store.key);
+      if (payload == null) continue;
+      records.push({
+        record_id: recordIds[store.recordType] || store.recordType,
+        record_type: store.recordType,
+        schema_version:
+          payload && typeof payload.schemaVersion === 'number' ? payload.schemaVersion : 1,
+        payload: payload
+      });
+    }
+    return records;
+  }
+
   async function exportPlaintextBundle(opts) {
     assertEnabled();
     await requireVaultUnlocked();
     opts = opts || {};
-    const records = Array.isArray(opts.records) ? opts.records : [];
+    const meta = await loadMeta();
+    const records = Array.isArray(opts.records) ? opts.records : await collectLocalExportRecords();
     return {
       format: 'cannabissage-sync-export',
       format_version: 1,
       exported_at: new Date().toISOString(),
-      account_id: opts.accountId || null,
+      account_id: opts.accountId || (meta && meta.account_id) || null,
       records: records.map(function (r) {
         return {
           record_id: r.record_id,
@@ -2631,75 +2671,203 @@
     if (errors.length) throw SyncClientError('delete_failed');
   }
 
+  async function loadDeletePending() {
+    const local = storageArea('local');
+    if (!local) return false;
+    const got = await storageGet(local, [DELETE_PENDING_KEY]);
+    return got[DELETE_PENDING_KEY] === true;
+  }
+
+  async function saveDeletePending() {
+    const local = storageArea('local');
+    if (!local) throw SyncClientError();
+    await storageSet(local, { [DELETE_PENDING_KEY]: true });
+  }
+
+  async function clearDeletePending() {
+    const local = storageArea('local');
+    if (!local) return;
+    await storageRemove(local, [DELETE_PENDING_KEY]);
+  }
+
+  async function finishConfirmedLocalPurge(note) {
+    await saveDeletePending();
+    await purgeLocalSyncCopy();
+    await clearDeletePending();
+    return { ok: true, note: note };
+  }
+
   /**
    * Delete synced data: bearer + auth_proof confirmation.
-   * Local sync copy is purged even if clearing the session token fails.
-   * When the server account is already gone (401/404), still clears local sync
-   * data so a retry can finish cleanup. Ordinary unauthorized/expired sessions
-   * do not wipe unrelated working data (taste profile, compare, saved items).
+   * Local sync copy is cleared only after the server confirms deletion or
+   * reports the account missing. A 401, missing session, or wrong recovery key
+   * leaves the local sync identity in place. If a confirmed deletion already
+   * happened, a retry finishes the local purge even when the session is gone.
    * UI copy must NOT claim server backups/PITR are erased.
    */
   async function deleteSyncedData(opts) {
     assertEnabled();
     opts = opts || {};
     if (!opts.recoveryKey) throw SyncClientError('recovery_required');
-    const meta = await loadMeta();
-    if (!meta || !meta.auth_subject) {
-      // Idempotent local-only cleanup when meta is already gone or incomplete.
-      await purgeLocalSyncCopy();
-      return {
-        ok: true,
-        note: 'Local sync copy cleared. Server backups and point-in-time recovery history are not claimed erased.'
-      };
+    if (await loadDeletePending()) {
+      return finishConfirmedLocalPurge(
+        'Local sync copy cleared. Server backups and point-in-time recovery history are not claimed erased.'
+      );
     }
+    if (await rotationUnresolved()) throw SyncClientError('rotation_pending');
+
     let session = null;
     try {
       session = await requireBearer();
     } catch (e) {
       session = null;
     }
-    const authProof = await deriveProofB64(opts.recoveryKey);
-    let authSubject = meta.auth_subject;
-    let res = null;
-    if (session && session.token) {
-      res = await apiRequest('DELETE', '/api/sync/account', {
-        bearer: session.token,
-        body: {
-          auth_subject: authSubject,
-          auth_proof: authProof
-        },
-        // Wrong proof must not drop a still-valid bearer before local purge.
-        clearBearerOn401: false
+    if (!session || !session.token) {
+      const meta = await loadMeta();
+      await login({
+        recoveryKey: opts.recoveryKey,
+        authSubject: meta && meta.auth_subject ? meta.auth_subject : undefined,
+        passphrase: opts.passphrase
       });
-      if (!res.ok && res.status === 401) {
-        const derived = await deriveSubjectFromRecovery(opts.recoveryKey);
-        if (derived && derived !== authSubject) {
-          const retry = await apiRequest('DELETE', '/api/sync/account', {
-            bearer: session.token,
-            body: {
-              auth_subject: derived,
-              auth_proof: authProof
-            },
-            clearBearerOn401: false
-          });
-          res = retry;
-          if (retry.ok) authSubject = derived;
-        }
+      session = await requireBearer();
+    }
+
+    const authProof = await deriveProofB64(opts.recoveryKey);
+    const meta = await loadMeta();
+    let authSubject =
+      meta && meta.auth_subject
+        ? meta.auth_subject
+        : await deriveSubjectFromRecovery(opts.recoveryKey);
+    let res = await apiRequest('DELETE', '/api/sync/account', {
+      bearer: session.token,
+      body: {
+        auth_subject: authSubject,
+        auth_proof: authProof
+      },
+      clearBearerOn401: false
+    });
+    if (!res.ok && res.status === 401) {
+      const derived = await deriveSubjectFromRecovery(opts.recoveryKey);
+      if (derived && derived !== authSubject) {
+        const retry = await apiRequest('DELETE', '/api/sync/account', {
+          bearer: session.token,
+          body: {
+            auth_subject: derived,
+            auth_proof: authProof
+          },
+          clearBearerOn401: false
+        });
+        res = retry;
+        if (retry.ok) authSubject = derived;
       }
     }
-    const serverGone = !res || res.status === 401 || res.status === 404;
-    const serverDeleted = !!(res && res.ok);
-    if (!serverDeleted && !serverGone) {
-      throw SyncClientError(res && res.status === 429 ? 'rate_limited' : 'delete_failed');
+    if (res && (res.ok || res.status === 404)) {
+      return finishConfirmedLocalPurge(
+        res.ok
+          ? 'Live synced ciphertext for this account was deleted. Server backups and point-in-time recovery history are not claimed erased.'
+          : 'Local sync copy cleared. Server account was already gone.'
+      );
     }
-    // Local purge first / always: never depends on clearing the session token.
-    await purgeLocalSyncCopy();
-    return {
-      ok: true,
-      note: serverDeleted
-        ? 'Live synced ciphertext for this account was deleted. Server backups and point-in-time recovery history are not claimed erased.'
-        : 'Local sync copy cleared. Server account was already gone or unreachable with this session.'
-    };
+    if (res && res.status === 429) throw SyncClientError('rate_limited');
+    if (res && res.status === 401) throw SyncClientError('unauthorized');
+    throw SyncClientError('delete_failed');
+  }
+
+  /**
+   * Resolve a sync conflict by keeping the local stores or the remote records.
+   */
+  async function resolveSyncConflict(opts) {
+    assertEnabled();
+    opts = opts || {};
+    const choice = opts.choice;
+    if (choice !== 'local' && choice !== 'remote') throw SyncClientError('conflict');
+    const startedGen = await vaultLockGeneration();
+    await requireVaultUnlocked();
+    const session = await requireBearer();
+    const meta = (await loadMeta()) || {};
+    const accountId = meta.account_id;
+    if (!accountId) throw SyncClientError('not_configured');
+    const recordIds = meta.record_ids && typeof meta.record_ids === 'object' ? meta.record_ids : {};
+    const remote = await downloadAndDecryptRecords({ persistVersions: false });
+    const remoteByType = {};
+    for (let i = 0; i < remote.length; i++) {
+      remoteByType[remote[i].record_type] = remote[i];
+    }
+    const versions = await loadVersions();
+    const bases = await loadBases();
+    const tombstones = await loadTombstones();
+    const nonces = await loadNonces();
+    const stores = await syncStores();
+    for (let i = 0; i < stores.length; i++) {
+      await assertStillUnlocked(startedGen);
+      const store = stores[i];
+      const localValue = await readLocalStore(store.key);
+      const remoteRow = remoteByType[store.recordType];
+      if (localValue != null && remoteRow && payloadsEqual(localValue, remoteRow.payload)) {
+        versions[remoteRow.record_id] = remoteRow.record_version;
+        bases[remoteRow.record_id] = remoteRow.payload;
+        nonces[remoteRow.record_id] = remoteRow.nonce;
+        recordIds[store.recordType] = remoteRow.record_id;
+        delete tombstones[remoteRow.record_id];
+        continue;
+      }
+      if (choice === 'remote') {
+        if (!remoteRow) {
+          if (localValue != null) await commitLocalStore(store.key, localValue, null);
+          const knownId = recordIds[store.recordType];
+          if (knownId) {
+            delete versions[knownId];
+            delete bases[knownId];
+            delete tombstones[knownId];
+            delete nonces[knownId];
+          }
+          continue;
+        }
+        const restored = assertSyncedPayload(store.recordType, remoteRow.payload);
+        await commitLocalStore(store.key, localValue, restored);
+        versions[remoteRow.record_id] = remoteRow.record_version;
+        bases[remoteRow.record_id] = restored;
+        nonces[remoteRow.record_id] = remoteRow.nonce;
+        recordIds[store.recordType] = remoteRow.record_id;
+        delete tombstones[remoteRow.record_id];
+        continue;
+      }
+      if (localValue == null) {
+        if (remoteRow) {
+          await deleteRemoteRecord(session, remoteRow.record_id, remoteRow.record_version);
+          delete versions[remoteRow.record_id];
+          delete bases[remoteRow.record_id];
+          delete tombstones[remoteRow.record_id];
+          delete nonces[remoteRow.record_id];
+        }
+        continue;
+      }
+      const recordId =
+        (remoteRow && remoteRow.record_id) ||
+        recordIds[store.recordType] ||
+        (await recordIdForStore(accountId, store.recordType));
+      const uploaded = await uploadRecordWithConflictMerge({
+        recordId: recordId,
+        dekSlot: store.slot,
+        recordType: store.recordType,
+        schemaVersion: 1,
+        payload: localValue,
+        expectedRecordVersion: remoteRow ? remoteRow.record_version : 0
+      });
+      versions[recordId] = uploaded.recordVersion;
+      bases[recordId] = uploaded.payload !== undefined ? uploaded.payload : localValue;
+      nonces[recordId] = recordNonce(uploaded.record) || nonces[recordId];
+      recordIds[store.recordType] = recordId;
+      delete tombstones[recordId];
+    }
+    await saveAccountMap(LOCAL_VERSIONS_KEY, versions, accountId);
+    await saveBases(bases);
+    await saveAccountMap(LOCAL_TOMBSTONES_KEY, tombstones, accountId);
+    await saveAccountMap(LOCAL_NONCES_KEY, nonces, accountId);
+    const latest = (await loadMeta()) || meta;
+    latest.record_ids = recordIds;
+    await saveMeta(latest);
+    return { ok: true, choice: choice };
   }
 
   async function status() {
@@ -2767,6 +2935,12 @@
       if (op === 'syncNow') {
         return { ok: true, result: await syncNow() };
       }
+      if (op === 'resolveSyncConflict') {
+        return { ok: true, result: await resolveSyncConflict(payload) };
+      }
+      if (op === 'forgetRecordType') {
+        return { ok: true, result: await forgetRecordType(payload.recordType) };
+      }
       if (op === 'uploadRecord') {
         const safe = Object.assign({}, payload);
         delete safe.dek;
@@ -2807,7 +2981,8 @@
         account_mismatch: 1,
         unknown_op: 1,
         session_unavailable: 1,
-        fetch_unavailable: 1
+        fetch_unavailable: 1,
+        rotation_pending: 1
       };
       return { ok: false, error: safe[code] ? code : 'error' };
     }
@@ -2907,12 +3082,38 @@
     newRecoveryLabel.appendChild(newRecoveryInput);
     section.appendChild(newRecoveryLabel);
 
+    const generateRecoveryBtn = doc.createElement('button');
+    generateRecoveryBtn.type = 'button';
+    generateRecoveryBtn.id = 'csi-sync-generate-recovery';
+    generateRecoveryBtn.textContent = 'Generate new recovery key';
+    section.appendChild(generateRecoveryBtn);
+
+    const generatedRecoveryOut = doc.createElement('p');
+    generatedRecoveryOut.id = 'csi-sync-generated-recovery';
+    generatedRecoveryOut.className = 'hint';
+    generatedRecoveryOut.hidden = true;
+    section.appendChild(generatedRecoveryOut);
+
     const conflictHint = doc.createElement('p');
     conflictHint.id = 'csi-sync-conflict-hint';
     conflictHint.className = 'hint';
     conflictHint.textContent =
-      'If Sync now reports a conflict, keep editing locally and sync again after resolving duplicates.';
+      'If Sync now reports a conflict, choose Keep local or Keep remote.';
     section.appendChild(conflictHint);
+
+    const keepLocalBtn = doc.createElement('button');
+    keepLocalBtn.type = 'button';
+    keepLocalBtn.id = 'csi-sync-keep-local';
+    keepLocalBtn.textContent = 'Keep local';
+    keepLocalBtn.hidden = true;
+    section.appendChild(keepLocalBtn);
+
+    const keepRemoteBtn = doc.createElement('button');
+    keepRemoteBtn.type = 'button';
+    keepRemoteBtn.id = 'csi-sync-keep-remote';
+    keepRemoteBtn.textContent = 'Keep remote';
+    keepRemoteBtn.hidden = true;
+    section.appendChild(keepRemoteBtn);
 
     const deleteBtn = doc.createElement('button');
     deleteBtn.type = 'button';
@@ -2927,10 +3128,11 @@
       doc.body.appendChild(section);
     }
 
-    function refresh() {
+    function refresh(after) {
       const chrome = getChrome();
       if (!chrome || !chrome.runtime || !chrome.runtime.sendMessage) {
         statusEl.textContent = 'Sync: unavailable';
+        if (after) after();
         return;
       }
       chrome.runtime.sendMessage(
@@ -2939,6 +3141,7 @@
           void (chrome.runtime && chrome.runtime.lastError);
           if (!resp || !resp.ok || !resp.status) {
             statusEl.textContent = 'Sync: unavailable';
+            if (after) after();
             return;
           }
           const s = resp.status;
@@ -2946,8 +3149,14 @@
           if (!s.configured) statusEl.textContent = 'Sync: not configured';
           else if (s.loggedIn) statusEl.textContent = 'Sync: logged in';
           else statusEl.textContent = 'Sync: logged out';
+          if (after) after();
         }
       );
+    }
+
+    function showConflictActions(show) {
+      keepLocalBtn.hidden = !show;
+      keepRemoteBtn.hidden = !show;
     }
 
     function clearSensitive() {
@@ -2976,10 +3185,13 @@
           clearSensitive();
           if (!resp || resp.ok !== true) {
             showFailure(resp, op + ' failed');
+            showConflictActions(resp && resp.error === 'conflict');
             return;
           }
-          if (onOk) onOk(resp);
-          refresh();
+          showConflictActions(false);
+          refresh(function () {
+            if (onOk) onOk(resp);
+          });
         }
       );
     }
@@ -2996,6 +3208,9 @@
         if (resp.result && resp.result.authSubject) {
           subjectInput.value = resp.result.authSubject;
         }
+        sendOp('syncNow', {}, function () {
+          statusEl.textContent = 'Sync: enabled and synced';
+        });
       });
     });
 
@@ -3008,15 +3223,45 @@
         authSubject: authSubject || undefined,
         recoveryKey: recoveryKey,
         passphrase: passphrase
+      }, function () {
+        sendOp('syncNow', {}, function () {
+          statusEl.textContent = 'Sync: logged in and synced';
+        });
       });
     });
 
     syncBtn.addEventListener('click', function () {
-      sendOp('syncNow', {}, function (resp) {
-        if (resp && resp.result && resp.result.conflict) {
-          statusEl.textContent =
-            'Sync: conflict - keep local edits and sync again after reviewing duplicates';
+      sendOp('syncNow', {}, function () {
+        statusEl.textContent = 'Sync: complete';
+      });
+    });
+
+    keepLocalBtn.addEventListener('click', function () {
+      sendOp('resolveSyncConflict', { choice: 'local' }, function () {
+        statusEl.textContent = 'Sync: kept local data';
+      });
+    });
+
+    keepRemoteBtn.addEventListener('click', function () {
+      sendOp('resolveSyncConflict', { choice: 'remote' }, function () {
+        statusEl.textContent = 'Sync: kept remote data';
+      });
+    });
+
+    generateRecoveryBtn.addEventListener('click', function () {
+      const run = sc.generateRecoveryKey();
+      Promise.resolve(run).then(function (generated) {
+        if (!generated || !generated.display) {
+          statusEl.textContent = 'Sync: could not generate a recovery key';
+          return;
         }
+        newRecoveryInput.value = generated.display;
+        generatedRecoveryOut.hidden = false;
+        generatedRecoveryOut.textContent =
+          'Save this recovery key now. It is shown once: ' + generated.display;
+        statusEl.textContent = 'Sync: new recovery key generated';
+      }).catch(function () {
+        statusEl.textContent = 'Sync: could not generate a recovery key';
       });
     });
 
@@ -3030,7 +3275,8 @@
           showFailure(resp, 'export failed');
           return;
         }
-        statusEl.textContent = 'Sync: export ready (' + Object.keys(resp.bundle).length + ' keys)';
+        const count = resp.bundle && Array.isArray(resp.bundle.records) ? resp.bundle.records.length : 0;
+        statusEl.textContent = 'Sync: export ready (' + count + ' records)';
         try {
           const blob = new Blob([JSON.stringify(resp.bundle, null, 2)], {
             type: 'application/json'
@@ -3076,8 +3322,9 @@
             )
           : true;
       if (!confirmed) return;
+      const passphrase = vaultPassphrase();
       clearSensitive();
-      sendOp('deleteSyncedData', { recoveryKey: recoveryKey });
+      sendOp('deleteSyncedData', { recoveryKey: recoveryKey, passphrase: passphrase });
     });
 
     refresh();
@@ -3102,6 +3349,7 @@
     uploadDekWraps: uploadDekWraps,
     syncLocalWraps: syncLocalWraps,
     syncNow: syncNow,
+    resolveSyncConflict: resolveSyncConflict,
     forgetRecordType: forgetRecordType,
     uploadRecordWithConflictMerge: uploadRecordWithConflictMerge,
     downloadKeyWraps: downloadKeyWraps,

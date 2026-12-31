@@ -21,6 +21,24 @@ if (!url) {
   process.exit(0);
 }
 
+function isLoopbackPostgresUrl(value) {
+  try {
+    const parsed = new URL(value);
+    const host = (parsed.hostname || '').toLowerCase();
+    return (
+      (parsed.protocol === 'postgres:' || parsed.protocol === 'postgresql:') &&
+      (host === '127.0.0.1' || host === 'localhost' || host === '::1')
+    );
+  } catch {
+    return false;
+  }
+}
+
+if (!isLoopbackPostgresUrl(url)) {
+  console.error('smoke-sync-isolation: SYNC_DATABASE_URL must be a loopback Postgres URL');
+  process.exit(2);
+}
+
 const db = createLocalSyncDb(url);
 
 function b64url(buf) {

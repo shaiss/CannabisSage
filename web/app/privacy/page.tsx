@@ -311,8 +311,10 @@ export default function PrivacyPage() {
                     license entitlement on device. If you turn on optional sync, the extension also
                     stores sync status metadata on your device, such as a random sync account
                     identifier, and encrypted key wraps. While sync is set up, the extension keeps a
-                    local copy of the last synced data to merge changes. That copy is stored
-                    unencrypted in extension storage. Delete synced data clears all of it; Delete
+                    local copy of the last synced data to merge changes. That copy is encrypted
+                    with the unlocked sync key before it is written to extension storage. Sync
+                    versions, nonces, deletion markers, and sync status metadata stay unencrypted
+                    on the device. Delete synced data clears all of it; Delete
                     profile clears only the taste profile part; other parts are replaced on the next
                     successful sync. Unencrypted encryption keys are not stored in permanent
                     extension storage.

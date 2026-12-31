@@ -1701,13 +1701,11 @@ assert(manifest.version === '1.3.35', 'version bump');
     'v1.3.35 public notes have no medical claims'
   );
   assert(
-    /optional encrypted sync|opt in|opt-in/i.test(notes),
-    'notes mention optional encrypted sync'
+    /optional encrypted sync/i.test(notes) && /opt in|opt-in/i.test(notes),
+    'notes mention optional encrypted sync and opt-in'
   );
-  assert(
-    /export|delete synced data/i.test(notes),
-    'notes mention export and delete synced data'
-  );
+  assert(/export/i.test(notes), 'notes mention export');
+  assert(/delete synced data/i.test(notes), 'notes mention delete synced data');
 }
 
 const mockCard = {

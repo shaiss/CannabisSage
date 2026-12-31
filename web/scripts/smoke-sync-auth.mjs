@@ -608,8 +608,11 @@ await withEnv(
       const bytes = Buffer.from(payload, 'utf8');
       let offset = 0;
       let textCalls = 0;
+      let cancelled = false;
+      let pulls = 0;
       const stream = new ReadableStream({
         pull(controller) {
+          pulls += 1;
           if (offset >= bytes.length) {
             controller.close();
             return;
@@ -617,6 +620,9 @@ await withEnv(
           const end = Math.min(offset + 512, bytes.length);
           controller.enqueue(bytes.subarray(offset, end));
           offset = end;
+        },
+        cancel() {
+          cancelled = true;
         }
       });
       const req = makeRequest({
@@ -632,6 +638,8 @@ await withEnv(
       // 413 response without falling back to text().
       eq(res.status, 413, 'streamed oversized body without Content-Length -> 413');
       eq(textCalls, 0, 'oversized stream does not fall back to full text()');
+      ok(cancelled, 'oversized stream cancels the reader before the body is fully consumed');
+      ok(offset < bytes.length || cancelled, 'oversized stream does not require a full drain');
     }
 
     // --- auth_proof length enforcement ---

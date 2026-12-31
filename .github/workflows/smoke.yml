@@ -47,8 +47,11 @@ jobs:
           cache-dependency-path: web/package-lock.json
 
       # scripts/smoke-license-handoff.mjs loads typescript from web/node_modules.
+      # Smoke does not need Chromium; skip the Puppeteer browser download.
       - name: Install web dependencies
         working-directory: web
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: "true"
         run: npm ci
 
       - name: Apply sync migrations to CI Postgres

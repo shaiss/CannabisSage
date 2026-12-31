@@ -1595,6 +1595,76 @@ async function main() {
       boughtBefore: {}
     };
     await client.syncNow();
+    // Edit during restore_deleted: delete remotely, then recreate while mutating
+    // the local store mid-PUT. Adoption must keep the in-flight edit.
+    const remoteAfterRecreate = (await client.downloadAndDecryptRecords()).find(
+      (row) => row.record_type === 'taste_profile'
+    );
+    assert(remoteAfterRecreate, 'recreate-after-peer-delete left a live profile');
+    const restoreEditBearer = await client._testOnly.loadBearer();
+    const deletedForRestoreEdit = await api.fetchFn(
+      'https://cannabissage.app/api/sync/records',
+      {
+        method: 'DELETE',
+        headers: {
+          Authorization: 'Bearer ' + restoreEditBearer.token,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          record_id: remoteAfterRecreate.record_id,
+          expected_record_version: remoteAfterRecreate.record_version
+        })
+      }
+    );
+    assert(deletedForRestoreEdit.ok, 'remote delete for restore-edit race');
+    chrome.storage.local._store.csi_taste_profile = structuredClone(
+      remoteAfterRecreate.payload
+    );
+    await client.syncNow();
+    assert(
+      chrome.storage.local._store.csi_taste_profile == null,
+      'matching base clears local before restore-edit race'
+    );
+    chrome.storage.local._store.csi_taste_profile = {
+      schemaVersion: 2,
+      goals: ['calm'],
+      note: 'restore-start',
+      updatedAt: 30,
+      rev: 30,
+      boughtBefore: {}
+    };
+    const restoreFetch = api.fetchFn;
+    let editedDuringRestore = false;
+    client._testOnly.setFetch(async (url, init) => {
+      const path = new URL(url).pathname;
+      if (
+        !editedDuringRestore &&
+        path === '/api/sync/records' &&
+        init &&
+        init.method === 'PUT' &&
+        init.body &&
+        String(init.body).includes('"restore_deleted":true')
+      ) {
+        editedDuringRestore = true;
+        chrome.storage.local._store.csi_taste_profile = {
+          schemaVersion: 2,
+          goals: ['calm'],
+          note: 'during-restore',
+          updatedAt: 31,
+          rev: 31,
+          boughtBefore: {}
+        };
+      }
+      return restoreFetch(url, init);
+    });
+    const restoreRaced = await client.syncNow();
+    client._testOnly.setFetch(restoreFetch);
+    assert(restoreRaced.ok && editedDuringRestore, 'sync saw an edit during restore');
+    assert(
+      chrome.storage.local._store.csi_taste_profile.note === 'during-restore',
+      'restore adopt keeps a profile edit saved during restore_deleted'
+    );
+
     const beforeLimit = (await client.downloadAndDecryptRecords()).find(
       (row) => row.record_type === 'taste_profile'
     );

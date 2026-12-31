@@ -2140,13 +2140,45 @@
       // Apply the winning payload locally before advancing merge metadata so a
       // crash cannot pair the peer base with the losing local value. A crash
       // between upload and this adopt leaves a conflict on the next sync.
-      const uploadedPayload =
+      // If the store changed during the restore PUT, merge the in-flight edit
+      // onto the accepted restore (same as the ordinary upload path) so sync
+      // does not stick on conflict with no merge base.
+      let uploadedPayload =
         uploaded.payload !== undefined ? uploaded.payload : localValue;
-      await commitLocalStore(store.key, localValue, uploadedPayload);
-      versions[recordId] = uploaded.recordVersion;
+      let uploadedVersion = uploaded.recordVersion;
+      let uploadedNonce = recordNonce(uploaded.record) || nonces[recordId];
+      await assertStillUnlocked(startedGen);
+      const currentAfterUpload = await readLocalStore(store.key);
+      let expectedLocal = localValue;
+      if (currentAfterUpload == null || !payloadsEqual(currentAfterUpload, localValue)) {
+        if (currentAfterUpload == null) throw SyncClientError('conflict');
+        let mergedAgain;
+        try {
+          mergedAgain = mergePayloads(localValue, currentAfterUpload, uploadedPayload).payload;
+        } catch (e) {
+          throw SyncClientError('conflict');
+        }
+        mergedAgain = assertSyncedPayload(store.recordType, mergedAgain);
+        const rewritten = await uploadRecordWithConflictMerge({
+          recordId: recordId,
+          dekSlot: store.slot,
+          recordType: store.recordType,
+          schemaVersion: 1,
+          payload: mergedAgain,
+          localPayload: currentAfterUpload,
+          expectedRecordVersion: uploadedVersion,
+          persistBase: false
+        });
+        uploadedPayload = rewritten.payload !== undefined ? rewritten.payload : mergedAgain;
+        uploadedVersion = rewritten.recordVersion;
+        uploadedNonce = recordNonce(rewritten.record) || uploadedNonce;
+        expectedLocal = currentAfterUpload;
+      }
+      await commitLocalStore(store.key, expectedLocal, uploadedPayload);
+      versions[recordId] = uploadedVersion;
       bases[recordId] = uploadedPayload;
       delete tombstones[recordId];
-      nonces[recordId] = recordNonce(uploaded.record) || nonces[recordId];
+      nonces[recordId] = uploadedNonce;
       await clearForgetPendingRecord(recordId);
       forgetPending = await stateStore.loadForgetPending();
       await persistStoreProgress();

@@ -1526,6 +1526,25 @@
     let dekSlot = dekSlotFixed;
     let attempt = 0;
     let merged = false;
+    // When persistBase is false, the caller applies the local store then writes
+    // versions/bases/nonces together. Do not advance durable sync metadata here
+    // or an interrupted restore can leave versions ahead of bases/tombstones.
+    async function persistUploadMetadata(recordId, nextVersion, nextNonce, nextBase) {
+      if (opts.persistBase === false) return;
+      const saved = await loadVersions();
+      saved[recordId] = nextVersion;
+      await saveVersions(saved);
+      if (nextNonce != null) {
+        const nonces = await loadNonces();
+        nonces[recordId] = nextNonce;
+        await saveNonces(nonces);
+      }
+      if (nextBase !== undefined) {
+        const bases = await loadBases();
+        bases[recordId] = nextBase;
+        await saveBases(bases);
+      }
+    }
 
     while (attempt < MAX_CONFLICT_RETRIES) {
       attempt += 1;
@@ -1569,17 +1588,12 @@
               opts.recordType || decrypted.record_type,
               decrypted.payload
             );
-            const saved = await loadVersions();
-            saved[opts.recordId] = returned.record_version;
-            await saveVersions(saved);
-            const nonces = await loadNonces();
-            nonces[opts.recordId] = gotNonce;
-            await saveNonces(nonces);
-            if (opts.persistBase !== false) {
-              const bases = await loadBases();
-              bases[opts.recordId] = remotePayload;
-              await saveBases(bases);
-            }
+            await persistUploadMetadata(
+              opts.recordId,
+              returned.record_version,
+              gotNonce,
+              remotePayload
+            );
             return {
               ok: true,
               record: returned,
@@ -1589,17 +1603,12 @@
             };
           }
         }
-        const saved = await loadVersions();
-        saved[opts.recordId] = recordVersion;
-        await saveVersions(saved);
-        const nonces = await loadNonces();
-        nonces[opts.recordId] = recordNonce(encrypted);
-        await saveNonces(nonces);
-        if (opts.persistBase !== false) {
-          const bases = await loadBases();
-          bases[opts.recordId] = payload;
-          await saveBases(bases);
-        }
+        await persistUploadMetadata(
+          opts.recordId,
+          recordVersion,
+          recordNonce(encrypted),
+          payload
+        );
         return {
           ok: true,
           record: returned,
@@ -1626,12 +1635,7 @@
           const gotNonce =
             typeof remote.nonce === 'string' ? remote.nonce : bytesToBase64Url(remote.nonce);
           if (wantNonce === gotNonce) {
-            const saved = await loadVersions();
-            saved[opts.recordId] = recordVersion;
-            await saveVersions(saved);
-            const nonces = await loadNonces();
-            nonces[opts.recordId] = gotNonce;
-            await saveNonces(nonces);
+            await persistUploadMetadata(opts.recordId, recordVersion, gotNonce, payload);
             return {
               ok: true,
               record: remote,
@@ -1649,17 +1653,12 @@
             opts.recordType || decrypted.record_type,
             decrypted.payload
           );
-          const saved = await loadVersions();
-          saved[opts.recordId] = remote.record_version;
-          await saveVersions(saved);
-          const nonces = await loadNonces();
-          nonces[opts.recordId] = gotNonce;
-          await saveNonces(nonces);
-          if (opts.persistBase !== false) {
-            const bases = await loadBases();
-            bases[opts.recordId] = remotePayload;
-            await saveBases(bases);
-          }
+          await persistUploadMetadata(
+            opts.recordId,
+            remote.record_version,
+            gotNonce,
+            remotePayload
+          );
           return {
             ok: true,
             record: remote,
@@ -2316,10 +2315,41 @@
         bases[remoteRow.record_id] = remoteRow.payload;
         nonces[remoteRow.record_id] = remoteRow.nonce;
         delete tombstones[remoteRow.record_id];
+        await clearForgetPendingRecord(remoteRow.record_id);
+        forgetPending = await stateStore.loadForgetPending();
         await persistStoreProgress();
         continue;
       }
       const tombstoned = tombstones[remoteRow.record_id] != null;
+      // Finish an interrupted restore_deleted: the server row is already live,
+      // but this device deferred metadata until after local adoption. Do not
+      // steal a deliberate local recreate that still matches the tombstoned
+      // remote version (that path uploads local below).
+      if (bases[remoteRow.record_id] === undefined) {
+        const pendingRestore = forgetPendingHas(
+          forgetPending,
+          remoteRow.record_id,
+          accountId
+        );
+        const recreatedPastTomb =
+          tombstoned &&
+          remoteRecreatedAfterDelete(tombstones[remoteRow.record_id], remoteRow);
+        const matchingTomb =
+          tombstoned &&
+          remoteMatchesTombstone(tombstones[remoteRow.record_id], remoteRow);
+        if (recreatedPastTomb || (pendingRestore && !matchingTomb)) {
+          const restored = assertSyncedPayload(store.recordType, remoteRow.payload);
+          await commitLocalStore(store.key, localValue, restored);
+          versions[remoteRow.record_id] = remoteRow.record_version;
+          bases[remoteRow.record_id] = restored;
+          nonces[remoteRow.record_id] = remoteRow.nonce;
+          delete tombstones[remoteRow.record_id];
+          await clearForgetPendingRecord(remoteRow.record_id);
+          forgetPending = await stateStore.loadForgetPending();
+          await persistStoreProgress();
+          continue;
+        }
+      }
       let nextPayload;
       if (tombstoned && bases[remoteRow.record_id] === undefined) {
         if (!remoteMatchesTombstone(tombstones[remoteRow.record_id], remoteRow)) {

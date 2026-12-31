@@ -2103,6 +2103,44 @@ async function main() {
     const bases =
       chrome.storage.local._store.csi_sync_client_state.byAccount[reg.accountId].bases;
     assert(bases[recordId].note === 'winner', 'losing restore advances base to winner');
+
+    // Interrupted restore: server already live, local still has recreate intent
+    // and the losing payload, with no base yet. Next sync must adopt remote.
+    const chromeStuck = makeChromeMock();
+    const stuckState = structuredClone(
+      chrome.storage.local._store.csi_sync_client_state
+    );
+    // Simulate crash after PUT succeeded but before local adopt/persist.
+    if (stuckState.byAccount && stuckState.byAccount[reg.accountId]) {
+      delete stuckState.byAccount[reg.accountId].bases[recordId];
+      delete stuckState.byAccount[reg.accountId].versions[recordId];
+      delete stuckState.byAccount[reg.accountId].nonces[recordId];
+    }
+    stuckState.forgetPending = {
+      account_id: reg.accountId,
+      record_ids: [recordId]
+    };
+    const stuck = loadClient(chromeStuck, api.fetchFn);
+    stuck.client._testOnly.setEnabled(true);
+    stuck.vault._testOnly.setEnabled(true);
+    await stuck.client.login({
+      authSubject: reg.authSubject,
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: prepared.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    chromeStuck.storage.local._store.csi_sync_client_state = stuckState;
+    chromeStuck.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'interrupted-loser',
+      updatedAt: 3,
+      rev: 3
+    };
+    await stuck.client.syncNow();
+    assert(
+      chromeStuck.storage.local._store.csi_taste_profile.note === 'winner',
+      'interrupted restore resumes by adopting the live remote payload'
+    );
   }
 
   {

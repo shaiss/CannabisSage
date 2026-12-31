@@ -31,7 +31,7 @@ import {
 
 export const dynamic = 'force-dynamic';
 
-async function ipRateLimited(req: NextRequest, action: string): Response | null {
+async function ipRateLimited(req: NextRequest, action: string): Promise<Response | null> {
   const ip = clientIp(req);
   if (!(await allowRate(getCrudIpRateLimiter(), `${action}:ip:${ip}`))) {
     return noStoreJson(SyncAuthErrors.tooMany, 429);
@@ -39,7 +39,7 @@ async function ipRateLimited(req: NextRequest, action: string): Response | null 
   return null;
 }
 
-async function accountRateLimited(accountId: string, action: string): Response | null {
+async function accountRateLimited(accountId: string, action: string): Promise<Response | null> {
   if (!(await allowRate(getCrudSubjectRateLimiter(), `${action}:account:${accountId}`))) {
     return noStoreJson(SyncAuthErrors.tooMany, 429);
   }

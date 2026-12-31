@@ -36,6 +36,7 @@ function makeSql(runner) {
 
 export function createLocalSyncDb(connectionString) {
   const pool = new pg.Pool({ connectionString, max: 4 });
+  pool.on('error', function () {});
   const sql = makeSql(pool);
 
   return {

@@ -22,5 +22,10 @@ WHERE n.nspname = 'public'
 ORDER BY p.proname;
 
 -- 4. Confirm licenses remains unreachable to the sync role (read-only catalog).
-SELECT has_table_privilege('sync_app', 'licenses', 'SELECT') AS sync_app_can_select_licenses
+-- A missing licenses table counts as inaccessible, so a sync-only database
+-- does not fail this preflight.
+SELECT CASE
+  WHEN to_regclass('public.licenses') IS NULL THEN false
+  ELSE has_table_privilege('sync_app', to_regclass('public.licenses'), 'SELECT')
+END AS sync_app_can_select_licenses
 WHERE EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sync_app');

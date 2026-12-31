@@ -187,6 +187,7 @@ assert(
   /PRIMARY KEY \(auth_subject, account_id\)/.test(deletedSubjectsMigration) &&
     /sync_auth_prune_deleted_subjects/.test(deletedSubjectsMigration) &&
     /INTERVAL '90 days'/.test(deletedSubjectsMigration) &&
+    /LIMIT 1000/.test(deletedSubjectsMigration) &&
     /SET search_path = pg_catalog/.test(deletedSubjectsMigration) &&
     !/SET search_path = public/.test(deletedSubjectsMigration) &&
     /NOT APPLIED AUTOMATICALLY/.test(deletedSubjectsMigration),
@@ -373,6 +374,33 @@ assert(
 assert(
   !/(?:^|;)\s*END(?:\s+(?:WORK|TRANSACTION))?(?:\s+AND\s+(?:NO\s+)?CHAIN)?\s*;/i.test(dryBody),
   '003_sync.dry-run.sql must not END the transaction (END / END WORK / END TRANSACTION / AND CHAIN commit)'
+);
+
+const limitsDryRun = readWeb('db/migrations/005_sync_limits.dry-run.sql');
+assertAscii('005_sync_limits.dry-run.sql', limitsDryRun);
+assert(
+  /to_regclass\('public\.licenses'\)/.test(limitsDryRun) &&
+    /sync_app_can_select_licenses/.test(limitsDryRun),
+  '005 dry-run treats a missing licenses table as inaccessible'
+);
+
+const syncDbSource = readWeb('lib/sync-db.ts');
+const applySource = fs.readFileSync(
+  path.join(webRoot, 'scripts/apply-sync-schema-ci.mjs'),
+  'utf8'
+);
+const isolationSource = fs.readFileSync(
+  path.join(webRoot, 'scripts/smoke-sync-isolation.mjs'),
+  'utf8'
+);
+assert(
+  /params\.has\('host'\)/.test(syncDbSource) &&
+    /params\.has\('hostaddr'\)/.test(syncDbSource) &&
+    /searchParams\.has\('host'\)/.test(applySource) &&
+    /searchParams\.has\('hostaddr'\)/.test(applySource) &&
+    /searchParams\.has\('host'\)/.test(isolationSource) &&
+    /searchParams\.has\('hostaddr'\)/.test(isolationSource),
+  'loopback Postgres URLs reject a host or hostaddr query override'
 );
 
 console.log('smoke-sync-schema: OK');

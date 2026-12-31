@@ -26,7 +26,9 @@ function parseLoopback(value, label) {
   const host = (parsed.hostname || '').toLowerCase();
   const okHost = host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
   const okProto = parsed.protocol === 'postgres:' || parsed.protocol === 'postgresql:';
-  if (!okHost || !okProto) {
+  // pg lets a host or hostaddr query parameter replace the URL authority.
+  const overridden = parsed.searchParams.has('host') || parsed.searchParams.has('hostaddr');
+  if (!okHost || !okProto || overridden) {
     throw new Error(label + ' must be a loopback Postgres URL');
   }
   return parsed;

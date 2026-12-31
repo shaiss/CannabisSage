@@ -48,8 +48,16 @@ AS $$
 DECLARE
   v_deleted INTEGER;
 BEGIN
+  -- Bound each call so an idle backlog cannot stall delete or confirmation.
+  -- Later calls remove the rest. Lookup already ignores expired markers.
   DELETE FROM public.sync_deleted_auth_subjects
-  WHERE deleted_at < date_trunc('minute', now()) - INTERVAL '90 days';
+  WHERE (auth_subject, account_id) IN (
+    SELECT d.auth_subject, d.account_id
+    FROM public.sync_deleted_auth_subjects AS d
+    WHERE d.deleted_at < date_trunc('minute', now()) - INTERVAL '90 days'
+    ORDER BY d.deleted_at ASC
+    LIMIT 1000
+  );
   GET DIAGNOSTICS v_deleted = ROW_COUNT;
   RETURN v_deleted;
 END;

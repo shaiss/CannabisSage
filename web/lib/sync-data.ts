@@ -140,8 +140,12 @@ export type SyncDataStore = {
    * expected_record_version 0 is rejected while a tombstone exists.
    */
   listRecordTombstones(
-    accountId: string
-  ): Promise<Array<{ recordId: string; recordVersion: number }>>;
+    accountId: string,
+    opts?: { limit?: number; cursor?: string | null }
+  ): Promise<{
+    items: Array<{ recordId: string; recordVersion: number }>;
+    nextCursor: string | null;
+  }>;
   /**
    * Delete only when the current record_version matches expectedRecordVersion.
    * Returns not_found when the row is absent, conflict when the version differs.
@@ -667,12 +671,26 @@ function createDbSyncDataStore(): SyncDataStore {
               AND key_version = ${row.keyVersion}
               AND wrap_id <> ${row.wrapId}::uuid
           )
-          AND NOT EXISTS (
-            SELECT 1
-            FROM sync_key_wraps
-            WHERE account_id = ${accountId}::uuid
-              AND wrap_kind = ${row.wrapKind}
-              AND key_version > ${row.keyVersion}
+          AND (
+            NOT EXISTS (
+              SELECT 1
+              FROM sync_key_wraps
+              WHERE account_id = ${accountId}::uuid
+                AND wrap_kind = ${row.wrapKind}
+                AND key_version > ${row.keyVersion}
+            )
+            OR EXISTS (
+              SELECT 1
+              FROM sync_key_wraps
+              WHERE account_id = ${accountId}::uuid
+                AND wrap_id = ${row.wrapId}::uuid
+                AND wrap_kind = ${row.wrapKind}
+                AND key_version = ${row.keyVersion}
+                AND format_version = ${row.formatVersion}
+                AND nonce = ${row.nonce}
+                AND wrapped_umk = ${row.wrappedUmk}
+                AND kdf_params = ${JSON.stringify(row.kdfParams)}::jsonb
+            )
           )
           ON CONFLICT (account_id, wrap_id) DO UPDATE SET
             wrap_kind = EXCLUDED.wrap_kind,
@@ -826,18 +844,32 @@ function createDbSyncDataStore(): SyncDataStore {
             ${JSON.stringify(row.kdfParams)}::jsonb,
             ${row.nonce},
             ${row.wrappedDek}
-          WHERE NOT EXISTS (
-            SELECT 1
-            FROM sync_dek_wraps
-            WHERE account_id = ${accountId}::uuid
-              AND dek_slot = ${row.dekSlot}
-              AND (
-                umk_key_version > ${row.umkKeyVersion}
-                OR (
-                  umk_key_version = ${row.umkKeyVersion}
-                  AND dek_key_version > ${row.dekKeyVersion}
+          WHERE (
+            NOT EXISTS (
+              SELECT 1
+              FROM sync_dek_wraps
+              WHERE account_id = ${accountId}::uuid
+                AND dek_slot = ${row.dekSlot}
+                AND (
+                  umk_key_version > ${row.umkKeyVersion}
+                  OR (
+                    umk_key_version = ${row.umkKeyVersion}
+                    AND dek_key_version > ${row.dekKeyVersion}
+                  )
                 )
-              )
+            )
+            OR EXISTS (
+              SELECT 1
+              FROM sync_dek_wraps
+              WHERE account_id = ${accountId}::uuid
+                AND dek_slot = ${row.dekSlot}
+                AND umk_key_version = ${row.umkKeyVersion}
+                AND dek_key_version = ${row.dekKeyVersion}
+                AND format_version = ${row.formatVersion}
+                AND nonce = ${row.nonce}
+                AND wrapped_dek = ${row.wrappedDek}
+                AND kdf_params = ${JSON.stringify(row.kdfParams)}::jsonb
+            )
           )
           ON CONFLICT (account_id, dek_slot, umk_key_version, dek_key_version)
           DO UPDATE SET
@@ -1000,7 +1032,27 @@ function createDbSyncDataStore(): SyncDataStore {
           `
         ]);
         const restoredRows = restored[3] as Array<Record<string, unknown>>;
-        const restoredRow = restoredRows?.[0];
+        let restoredRow = restoredRows?.[0];
+        if (!restoredRow) {
+          // A lost success leaves the live row in place and the tombstone gone.
+          // Replay the same restore body as success when that row still matches.
+          const replay = await tenantTransaction(accountId, (sql) => [
+            sql`
+              SELECT account_id, record_id, dek_slot, key_version, record_version,
+                     format_version, nonce, ciphertext, server_written_at
+              FROM sync_records
+              WHERE account_id = ${accountId}::uuid
+                AND record_id = ${input.recordId}::uuid
+                AND record_version = ${input.recordVersion}
+                AND format_version = ${input.formatVersion}
+                AND dek_slot = ${input.dekSlot}
+                AND key_version = ${input.keyVersion}
+                AND nonce = ${input.nonce}
+                AND ciphertext = ${input.ciphertext}
+            `
+          ]);
+          restoredRow = (replay[0] as Array<Record<string, unknown>>)?.[0];
+        }
         if (!restoredRow) return { ok: false as const, conflict: true as const };
         return {
           ok: true as const,
@@ -1232,20 +1284,41 @@ function createDbSyncDataStore(): SyncDataStore {
       return { ok: false as const, conflict: true as const };
     },
 
-    async listRecordTombstones(accountId) {
+    async listRecordTombstones(accountId, opts) {
+      const limit = Math.min(
+        Math.max(opts?.limit ?? DEFAULT_LIST_LIMIT, 1),
+        MAX_RECORD_LIST_LIMIT
+      );
+      const cursor = opts?.cursor || null;
+      if (cursor && !isCanonicalUuid(cursor)) {
+        return { items: [], nextCursor: null };
+      }
       const results = await tenantTransaction(accountId, (sql) => [
-        sql`
-          SELECT record_id, record_version
-          FROM sync_record_tombstones
-          WHERE account_id = ${accountId}::uuid
-          ORDER BY record_id ASC
-        `
+        cursor
+          ? sql`
+              SELECT record_id, record_version
+              FROM sync_record_tombstones
+              WHERE account_id = ${accountId}::uuid
+                AND record_id > ${cursor}::uuid
+              ORDER BY record_id ASC
+              LIMIT ${limit + 1}
+            `
+          : sql`
+              SELECT record_id, record_version
+              FROM sync_record_tombstones
+              WHERE account_id = ${accountId}::uuid
+              ORDER BY record_id ASC
+              LIMIT ${limit + 1}
+            `
       ]);
       const rows = (results[0] as Array<Record<string, unknown>>) || [];
-      return rows.map((row) => ({
+      const page = rows.slice(0, limit).map((row) => ({
         recordId: String(row.record_id),
         recordVersion: Number(row.record_version)
       }));
+      const nextCursor =
+        rows.length > limit ? page[page.length - 1]?.recordId ?? null : null;
+      return { items: page, nextCursor };
     },
 
     async hardDeleteAccount(accountId) {

@@ -352,11 +352,12 @@ function makeMemoryDataStore() {
       const items = [...(records.get(accountId)?.values() || [])];
       return paginateSorted(items, 'recordId', opts);
     },
-    async listRecordTombstones(accountId) {
-      return [...(tombstones.get(accountId)?.values() || [])].map((row) => ({
-        recordId: row.recordId,
-        recordVersion: row.recordVersion
-      }));
+    async listRecordTombstones(accountId, opts) {
+      const items = [...(tombstones.get(accountId)?.values() || [])];
+      return paginateSorted(items, 'recordId', {
+        limit: Math.min(Math.max(opts?.limit ?? 50, 1), 32),
+        cursor: opts?.cursor || null
+      });
     },
     async putRecord(accountId, input) {
       accounts.add(accountId);
@@ -372,6 +373,17 @@ function makeMemoryDataStore() {
       const existing = m.get(input.recordId);
       const marked = tombstones.get(accountId)?.get(input.recordId);
       if (input.restoreDeleted) {
+        if (
+          existing &&
+          existing.recordVersion === input.recordVersion &&
+          existing.formatVersion === input.formatVersion &&
+          existing.dekSlot === input.dekSlot &&
+          existing.keyVersion === input.keyVersion &&
+          Buffer.compare(existing.nonce, input.nonce) === 0 &&
+          Buffer.compare(existing.ciphertext, input.ciphertext) === 0
+        ) {
+          return { ok: true, row: { ...existing } };
+        }
         if (
           existing ||
           !marked ||
@@ -986,6 +998,7 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
   eq(afterDelete.body.tombstones.length, 1, 'delete lists a tombstone');
   eq(afterDelete.body.tombstones[0].record_id, recordId, 'tombstone record id');
   eq(afterDelete.body.tombstones[0].record_version, 2, 'tombstone keeps deleted version');
+  eq(afterDelete.body.tombstone_next_cursor, null, 'single tombstone page has null cursor');
 
   const resurrect = await routes.records.PUT(
     bearerReq(token, {
@@ -1001,8 +1014,28 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
   );
   eq(resurrect.status, 409, 'fresh create cannot resurrect a deleted record');
 
+  const restoreBody = {
+    record_id: recordId,
+    dek_slot: 0,
+    key_version: 1,
+    format_version: 1,
+    record_version: 3,
+    expected_record_version: 2,
+    restore_deleted: true,
+    nonce: b64url(opaqueNonce()),
+    ciphertext: b64url(opaqueCiphertext())
+  };
+  const restored = await routes.records.PUT(bearerReq(token, restoreBody));
+  eq(restored.status, 200, 'explicit restore recreates a deleted record');
+  const restoreRetry = await routes.records.PUT(bearerReq(token, restoreBody));
+  eq(restoreRetry.status, 200, 'identical restore retry stays successful');
+
+  const delRestored = await routes.records.DELETE(
+    bearerReq(token, { record_id: recordId, expected_record_version: 3 })
+  );
+  eq(delRestored.status, 200, 'delete restored record 200');
   const gone = await routes.records.DELETE(
-    bearerReq(token, { record_id: recordId, expected_record_version: 2 })
+    bearerReq(token, { record_id: recordId, expected_record_version: 3 })
   );
   eq(gone.status, 404, 'delete missing record -> 404');
 
@@ -1092,8 +1125,16 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
   );
   // Deleted subjects are retained so a lost success can be confirmed with
   // subject+proof without probing bare account_id existence.
-  eq(repeatDelete.status, 404, 'repeat delete after cascade confirms not_found');
-  eq(repeatDelete.body, { error: 'not_found' }, 'repeat delete body is not_found');
+  eq(repeatDelete.status, 200, 'repeat delete after cascade confirms the wipe');
+  eq(repeatDelete.body, { ok: true }, 'repeat delete body confirms the wipe');
+
+  const missingAccountConfirm = await routes.account.DELETE(
+    bearerReq(token, {
+      auth_subject: seeded.subject,
+      auth_proof: b64url(seeded.proof)
+    })
+  );
+  eq(missingAccountConfirm.status, 400, 'delete confirmation without account_id -> 400');
 
   const wrongDeletedProof = await routes.account.DELETE(
     bearerReq(token, {
@@ -1185,7 +1226,7 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
       auth_proof: b64url(first.proof)
     })
   );
-  eq(reused.status, 404, 'lost delete can still be confirmed after the subject is reused');
+  eq(reused.status, 200, 'lost delete can still be confirmed after the subject is reused');
   ok(dataStore.accounts.has(replacementId), 'confirming the earlier wipe leaves the replacement account');
   const second = await seedSession(authStore, routes.syncAuth);
   // Keep the replacement subject and proof from the first account.
@@ -1212,7 +1253,7 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
       auth_proof: b64url(first.proof)
     })
   );
-  eq(confirmFirst.status, 404, 'deleting the replacement does not erase the earlier marker');
+  eq(confirmFirst.status, 200, 'deleting the replacement does not erase the earlier marker');
 });
 
 await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
@@ -1401,6 +1442,38 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
   );
   eq(capped.body.records.length, 5, 'limit capped; all fit in one page');
   eq(capped.body.next_cursor, null, 'capped full page next_cursor null');
+
+  for (const id of ids) {
+    const del = await routes.records.DELETE(
+      bearerReq(token, { record_id: id, expected_record_version: 1 })
+    );
+    eq(del.status, 200, `pagination seed delete ${id}`);
+  }
+  const tombPage1 = await routes.records.GET(
+    bearerReq(token, undefined, { query: { limit: '2' } })
+  );
+  eq(tombPage1.body.tombstones.length, 2, 'tombstone page1 size 2');
+  ok(tombPage1.body.tombstone_next_cursor, 'tombstone page1 has next cursor');
+  eq(tombPage1.body.tombstones[0].record_id, ids[0], 'tombstone page1 starts at lowest id');
+  const tombPage2 = await routes.records.GET(
+    bearerReq(token, undefined, {
+      query: { limit: '2', tombstone_cursor: tombPage1.body.tombstone_next_cursor }
+    })
+  );
+  eq(tombPage2.body.tombstones.length, 2, 'tombstone page2 size 2');
+  ok(tombPage2.body.tombstone_next_cursor, 'tombstone page2 has next cursor');
+  eq(tombPage2.body.tombstones[0].record_id, ids[2], 'tombstone page2 continues after cursor');
+  const tombPage3 = await routes.records.GET(
+    bearerReq(token, undefined, {
+      query: { limit: '2', tombstone_cursor: tombPage2.body.tombstone_next_cursor }
+    })
+  );
+  eq(tombPage3.body.tombstones.length, 1, 'tombstone page3 final size 1');
+  eq(tombPage3.body.tombstone_next_cursor, null, 'tombstone page3 next cursor null');
+  const badTombstoneCursor = await routes.records.GET(
+    bearerReq(token, undefined, { query: { tombstone_cursor: 'not-a-cursor' } })
+  );
+  eq(badTombstoneCursor.status, 400, 'malformed tombstone cursor -> 400');
 
   const bigIds = [];
   for (let i = 0; i < 34; i++) {

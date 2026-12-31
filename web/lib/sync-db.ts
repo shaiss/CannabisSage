@@ -57,11 +57,21 @@ function isNeonHttpUrl(url: string): boolean {
   }
 }
 
+function connectionHostOverridden(url: string): boolean {
+  try {
+    const params = new URL(url).searchParams;
+    // pg lets a host or hostaddr query parameter replace the URL authority.
+    return params.has('host') || params.has('hostaddr');
+  } catch {
+    return false;
+  }
+}
+
 function isLoopbackPostgresUrl(url: string): boolean {
   try {
     const u = new URL(url);
     if (u.protocol !== 'postgres:' && u.protocol !== 'postgresql:') return false;
-    if (isNeonHttpUrl(url)) return false;
+    if (isNeonHttpUrl(url) || connectionHostOverridden(url)) return false;
     const host = (u.hostname || '').toLowerCase();
     return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
   } catch {
@@ -115,6 +125,9 @@ function makePgSql(runner: QueryRunner): SyncSql {
 
 function createPgSyncDb(connectionString: string): SyncDbClient {
   const pool = new pg.Pool({ connectionString, max: 8 });
+  // Idle disconnects emit pool errors outside a request. Swallow them so the
+  // process stays up and the next checkout can reconnect.
+  pool.on('error', () => {});
   const sql = makePgSql(pool);
   return {
     sql,
@@ -168,7 +181,9 @@ export function getSyncDb(): SyncDbClient {
     throw new Error('SYNC_DATABASE_URL is required for sync auth');
   }
   if (!cached) {
-    if (isLoopbackPostgresUrl(url)) {
+    if (connectionHostOverridden(url)) {
+      throw new Error('SYNC_DATABASE_URL host is not supported');
+    } else if (isLoopbackPostgresUrl(url)) {
       cached = createPgSyncDb(url);
     } else if (isPostgresUrl(url) && !isNeonHttpUrl(url)) {
       throw new Error('SYNC_DATABASE_URL host is not supported');

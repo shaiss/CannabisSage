@@ -73,7 +73,12 @@ export async function GET(req: NextRequest) {
       'uuid',
       req.nextUrl.searchParams.get('cursor')
     );
-    if (!parsedCursor.ok) {
+    const parsedTombstoneCursor = decodeOpaqueCursor(
+      auth.session.accountId,
+      'uuid',
+      req.nextUrl.searchParams.get('tombstone_cursor')
+    );
+    if (!parsedCursor.ok || !parsedTombstoneCursor.ok) {
       return noStoreJson(SyncAuthErrors.badRequest, 400);
     }
 
@@ -86,16 +91,26 @@ export async function GET(req: NextRequest) {
       page.items.map(encodeRecord),
       page.nextCursor
     );
-    const tombstones = parsedCursor.cursor
-      ? []
-      : await store.listRecordTombstones(auth.session.accountId);
+    const tombstonePage = await store.listRecordTombstones(auth.session.accountId, {
+      limit,
+      cursor: parsedTombstoneCursor.cursor
+    });
+    const fittedTombstones = fitRecordPageBytes(
+      tombstonePage.items.map((row) => ({
+        record_id: row.recordId,
+        record_version: row.recordVersion
+      })),
+      tombstonePage.nextCursor
+    );
     return noStoreJson({
       records: fitted.records,
       next_cursor: encodeOpaqueCursor(auth.session.accountId, 'uuid', fitted.next_cursor),
-      tombstones: tombstones.map((row) => ({
-        record_id: row.recordId,
-        record_version: row.recordVersion
-      }))
+      tombstones: fittedTombstones.records,
+      tombstone_next_cursor: encodeOpaqueCursor(
+        auth.session.accountId,
+        'uuid',
+        fittedTombstones.next_cursor
+      )
     });
   } catch {
     return noStoreJson(SyncAuthErrors.server, 500);

@@ -402,8 +402,9 @@ export function createDbFixedWindowLimiter(opts: {
         const allowed = Boolean(rows?.[0]?.allowed);
         lastSize = allowed ? lastSize + 1 : lastSize;
         return allowed;
-      } catch {
-        return false;
+      } catch (err) {
+        // Fail closed, but do not disguise a database failure as a used-up budget.
+        throw err;
       }
     },
     reset(): void {
@@ -526,6 +527,16 @@ async function tenantTransaction(
     ...build(sql)
   ]);
   return results.slice(1);
+}
+
+function isMissingRotateHelper(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { code?: string; message?: string };
+  if (e.code === '42883') return true;
+  return (
+    typeof e.message === 'string' &&
+    /function .*sync_auth_rotate_verifier.* does not exist/i.test(e.message)
+  );
 }
 
 export function isUniqueViolation(err: unknown): boolean {
@@ -794,8 +805,10 @@ function createDbAuthStore(): AuthStore {
           ) AS ok
         `) as Array<{ ok: boolean }>;
         if (typeof rows?.[0]?.ok === 'boolean') return Boolean(rows[0].ok);
-      } catch {
-        // Fall back when 005 is not applied yet (local/unit without the helper).
+      } catch (err) {
+        // Fall back only when 005 is not applied. Any other failure, including a
+        // lost response after the helper committed, must not run the legacy update.
+        if (!isMissingRotateHelper(err)) throw err;
       }
       const results = await tenantTransaction(input.accountId, (sql) => [
         sql`SELECT pg_advisory_xact_lock(hashtextextended(${input.accountId}, 0))`,

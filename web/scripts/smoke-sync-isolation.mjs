@@ -29,6 +29,10 @@ function isLoopbackPostgresUrl(value) {
   try {
     const parsed = new URL(value);
     const host = (parsed.hostname || '').toLowerCase();
+    // pg lets a host or hostaddr query parameter replace the URL authority.
+    if (parsed.searchParams.has('host') || parsed.searchParams.has('hostaddr')) {
+      return false;
+    }
     return (
       (parsed.protocol === 'postgres:' || parsed.protocol === 'postgresql:') &&
       (host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]')
@@ -149,11 +153,11 @@ async function main() {
   assert(deletedA.ok, 'account A deletes its record');
   const tombstonesA = await store.listRecordTombstones(registeredA.accountId);
   assert(
-    tombstonesA.length === 1 && tombstonesA[0].recordId === recordId,
+    tombstonesA.items.length === 1 && tombstonesA.items[0].recordId === recordId,
     'delete writes a tombstone for account A'
   );
   const tombstonesB = await store.listRecordTombstones(registeredB.accountId);
-  assert(tombstonesB.length === 0, 'account B does not see account A tombstones');
+  assert(tombstonesB.items.length === 0, 'account B does not see account A tombstones');
   const resurrect = await store.putRecord(registeredA.accountId, {
     recordId,
     dekSlot: 0,
@@ -168,6 +172,8 @@ async function main() {
     resurrect.ok === false && resurrect.conflict === true,
     'fresh create cannot resurrect a tombstoned record'
   );
+  const restoreNonce = randomBytes(12);
+  const restoreCiphertext = randomBytes(1040);
   const restored = await store.putRecord(registeredA.accountId, {
     recordId,
     dekSlot: 0,
@@ -176,12 +182,24 @@ async function main() {
     recordVersion: 2,
     expectedRecordVersion: 1,
     restoreDeleted: true,
-    nonce: randomBytes(12),
-    ciphertext: randomBytes(1040)
+    nonce: restoreNonce,
+    ciphertext: restoreCiphertext
   });
   assert(restored.ok, 'explicit restore recreates a tombstoned record');
+  const restoreRetry = await store.putRecord(registeredA.accountId, {
+    recordId,
+    dekSlot: 0,
+    keyVersion: 1,
+    formatVersion: 1,
+    recordVersion: 2,
+    expectedRecordVersion: 1,
+    restoreDeleted: true,
+    nonce: restoreNonce,
+    ciphertext: restoreCiphertext
+  });
+  assert(restoreRetry.ok, 'identical restore retry stays successful');
   const tombstonesAfter = await store.listRecordTombstones(registeredA.accountId);
-  assert(tombstonesAfter.length === 0, 'restore clears the tombstone');
+  assert(tombstonesAfter.items.length === 0, 'restore clears the tombstone');
 
   const cursor = syncData.encodeOpaqueCursor(registeredA.accountId, 'uuid', wrapId);
   const decodedB = syncData.decodeOpaqueCursor(registeredB.accountId, 'uuid', cursor);
@@ -204,6 +222,38 @@ async function main() {
     wrappedUmk: randomBytes(48)
   });
   assert(low.ok === false && low.conflict === true, 'second passphrase wrap at same generation conflicts');
+
+  const olderWrap = {
+    wrapId: randomUUID(),
+    wrapKind: 'recovery',
+    keyVersion: 1,
+    formatVersion: 1,
+    kdfParams: {
+      alg: 'PBKDF2-SHA-256',
+      iterations: 600000,
+      salt: b64url(randomBytes(16))
+    },
+    nonce: randomBytes(12),
+    wrappedUmk: randomBytes(48)
+  };
+  const olderPut = await store.putKeyWrap(registeredA.accountId, olderWrap);
+  assert(olderPut.ok, 'older recovery wrap stores');
+  const newerPut = await store.putKeyWrap(registeredA.accountId, {
+    wrapId: randomUUID(),
+    wrapKind: 'recovery',
+    keyVersion: 2,
+    formatVersion: 1,
+    kdfParams: {
+      alg: 'PBKDF2-SHA-256',
+      iterations: 600000,
+      salt: b64url(randomBytes(16))
+    },
+    nonce: randomBytes(12),
+    wrappedUmk: randomBytes(48)
+  });
+  assert(newerPut.ok, 'newer recovery wrap stores');
+  const olderRetry = await store.putKeyWrap(registeredA.accountId, olderWrap);
+  assert(olderRetry.ok, 'identical retry of an older wrap stays successful');
 
   console.log('smoke-sync-isolation: OK');
 }

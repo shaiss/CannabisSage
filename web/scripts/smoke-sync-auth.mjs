@@ -679,6 +679,20 @@ await withEnv(
           cancelled = true;
         }
       });
+      let delivered = 0;
+      const sourceReader = stream.getReader.bind(stream);
+      stream.getReader = () => {
+        const reader = sourceReader();
+        return {
+          read: async () => {
+            const result = await reader.read();
+            if (result.value) delivered += result.value.byteLength;
+            return result;
+          },
+          cancel: (reason) => reader.cancel(reason),
+          releaseLock: () => reader.releaseLock()
+        };
+      };
       const req = makeRequest({
         headers: { 'content-type': 'application/json' }
       });
@@ -688,12 +702,14 @@ await withEnv(
         return payload;
       };
       const res = await register.POST(req);
-      // Node may drain the source after cancel(); the contract under test is the
-      // 413 response without falling back to text().
+      // Count bytes handed to the parser. Source prefetch after cancel does not
+      // count, so a full drain cannot hide behind the cancellation flag.
       eq(res.status, 413, 'streamed oversized body without Content-Length -> 413');
       eq(textCalls, 0, 'oversized stream does not fall back to full text()');
       ok(cancelled, 'oversized stream cancels the reader before the body is fully consumed');
-      ok(offset < bytes.length || cancelled, 'oversized stream does not require a full drain');
+      ok(delivered > 4096, 'oversized stream reads past the body limit');
+      ok(delivered < bytes.length, 'parser does not consume the full oversized body');
+      ok(pulls > 0, 'oversized stream pulls from the source');
     }
 
     // --- auth_proof length enforcement ---

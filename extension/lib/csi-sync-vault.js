@@ -1946,12 +1946,17 @@
     }
     if (opts && opts.keepRecoveryDisplay) return;
     const displays = root.querySelectorAll
-      ? root.querySelectorAll('#csi-vault-recovery-display')
+      ? root.querySelectorAll('#csi-vault-recovery-display, #csi-sync-generated-recovery')
       : [];
     for (let i = 0; i < displays.length; i++) {
       displays[i].textContent = '';
+      if (displays[i].id === 'csi-sync-generated-recovery') displays[i].hidden = true;
     }
     if (root.id === 'csi-vault-recovery-display') root.textContent = '';
+    if (root.id === 'csi-sync-generated-recovery') {
+      root.textContent = '';
+      root.hidden = true;
+    }
   }
 
   /**

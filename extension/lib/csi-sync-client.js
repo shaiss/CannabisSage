@@ -28,6 +28,9 @@
   const ROTATION_CLEANUP_KEY = 'csi_sync_client_rotation_cleanup';
   const ROTATION_ROLLBACK_KEY = 'csi_sync_client_rotation_rollback';
   const DELETE_PENDING_KEY = 'csi_sync_delete_pending';
+  const DELETE_ATTEMPT_KEY = 'csi_sync_delete_attempt';
+  const CONFLICT_KEY = 'csi_sync_conflict';
+  const FORGET_PENDING_KEY = 'csi_sync_forget_pending';
   const LOGOUT_TIMEOUT_MS = 4000;
   const DEFAULT_REQUEST_TIMEOUT_MS = 20000;
   const DEFAULT_PAGE_LIMIT = 50;
@@ -906,6 +909,15 @@
     opts = opts || {};
     const recoveryKey = opts.recoveryKey;
     if (!recoveryKey) throw SyncClientError('recovery_required');
+    const pendingBeforeRegister = await loadDeletePending();
+    if (pendingBeforeRegister && (await pendingDeleteApplies(pendingBeforeRegister))) {
+      await finishConfirmedLocalPurge(
+        'Local sync copy cleared. Server backups and point-in-time recovery history are not claimed erased.',
+        pendingBeforeRegister.account_id
+      );
+    } else if (pendingBeforeRegister) {
+      await clearDeletePending();
+    }
     const existing = (await loadMeta()) || {};
     const authSubject =
       typeof opts.authSubject === 'string' && opts.authSubject.length === 32
@@ -1007,6 +1019,15 @@
     const bootstrapping = !vaultSnap || vaultSnap.configured !== true;
     if (!bootstrapping) await requireVaultUnlocked();
     const startedGen = await vaultLockGeneration();
+    const pendingBeforeLogin = await loadDeletePending();
+    if (pendingBeforeLogin && (await pendingDeleteApplies(pendingBeforeLogin))) {
+      await finishConfirmedLocalPurge(
+        'Local sync copy cleared. Server backups and point-in-time recovery history are not claimed erased.',
+        pendingBeforeLogin.account_id
+      );
+    } else if (pendingBeforeLogin) {
+      await clearDeletePending();
+    }
     const meta = (await loadMeta()) || {};
     if (!opts.recoveryKey) throw SyncClientError('recovery_required');
     let authSubject =
@@ -1102,7 +1123,56 @@
     };
   }
 
+  function wrapSignature(wraps) {
+    const rows = Array.isArray(wraps) ? wraps : [];
+    return rows
+      .map(function (wrap) {
+        return String((wrap && (wrap.wrap_id || wrap.dek_slot)) || '') + ':' + String((wrap && wrap.key_version) || (wrap && wrap.dek_key_version) || '');
+      })
+      .sort()
+      .join('|');
+  }
+
+  async function recoverCommittedRotation() {
+    if (vault.hasPendingRotation && (await vault.hasPendingRotation())) return;
+    const journal = await loadRotationRollback();
+    if (!journal || typeof journal !== 'object') return;
+    let stored = null;
+    try {
+      stored = vault.getStoredWraps ? await vault.getStoredWraps() : null;
+    } catch (e) {
+      stored = null;
+    }
+    const current = wrapSignature(stored && stored.umkWraps);
+    const previous = wrapSignature(journal.previousUmkWraps);
+    if (current && previous && current === previous) {
+      await clearRotationRollback();
+      return;
+    }
+    let session = null;
+    try {
+      session = await requireBearer();
+    } catch (e) {
+      session = null;
+    }
+    if (session) {
+      try {
+        await resumeRotationCleanup(session);
+      } catch (e) {
+        // Cleanup can retry on the next unlocked sync.
+      }
+    }
+    try {
+      const bases = await loadBases();
+      await saveBases(bases);
+    } catch (e) {
+      // Bases sealed before the commit may need the next sync to rebuild.
+    }
+    await clearRotationRollback();
+  }
+
   async function rotationUnresolved() {
+    await recoverCommittedRotation();
     if (vault.hasPendingRotation && (await vault.hasPendingRotation())) return true;
     const rollback = await loadRotationRollback();
     return !!(rollback && typeof rollback === 'object');
@@ -1115,8 +1185,11 @@
     if (await rotationUnresolved()) throw SyncClientError('rotation_pending');
     // Sign-out drops the session and the local sync copy (meta/bases/versions).
     // Working data (taste profile, compare, saved items) is left untouched.
+    const pendingDelete = await loadDeletePending();
     await clearSessionBearer();
     await purgeLocalSyncCopy();
+    if (pendingDelete) await clearDeletePending();
+    await clearDeleteAttempt();
     return { ok: true };
   }
 
@@ -1616,6 +1689,7 @@
     opts = opts || {};
     await requireVaultUnlocked();
     const session = await requireBearer();
+    await recoverCommittedRotation();
     await resumeRotationCleanup(session);
     const meta = await loadMeta();
     if (!meta || !meta.auth_subject) throw SyncClientError('not_configured');
@@ -1852,10 +1926,10 @@
     for (let i = 0; i < remoteKeysBefore.length; i++) {
       const remote = remoteKeysBefore[i];
       if (remote.key_version > localUmkVersion) {
-        throw SyncClientError('conflict');
+        throw SyncClientError('wrap_conflict');
       }
       if (remote.key_version === localUmkVersion && !localWrapIds[remote.wrap_id]) {
-        throw SyncClientError('conflict');
+        throw SyncClientError('wrap_conflict');
       }
     }
     await uploadKeyWraps(stored.umkWraps);
@@ -2336,15 +2410,61 @@
     else await writeLocalStore(key, nextValue);
   }
 
-  async function forgetRecordType(recordType) {
-    const meta = await loadMeta();
-    if (!meta || !meta.record_ids || !meta.record_ids[recordType]) return { ok: true };
-    const recordId = meta.record_ids[recordType];
+  async function loadForgetPending() {
+    const local = storageArea('local');
+    if (!local) return null;
+    const got = await storageGet(local, [FORGET_PENDING_KEY]);
+    const row = got[FORGET_PENDING_KEY];
+    if (!row || typeof row !== 'object' || !row.account_id) return null;
+    const recordIds = Array.isArray(row.record_ids) ? row.record_ids.filter(Boolean) : [];
+    if (!recordIds.length) return null;
+    return { account_id: row.account_id, record_ids: recordIds };
+  }
+
+  async function saveForgetPending(accountId, recordId) {
+    const local = storageArea('local');
+    if (!local || !accountId || !recordId) throw SyncClientError();
+    const current = await loadForgetPending();
+    const recordIds =
+      current && current.account_id === accountId ? current.record_ids.slice() : [];
+    if (recordIds.indexOf(recordId) === -1) recordIds.push(recordId);
+    await storageSet(local, {
+      [FORGET_PENDING_KEY]: { account_id: accountId, record_ids: recordIds }
+    });
+  }
+
+  async function clearForgetPending() {
+    const local = storageArea('local');
+    if (!local) return;
+    await storageRemove(local, [FORGET_PENDING_KEY]);
+  }
+
+  async function dropBaseRecord(recordId) {
     const bases = await loadBases();
     if (Object.prototype.hasOwnProperty.call(bases, recordId)) {
       delete bases[recordId];
       await saveBases(bases);
     }
+  }
+
+  async function applyForgetPending() {
+    const pending = await loadForgetPending();
+    if (!pending) return;
+    const meta = await loadMeta();
+    if (!meta || meta.account_id !== pending.account_id) {
+      await clearForgetPending();
+      return;
+    }
+    for (let i = 0; i < pending.record_ids.length; i++) {
+      await dropBaseRecord(pending.record_ids[i]);
+    }
+    await clearForgetPending();
+  }
+
+  async function forgetRecordType(recordType) {
+    const meta = await loadMeta();
+    if (!meta || !meta.record_ids || !meta.record_ids[recordType]) return { ok: true };
+    const recordId = meta.record_ids[recordType];
     const versions = await loadVersions();
     const nonces = await loadNonces();
     const tombstones = await loadTombstones();
@@ -2353,6 +2473,15 @@
       nonce: nonces[recordId] || null
     };
     await saveTombstones(tombstones);
+    try {
+      await applyForgetPending();
+      await dropBaseRecord(recordId);
+    } catch (e) {
+      if (e && e.message === 'locked') {
+        await saveForgetPending(meta.account_id, recordId);
+      }
+      throw e;
+    }
     return { ok: true };
   }
 
@@ -2379,6 +2508,8 @@
     const startedGen = await vaultLockGeneration();
     await syncLocalWraps();
     await assertStillUnlocked(startedGen);
+    await applyForgetPending();
+    await recoverCommittedRotation();
     await resumeRotationCleanup(await requireBearer());
     const meta = (await loadMeta()) || {};
     const accountId = meta.account_id;
@@ -2657,6 +2788,12 @@
       errors.push('rollback');
     }
     try {
+      const local = storageArea('local');
+      if (local) await storageRemove(local, [CONFLICT_KEY, DELETE_ATTEMPT_KEY, FORGET_PENDING_KEY]);
+    } catch (e) {
+      errors.push('sync_markers');
+    }
+    try {
       if (vault.rollbackRecoveryRotation) {
         await vault.rollbackRecoveryRotation({});
       }
@@ -2673,15 +2810,22 @@
 
   async function loadDeletePending() {
     const local = storageArea('local');
-    if (!local) return false;
+    if (!local) return null;
     const got = await storageGet(local, [DELETE_PENDING_KEY]);
-    return got[DELETE_PENDING_KEY] === true;
+    const row = got[DELETE_PENDING_KEY];
+    if (row === true) return { account_id: null };
+    if (row && typeof row === 'object') {
+      return { account_id: row.account_id || null };
+    }
+    return null;
   }
 
-  async function saveDeletePending() {
+  async function saveDeletePending(accountId) {
     const local = storageArea('local');
     if (!local) throw SyncClientError();
-    await storageSet(local, { [DELETE_PENDING_KEY]: true });
+    await storageSet(local, {
+      [DELETE_PENDING_KEY]: { account_id: accountId || null }
+    });
   }
 
   async function clearDeletePending() {
@@ -2690,11 +2834,60 @@
     await storageRemove(local, [DELETE_PENDING_KEY]);
   }
 
-  async function finishConfirmedLocalPurge(note) {
-    await saveDeletePending();
+  async function finishConfirmedLocalPurge(note, accountId) {
+    await saveDeletePending(accountId);
     await purgeLocalSyncCopy();
     await clearDeletePending();
+    await clearDeleteAttempt();
     return { ok: true, note: note };
+  }
+
+  async function pendingDeleteApplies(pending) {
+    if (!pending) return false;
+    const meta = await loadMeta();
+    const current = meta && meta.account_id ? meta.account_id : null;
+    if (!current || !pending.account_id) return !current;
+    return current === pending.account_id;
+  }
+
+  async function loadDeleteAttempt() {
+    const local = storageArea('local');
+    if (!local) return null;
+    const got = await storageGet(local, [DELETE_ATTEMPT_KEY]);
+    const row = got[DELETE_ATTEMPT_KEY];
+    if (!row || typeof row !== 'object') return null;
+    return { account_id: row.account_id || null, auth_subject: row.auth_subject || null };
+  }
+
+  async function saveDeleteAttempt(accountId, authSubject) {
+    const local = storageArea('local');
+    if (!local) throw SyncClientError();
+    await storageSet(local, {
+      [DELETE_ATTEMPT_KEY]: {
+        account_id: accountId || null,
+        auth_subject: authSubject || null
+      }
+    });
+  }
+
+  async function clearDeleteAttempt() {
+    const local = storageArea('local');
+    if (!local) return;
+    await storageRemove(local, [DELETE_ATTEMPT_KEY]);
+  }
+
+  async function confirmDeletedAccount(authSubject, authProof, storedSubject) {
+    if (!authSubject || !authProof || !storedSubject || authSubject !== storedSubject) {
+      return false;
+    }
+    const probe = await apiRequest('DELETE', '/api/sync/account', {
+      body: {
+        auth_subject: authSubject,
+        auth_proof: authProof
+      },
+      clearBearerOn401: false
+    });
+    return !!(probe && probe.status === 404);
   }
 
   /**
@@ -2709,10 +2902,15 @@
     assertEnabled();
     opts = opts || {};
     if (!opts.recoveryKey) throw SyncClientError('recovery_required');
-    if (await loadDeletePending()) {
-      return finishConfirmedLocalPurge(
-        'Local sync copy cleared. Server backups and point-in-time recovery history are not claimed erased.'
-      );
+    const pendingDelete = await loadDeletePending();
+    if (pendingDelete) {
+      if (await pendingDeleteApplies(pendingDelete)) {
+        return finishConfirmedLocalPurge(
+          'Local sync copy cleared. Server backups and point-in-time recovery history are not claimed erased.',
+          pendingDelete.account_id
+        );
+      }
+      await clearDeletePending();
     }
     if (await rotationUnresolved()) throw SyncClientError('rotation_pending');
 
@@ -2722,22 +2920,44 @@
     } catch (e) {
       session = null;
     }
-    if (!session || !session.token) {
-      const meta = await loadMeta();
-      await login({
-        recoveryKey: opts.recoveryKey,
-        authSubject: meta && meta.auth_subject ? meta.auth_subject : undefined,
-        passphrase: opts.passphrase
-      });
-      session = await requireBearer();
-    }
-
     const authProof = await deriveProofB64(opts.recoveryKey);
     const meta = await loadMeta();
     let authSubject =
       meta && meta.auth_subject
         ? meta.auth_subject
         : await deriveSubjectFromRecovery(opts.recoveryKey);
+    const attempt = await loadDeleteAttempt();
+    if (!session || !session.token) {
+      try {
+        await login({
+          recoveryKey: opts.recoveryKey,
+          authSubject: authSubject || undefined,
+          passphrase: opts.passphrase
+        });
+        session = await requireBearer();
+      } catch (loginErr) {
+        const storedSubject = meta && meta.auth_subject ? meta.auth_subject : null;
+        if (
+          attempt &&
+          meta &&
+          meta.account_id &&
+          attempt.account_id === meta.account_id &&
+          (await confirmDeletedAccount(
+            attempt.auth_subject || storedSubject,
+            authProof,
+            storedSubject
+          ))
+        ) {
+          return finishConfirmedLocalPurge(
+            'Local sync copy cleared. Server account was already gone.',
+            meta.account_id
+          );
+        }
+        throw loginErr;
+      }
+    }
+    await saveDeleteAttempt(meta && meta.account_id, authSubject);
+    const storedSubject = meta && meta.auth_subject ? meta.auth_subject : null;
     let res = await apiRequest('DELETE', '/api/sync/account', {
       bearer: session.token,
       body: {
@@ -2758,19 +2978,117 @@
           clearBearerOn401: false
         });
         res = retry;
-        if (retry.ok) authSubject = derived;
+        if (retry.ok || retry.status === 404) authSubject = derived;
       }
     }
-    if (res && (res.ok || res.status === 404)) {
+    const subjectMatchesAccount = !!(storedSubject && authSubject === storedSubject);
+    if (res && (res.ok || (res.status === 404 && subjectMatchesAccount))) {
+      const deletedAccountId = (meta && meta.account_id) || null;
       return finishConfirmedLocalPurge(
         res.ok
           ? 'Live synced ciphertext for this account was deleted. Server backups and point-in-time recovery history are not claimed erased.'
-          : 'Local sync copy cleared. Server account was already gone.'
+          : 'Local sync copy cleared. Server account was already gone.',
+        deletedAccountId
       );
     }
     if (res && res.status === 429) throw SyncClientError('rate_limited');
-    if (res && res.status === 401) throw SyncClientError('unauthorized');
+    if (res && res.status === 401) {
+      if (await confirmDeletedAccount(authSubject, authProof, storedSubject)) {
+        return finishConfirmedLocalPurge(
+          'Local sync copy cleared. Server account was already gone.',
+          (meta && meta.account_id) || null
+        );
+      }
+      throw SyncClientError('unauthorized');
+    }
     throw SyncClientError('delete_failed');
+  }
+
+  function storeNeedsChoice(store, localValue, remoteRow, recordIds, versions, bases, tombstones) {
+    const knownId = recordIds[store.recordType];
+    const previouslySynced = !!(
+      knownId &&
+      (versions[knownId] != null || bases[knownId] != null || tombstones[knownId] != null)
+    );
+    if (!remoteRow && localValue == null) return false;
+    if (!remoteRow && localValue != null) {
+      if (!previouslySynced) return false;
+      const base = knownId ? bases[knownId] : undefined;
+      return base === undefined || !payloadsEqual(localValue, base);
+    }
+    if (remoteRow && localValue == null) {
+      const tombstoned = tombstones[remoteRow.record_id] != null;
+      if (tombstoned && remoteRecreatedAfterDelete(tombstones[remoteRow.record_id], remoteRow)) {
+        return false;
+      }
+      if (tombstoned && !remoteMatchesTombstone(tombstones[remoteRow.record_id], remoteRow)) {
+        return true;
+      }
+      if (previouslySynced || bases[remoteRow.record_id] != null || tombstoned) {
+        const base = bases[remoteRow.record_id];
+        const remoteUnchanged =
+          (base !== undefined && payloadsEqual(remoteRow.payload, base)) ||
+          (tombstoned && remoteMatchesTombstone(tombstones[remoteRow.record_id], remoteRow));
+        return !remoteUnchanged;
+      }
+      return false;
+    }
+    if (payloadsEqual(localValue, remoteRow.payload)) return false;
+    const tombstoned = tombstones[remoteRow.record_id] != null;
+    if (tombstoned && bases[remoteRow.record_id] === undefined) {
+      return !remoteMatchesTombstone(tombstones[remoteRow.record_id], remoteRow);
+    }
+    try {
+      mergePayloads(bases[remoteRow.record_id], localValue, remoteRow.payload);
+      return false;
+    } catch (e) {
+      return true;
+    }
+  }
+
+  async function loadConflictSnapshot() {
+    const local = storageArea('local');
+    if (!local) return null;
+    const got = await storageGet(local, [CONFLICT_KEY]);
+    const row = got[CONFLICT_KEY];
+    return row && typeof row === 'object' ? row : null;
+  }
+
+  async function saveConflictSnapshot(snapshot) {
+    const local = storageArea('local');
+    if (!local) throw SyncClientError();
+    await storageSet(local, { [CONFLICT_KEY]: snapshot });
+  }
+
+  async function clearConflictSnapshot() {
+    const local = storageArea('local');
+    if (!local) return;
+    await storageRemove(local, [CONFLICT_KEY]);
+  }
+
+  async function rememberConflictSnapshot() {
+    const meta = (await loadMeta()) || {};
+    const accountId = meta.account_id;
+    if (!accountId) return;
+    const recordIds = meta.record_ids && typeof meta.record_ids === 'object' ? meta.record_ids : {};
+    const remote = await downloadAndDecryptRecords({ persistVersions: false });
+    const remoteByType = {};
+    for (let i = 0; i < remote.length; i++) remoteByType[remote[i].record_type] = remote[i];
+    const versions = await loadVersions();
+    const bases = await loadBases();
+    const tombstones = await loadTombstones();
+    const stores = await syncStores();
+    const conflicted = {};
+    for (let i = 0; i < stores.length; i++) {
+      const store = stores[i];
+      const localValue = await readLocalStore(store.key);
+      const remoteRow = remoteByType[store.recordType];
+      if (!storeNeedsChoice(store, localValue, remoteRow, recordIds, versions, bases, tombstones)) {
+        continue;
+      }
+      conflicted[store.recordType] = remoteRow ? remoteRow.record_version : null;
+    }
+    await saveConflictSnapshot({ account_id: accountId, versions: conflicted });
   }
 
   /**
@@ -2784,6 +3102,7 @@
     const startedGen = await vaultLockGeneration();
     await requireVaultUnlocked();
     const session = await requireBearer();
+    await syncLocalWraps();
     const meta = (await loadMeta()) || {};
     const accountId = meta.account_id;
     if (!accountId) throw SyncClientError('not_configured');
@@ -2798,11 +3117,40 @@
     const tombstones = await loadTombstones();
     const nonces = await loadNonces();
     const stores = await syncStores();
+    const snapshot = await loadConflictSnapshot();
+    if (snapshot && snapshot.account_id && snapshot.account_id !== accountId) {
+      throw SyncClientError('conflict');
+    }
+    const snapshotVersions =
+      snapshot && snapshot.versions && typeof snapshot.versions === 'object' ? snapshot.versions : null;
+    if (snapshotVersions) {
+      const types = Object.keys(snapshotVersions);
+      for (let t = 0; t < types.length; t++) {
+        const recordType = types[t];
+        const remoteRow = remoteByType[recordType];
+        const currentVersion = remoteRow ? remoteRow.record_version : null;
+        if (currentVersion !== snapshotVersions[recordType]) {
+          await rememberConflictSnapshot();
+          throw SyncClientError('conflict');
+        }
+      }
+    }
     for (let i = 0; i < stores.length; i++) {
       await assertStillUnlocked(startedGen);
       const store = stores[i];
       const localValue = await readLocalStore(store.key);
       const remoteRow = remoteByType[store.recordType];
+      const inSnapshot = !!(snapshotVersions && Object.prototype.hasOwnProperty.call(snapshotVersions, store.recordType));
+      const needsChoice = storeNeedsChoice(
+        store,
+        localValue,
+        remoteRow,
+        recordIds,
+        versions,
+        bases,
+        tombstones
+      );
+      if (!inSnapshot && !needsChoice) continue;
       if (localValue != null && remoteRow && payloadsEqual(localValue, remoteRow.payload)) {
         versions[remoteRow.record_id] = remoteRow.record_version;
         bases[remoteRow.record_id] = remoteRow.payload;
@@ -2813,13 +3161,22 @@
       }
       if (choice === 'remote') {
         if (!remoteRow) {
-          if (localValue != null) await commitLocalStore(store.key, localValue, null);
           const knownId = recordIds[store.recordType];
-          if (knownId) {
+          const previouslySynced = !!(
+            knownId &&
+            (versions[knownId] != null || bases[knownId] != null || tombstones[knownId] != null)
+          );
+          // A missing remote row is a deletion only for a store this account
+          // already synced. Unsynced local data stays on the device.
+          if (localValue != null && previouslySynced) {
+            await commitLocalStore(store.key, localValue, null);
+          }
+          if (knownId && previouslySynced) {
             delete versions[knownId];
             delete bases[knownId];
             delete tombstones[knownId];
             delete nonces[knownId];
+            delete recordIds[store.recordType];
           }
           continue;
         }
@@ -2852,21 +3209,41 @@
         recordType: store.recordType,
         schemaVersion: 1,
         payload: localValue,
-        expectedRecordVersion: remoteRow ? remoteRow.record_version : 0
+        expectedRecordVersion: remoteRow ? remoteRow.record_version : 0,
+        persistBase: false
       });
+      const uploadedPayload = uploaded.payload !== undefined ? uploaded.payload : localValue;
+      await assertStillUnlocked(startedGen);
+      const currentAfterUpload = await readLocalStore(store.key);
+      if (currentAfterUpload == null || !payloadsEqual(currentAfterUpload, localValue)) {
+        throw SyncClientError('conflict');
+      }
+      await commitLocalStore(
+        store.key,
+        localValue,
+        assertSyncedPayload(store.recordType, uploadedPayload)
+      );
       versions[recordId] = uploaded.recordVersion;
-      bases[recordId] = uploaded.payload !== undefined ? uploaded.payload : localValue;
+      bases[recordId] = uploadedPayload;
       nonces[recordId] = recordNonce(uploaded.record) || nonces[recordId];
       recordIds[store.recordType] = recordId;
       delete tombstones[recordId];
+    }
+    const latest = await loadMeta();
+    if (!latest || latest.account_id !== accountId) throw SyncClientError('not_configured');
+    const liveTombstones = await loadTombstones();
+    const liveIds = Object.keys(liveTombstones);
+    for (let t = 0; t < liveIds.length; t++) {
+      const id = liveIds[t];
+      if (tombstones[id] == null && liveTombstones[id] != null) tombstones[id] = liveTombstones[id];
     }
     await saveAccountMap(LOCAL_VERSIONS_KEY, versions, accountId);
     await saveBases(bases);
     await saveAccountMap(LOCAL_TOMBSTONES_KEY, tombstones, accountId);
     await saveAccountMap(LOCAL_NONCES_KEY, nonces, accountId);
-    const latest = (await loadMeta()) || meta;
     latest.record_ids = recordIds;
     await saveMeta(latest);
+    await clearConflictSnapshot();
     return { ok: true, choice: choice };
   }
 
@@ -2888,6 +3265,12 @@
     }
     if (!unlocked) {
       await clearSessionBearer();
+    } else if (meta && meta.account_id) {
+      try {
+        await applyForgetPending();
+      } catch (e) {
+        // Status still reports the vault state if cleanup cannot finish.
+      }
     }
     const bearer = unlocked ? await loadBearer() : null;
     const accountMatch =
@@ -2933,7 +3316,18 @@
         return { ok: true, result: await syncLocalWraps() };
       }
       if (op === 'syncNow') {
-        return { ok: true, result: await syncNow() };
+        try {
+          return { ok: true, result: await syncNow() };
+        } catch (syncErr) {
+          if (syncErr && syncErr.message === 'conflict') {
+            try {
+              await rememberConflictSnapshot();
+            } catch (snapErr) {
+              // The conflict response still stands if the snapshot cannot be saved.
+            }
+          }
+          throw syncErr;
+        }
       }
       if (op === 'resolveSyncConflict') {
         return { ok: true, result: await resolveSyncConflict(payload) };
@@ -2972,6 +3366,7 @@
         download_failed: 1,
         delete_failed: 1,
         conflict: 1,
+        wrap_conflict: 1,
         conflict_retries_exhausted: 1,
         rate_limited: 1,
         missing_dek: 1,
@@ -3162,6 +3557,8 @@
     function clearSensitive() {
       if (vault.clearSensitiveInputs) vault.clearSensitiveInputs(section);
       else recoveryInput.value = '';
+      generatedRecoveryOut.textContent = '';
+      generatedRecoveryOut.hidden = true;
     }
 
     function showFailure(resp, fallback) {

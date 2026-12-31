@@ -35,7 +35,7 @@ try {
   const dbHost = (parsedDb.hostname || '').toLowerCase();
   if (
     (parsedDb.protocol !== 'postgres:' && parsedDb.protocol !== 'postgresql:') ||
-    (dbHost !== '127.0.0.1' && dbHost !== 'localhost' && dbHost !== '::1')
+    (dbHost !== '127.0.0.1' && dbHost !== 'localhost' && dbHost !== '::1' && dbHost !== '[::1]')
   ) {
     console.error('SYNC_DATABASE_URL must be a loopback Postgres URL');
     process.exit(2);
@@ -383,8 +383,15 @@ async function main() {
       return {
         firstError,
         injectionFired: failedOnce,
-        firstPending: afterFirst.csi_sync_delete_pending === true,
-        pendingAfterRetry: local.csi_sync_delete_pending === true,
+        firstPending: !!(
+          afterFirst.csi_sync_delete_pending &&
+          (afterFirst.csi_sync_delete_pending === true ||
+            afterFirst.csi_sync_delete_pending.account_id)
+        ),
+        pendingAfterRetry: !!(
+          local.csi_sync_delete_pending &&
+          (local.csi_sync_delete_pending === true || local.csi_sync_delete_pending.account_id)
+        ),
         retryOk: !!(retry && retry.ok),
         meta: local.csi_sync_client_meta || null,
         bases: local.csi_sync_client_bases || null,

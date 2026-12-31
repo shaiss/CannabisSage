@@ -945,6 +945,14 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
   eq(dataStore.keyWraps.has(accountId), false, 'key wraps cleared');
   eq(dataStore.dekWraps.has(accountId), false, 'dek wraps cleared');
   eq(dataStore.accounts.has(accountId), false, 'account cleared');
+
+  const repeatDelete = await routes.account.DELETE(
+    bearerReq(token, {
+      auth_subject: seeded.subject,
+      auth_proof: b64url(seeded.proof)
+    })
+  );
+  eq(repeatDelete.status, 404, 'repeat delete of a missing subject -> 404');
 });
 
 // ---------------------------------------------------------------------------

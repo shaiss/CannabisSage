@@ -128,6 +128,7 @@ BEGIN
     WHERE expires_at < v_now
     ORDER BY expires_at
     LIMIT 32
+    FOR UPDATE SKIP LOCKED
   );
 
   RETURN v_count <= p_max_hits;

@@ -27,7 +27,7 @@ function isLoopbackPostgresUrl(value) {
     const host = (parsed.hostname || '').toLowerCase();
     return (
       (parsed.protocol === 'postgres:' || parsed.protocol === 'postgresql:') &&
-      (host === '127.0.0.1' || host === 'localhost' || host === '::1')
+      (host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]')
     );
   } catch {
     return false;

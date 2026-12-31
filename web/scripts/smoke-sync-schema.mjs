@@ -167,6 +167,12 @@ const migrationBody = stripSqlComments(migration);
 assertAscii('003_sync.sql', migration);
 assertAscii('003_sync.dry-run.sql', dryRun);
 assertAscii('smoke-sync-schema.mjs', fs.readFileSync(path.join(__dirname, 'smoke-sync-schema.mjs'), 'utf8'));
+const limitsMigration = readWeb('db/migrations/005_sync_limits.sql');
+assertAscii('005_sync_limits.sql', limitsMigration);
+assert(
+  /FOR UPDATE SKIP LOCKED/.test(limitsMigration),
+  '005_sync_limits.sql must skip locked expired rate-limit rows during cleanup'
+);
 
 // Manual-apply convention (match 002): marked NOT APPLIED AUTOMATICALLY; db.ts must not auto-run it.
 assert(

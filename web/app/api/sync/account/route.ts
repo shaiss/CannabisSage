@@ -38,7 +38,20 @@ export async function DELETE(req: NextRequest) {
     }
 
     const auth = await requireActiveSession(req);
-    if (!auth.ok) return auth.response;
+    if (!auth.ok) {
+      // A lost delete response can leave the client with a dead session.
+      // If the subject is already gone, report 404 so cleanup can finish.
+      // A live subject still returns 401, including when the proof is wrong.
+      const probe = await readJsonBody(req);
+      if (probe.ok) {
+        const authSubject = probe.value.auth_subject;
+        if (typeof authSubject === 'string' && isValidAuthSubject(authSubject)) {
+          const verifier = await getAuthStore().lookupSubject(authSubject);
+          if (!verifier) return noStoreJson(SyncAuthErrors.notFound, 404);
+        }
+      }
+      return auth.response;
+    }
 
     if (!(await allowRate(getCrudSubjectRateLimiter(), `account:account:${auth.session.accountId}`))) {
       return noStoreJson(SyncAuthErrors.tooMany, 429);

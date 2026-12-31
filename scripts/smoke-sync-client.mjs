@@ -2177,6 +2177,23 @@ async function main() {
         after.record_ids.indexOf('33333333-3333-4333-8333-333333333333') !== -1,
       'concurrent forgetPending remove+add keeps the live ids'
     );
+
+    const staleAccount = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    await store.saveForgetPending(staleAccount, [
+      'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+    ]);
+    // Stale clear races with a live-account forget: only the stale marker clears.
+    await Promise.all([
+      store.clearForgetPendingIfAccount(staleAccount),
+      store.addForgetPendingRecord(accountId, '44444444-4444-4444-8444-444444444444')
+    ]);
+    const live = await store.loadForgetPending();
+    assert(
+      live &&
+        live.account_id === accountId &&
+        live.record_ids.indexOf('44444444-4444-4444-8444-444444444444') !== -1,
+      'stale forget clear does not drop a concurrent live-account marker'
+    );
   }
 
   console.log(`smoke-sync-client: OK (${checks} checks)`);

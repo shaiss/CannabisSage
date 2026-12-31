@@ -499,6 +499,20 @@
     });
   }
 
+  /**
+   * Clear forgetPending only if it still belongs to staleAccountId, so a
+   * concurrent forget for the live account is not dropped.
+   */
+  async function clearForgetPendingIfAccount(staleAccountId) {
+    if (!staleAccountId) return;
+    await updateState(function (state) {
+      const row = state.forgetPending;
+      if (!row || typeof row !== 'object') return;
+      if (row.account_id !== staleAccountId) return;
+      state.forgetPending = null;
+    });
+  }
+
   async function loadConflict() {
     const state = await loadState();
     const row = state.conflict;
@@ -712,6 +726,7 @@
     addForgetPendingRecord: addForgetPendingRecord,
     removeForgetPendingRecord: removeForgetPendingRecord,
     clearForgetPending: clearForgetPending,
+    clearForgetPendingIfAccount: clearForgetPendingIfAccount,
     loadConflict: loadConflict,
     saveConflict: saveConflict,
     clearConflict: clearConflict,

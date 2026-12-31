@@ -2089,8 +2089,17 @@
       accountId &&
       forgetPending.account_id !== accountId
     ) {
-      await stateStore.clearForgetPending();
-      forgetPending = null;
+      // Only clear the stale marker we observed; a concurrent forget for the
+      // live account must not be wiped by an unconditional clear.
+      await stateStore.clearForgetPendingIfAccount(forgetPending.account_id);
+      forgetPending = await stateStore.loadForgetPending();
+      if (
+        forgetPending &&
+        forgetPending.account_id &&
+        forgetPending.account_id !== accountId
+      ) {
+        forgetPending = null;
+      }
     }
     const session = await requireBearer();
     async function persistStoreProgress() {
@@ -2192,7 +2201,10 @@
               schemaVersion: 1,
               payload: localValue,
               expectedRecordVersion: serverTomb.version,
-              restoreDeleted: true
+              restoreDeleted: true,
+              // Defer base write until after adoptUploadedLocalStore so a crash
+              // cannot leave the peer base paired with the losing local value.
+              persistBase: false
             });
             await assertStillUnlocked(startedGen);
             const uploadedPayload = await adoptUploadedLocalStore(
@@ -2223,7 +2235,8 @@
             schemaVersion: 1,
             payload: localValue,
             expectedRecordVersion: serverTomb.version,
-            restoreDeleted: true
+            restoreDeleted: true,
+            persistBase: false
           });
           await assertStillUnlocked(startedGen);
           const uploadedPayload = await adoptUploadedLocalStore(

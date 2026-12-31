@@ -347,7 +347,10 @@
     const sealed = root[accountId];
     if (sealed == null) return {};
     const opened = await openBasesMap(accountId, sealed);
-    return opened && typeof opened === 'object' ? opened : {};
+    // An unreadable seal is not an empty base map. Callers must not rewrite
+    // partial or empty bases over a seal that still needs rotation recovery.
+    if (opened == null) throw SyncClientError('rotation_pending');
+    return typeof opened === 'object' ? opened : {};
   }
 
   async function saveBases(map) {
@@ -1262,10 +1265,18 @@
           typeof liveSeal.dek_key_version !== 'number' ||
           liveSeal.dek_key_version === version);
       // A later Sync now may already have written newer live bases under the
-      // current key. Promoting a staged snapshot must not overwrite that.
+      // current key. A current key version alone is not enough: a partial
+      // rewrite can be readable while still missing staged stores.
       if (liveReadable) {
-        await clearPendingBases();
-        return true;
+        const accountId = await currentAccountId();
+        const liveOpened = accountId ? await openBasesMap(accountId, liveSeal) : null;
+        const liveCount =
+          liveOpened && typeof liveOpened === 'object' ? Object.keys(liveOpened).length : -1;
+        const pendingCount = Object.keys(pending).length;
+        if (liveCount >= pendingCount) {
+          await clearPendingBases();
+          return true;
+        }
       }
       await saveBases(pending);
       await clearPendingBases();
@@ -1297,9 +1308,15 @@
     return true;
   }
 
+  async function pendingBasesUnresolved() {
+    const sealed = await readAccountSeal(LOCAL_BASES_PENDING_KEY);
+    return !!sealed;
+  }
+
   async function rotationUnresolved() {
     await recoverCommittedRotation();
     if (vault.hasPendingRotation && (await vault.hasPendingRotation())) return true;
+    if (await pendingBasesUnresolved()) return true;
     const rollback = await loadRotationRollback();
     return !!(rollback && typeof rollback === 'object');
   }
@@ -2709,6 +2726,7 @@
     await assertStillUnlocked(startedGen);
     await applyForgetPending();
     await recoverCommittedRotation();
+    if (await pendingBasesUnresolved()) throw SyncClientError('rotation_pending');
     await resumeRotationCleanup(await requireBearer());
     const meta = (await loadMeta()) || {};
     const accountId = meta.account_id;
@@ -4058,8 +4076,12 @@
           void (chrome.runtime && chrome.runtime.lastError);
           clearSensitive();
           if (!resp || resp.ok !== true) {
+            if (resp && resp.error === 'conflict') {
+              refresh();
+              return;
+            }
             showFailure(resp, op + ' failed');
-            showConflictActions(resp && resp.error === 'conflict');
+            showConflictActions(false);
             return;
           }
           showConflictActions(false);
@@ -4224,7 +4246,8 @@
           changes.csi_sync_client_meta ||
           changes.csi_sync_client_bases ||
           changes.csi_sync_client_versions ||
-          changes.csi_sync_client_tombstones
+          changes.csi_sync_client_tombstones ||
+          changes.csi_sync_conflict
         ) {
           refresh();
         }
@@ -4286,6 +4309,7 @@
       loadBearer: loadBearer,
       loadMeta: loadMeta,
       loadBases: loadBases,
+      saveBases: saveBases,
       savePendingBases: savePendingBases,
       clearPendingBases: clearPendingBases,
       restoreBasesAfterRotation: restoreBasesAfterRotation,

@@ -164,18 +164,24 @@ function makeMemoryStore() {
       return verifiers.get(authSubject) || null;
     },
     async rememberDeletedSubject({ authSubject, accountId, verifierSalt, verifierHash }) {
-      deletedSubjects.set(authSubject, {
+      deletedSubjects.set(authSubject + ':' + accountId, {
         accountId,
         authSubject,
         verifierSalt: Buffer.from(verifierSalt),
         verifierHash: Buffer.from(verifierHash)
       });
     },
-    async lookupDeletedSubject(authSubject) {
-      return deletedSubjects.get(authSubject) || null;
+    async lookupDeletedSubject(authSubject, accountId) {
+      if (accountId) return deletedSubjects.get(authSubject + ':' + accountId) || null;
+      for (const row of deletedSubjects.values()) {
+        if (row.authSubject === authSubject) return row;
+      }
+      return null;
     },
     async forgetDeletedSubject(authSubject) {
-      deletedSubjects.delete(authSubject);
+      for (const key of [...deletedSubjects.keys()]) {
+        if (key.startsWith(authSubject + ':')) deletedSubjects.delete(key);
+      }
     },
     async deleteAccountRememberingSubject({ authSubject, accountId, verifierHash }) {
       const row = verifiers.get(authSubject);
@@ -186,7 +192,7 @@ function makeMemoryStore() {
       ) {
         return false;
       }
-      deletedSubjects.set(authSubject, {
+      deletedSubjects.set(authSubject + ':' + row.accountId, {
         accountId: row.accountId,
         authSubject,
         verifierSalt: Buffer.from(row.verifierSalt),

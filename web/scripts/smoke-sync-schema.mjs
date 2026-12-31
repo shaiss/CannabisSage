@@ -183,6 +183,14 @@ assert(
     /sync_auth_delete_account_remembering/.test(deletedSubjectsMigration),
   '006_sync_deleted_subjects.sql must retain, forget, and atomically delete with remembered subjects'
 );
+const deletedSubjectsReuseMigration = readWeb('db/migrations/007_sync_deleted_subjects_reuse.sql');
+assertAscii('007_sync_deleted_subjects_reuse.sql', deletedSubjectsReuseMigration);
+assert(
+  /PRIMARY KEY \(auth_subject, account_id\)/.test(deletedSubjectsReuseMigration) &&
+    /sync_auth_lookup_deleted_subject/.test(deletedSubjectsReuseMigration) &&
+    /NOT APPLIED AUTOMATICALLY/.test(deletedSubjectsReuseMigration),
+  '007_sync_deleted_subjects_reuse.sql must key retained markers by subject and account'
+);
 
 // Manual-apply convention (match 002): marked NOT APPLIED AUTOMATICALLY; db.ts must not auto-run it.
 assert(

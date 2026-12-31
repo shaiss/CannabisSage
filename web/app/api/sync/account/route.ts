@@ -69,9 +69,15 @@ export async function DELETE(req: NextRequest) {
         return noStoreJson(SyncAuthErrors.tooMany, 429);
       }
       const authStore = getAuthStore();
+      const requestedAccountId = isCanonicalUuid(probe.value.account_id)
+        ? probe.value.account_id
+        : null;
       const verifier = await authStore.lookupSubject(authSubject);
       if (!verifier) {
-        const deleted = await authStore.lookupDeletedSubject(authSubject);
+        const deleted = await authStore.lookupDeletedSubject(
+          authSubject,
+          requestedAccountId
+        );
         if (!deleted) {
           await dummyVerifyAuthProof();
           // Unknown live and deleted subject: do not report 404. A rotated-away
@@ -84,10 +90,7 @@ export async function DELETE(req: NextRequest) {
           deleted.verifierHash
         );
         if (!deletedProofOk) return noStoreJson(SyncAuthErrors.unauthorized, 401);
-        if (
-          isCanonicalUuid(probe.value.account_id) &&
-          probe.value.account_id !== deleted.accountId
-        ) {
+        if (requestedAccountId && requestedAccountId !== deleted.accountId) {
           return noStoreJson(SyncAuthErrors.unauthorized, 401);
         }
         // A remembered subject is not proof of wipe if the account is still
@@ -103,10 +106,25 @@ export async function DELETE(req: NextRequest) {
       );
       if (!proofOk) return noStoreJson(SyncAuthErrors.unauthorized, 401);
       const accountId = verifier.accountId;
-      if (
-        isCanonicalUuid(probe.value.account_id) &&
-        probe.value.account_id !== accountId
-      ) {
+      if (requestedAccountId && requestedAccountId !== accountId) {
+        // The subject may have been registered again after an earlier delete.
+        // Confirm the earlier account from its retained marker instead of
+        // treating the new live account as proof that the old wipe failed.
+        const deleted = await authStore.lookupDeletedSubject(
+          authSubject,
+          requestedAccountId
+        );
+        if (deleted && deleted.accountId === requestedAccountId) {
+          const deletedProofOk = await verifyAuthProof(
+            authProof,
+            deleted.verifierSalt,
+            deleted.verifierHash
+          );
+          if (!deletedProofOk) return noStoreJson(SyncAuthErrors.unauthorized, 401);
+          const stillExists = await getSyncDataStore().accountExists(deleted.accountId);
+          if (stillExists) return noStoreJson(SyncAuthErrors.unauthorized, 401);
+          return noStoreJson(SyncAuthErrors.notFound, 404);
+        }
         return noStoreJson(SyncAuthErrors.unauthorized, 401);
       }
       const exists = await getSyncDataStore().accountExists(accountId);
@@ -151,6 +169,10 @@ export async function DELETE(req: NextRequest) {
       verifierHash: verifier.verifierHash
     });
     if (!deleted) {
+      // False can mean the verifier changed or the account row was not deleted.
+      // Only a missing account is a confirmed wipe.
+      const stillExists = await getSyncDataStore().accountExists(auth.session.accountId);
+      if (stillExists) return noStoreJson(SyncAuthErrors.unauthorized, 401);
       return noStoreJson(SyncAuthErrors.notFound, 404);
     }
     // Postgres cascades ciphertext with the account. Memory smoke stores keep

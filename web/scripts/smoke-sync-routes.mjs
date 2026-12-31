@@ -89,18 +89,24 @@ function makeMemoryAuthStore() {
       return verifiers.get(authSubject) || null;
     },
     async rememberDeletedSubject({ authSubject, accountId, verifierSalt, verifierHash }) {
-      deletedSubjects.set(authSubject, {
+      deletedSubjects.set(authSubject + ':' + accountId, {
         accountId,
         authSubject,
         verifierSalt: Buffer.from(verifierSalt),
         verifierHash: Buffer.from(verifierHash)
       });
     },
-    async lookupDeletedSubject(authSubject) {
-      return deletedSubjects.get(authSubject) || null;
+    async lookupDeletedSubject(authSubject, accountId) {
+      if (accountId) return deletedSubjects.get(authSubject + ':' + accountId) || null;
+      for (const row of deletedSubjects.values()) {
+        if (row.authSubject === authSubject) return row;
+      }
+      return null;
     },
     async forgetDeletedSubject(authSubject) {
-      deletedSubjects.delete(authSubject);
+      for (const key of [...deletedSubjects.keys()]) {
+        if (key.startsWith(authSubject + ':')) deletedSubjects.delete(key);
+      }
     },
     async deleteAccountRememberingSubject({ authSubject, accountId, verifierHash }) {
       const row = verifiers.get(authSubject);
@@ -111,7 +117,7 @@ function makeMemoryAuthStore() {
       ) {
         return false;
       }
-      deletedSubjects.set(authSubject, {
+      deletedSubjects.set(authSubject + ':' + row.accountId, {
         accountId: row.accountId,
         authSubject,
         verifierSalt: Buffer.from(row.verifierSalt),
@@ -1054,6 +1060,87 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
     'remembered subject on a still-live account does not confirm delete'
   );
   ok(dataStore.accounts.has(seeded.accountId), 'premature remember leaves the live account');
+});
+
+await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
+  const authStore = makeMemoryAuthStore();
+  const dataStore = makeMemoryDataStore();
+  const routes = loadRoutes(authStore, dataStore);
+  const seeded = await seedSession(authStore, routes.syncAuth);
+  dataStore.ensureAccount(seeded.accountId);
+  const originalDelete = authStore.deleteAccountRememberingSubject.bind(authStore);
+  authStore.deleteAccountRememberingSubject = async () => false;
+  const failedLive = await routes.account.DELETE(
+    bearerReq(seeded.token, {
+      account_id: seeded.accountId,
+      auth_subject: seeded.subject,
+      auth_proof: b64url(seeded.proof)
+    })
+  );
+  eq(failedLive.status, 401, 'failed delete while the account is live is not reported missing');
+  ok(dataStore.accounts.has(seeded.accountId), 'failed delete leaves the live account');
+  authStore.deleteAccountRememberingSubject = originalDelete;
+});
+
+await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
+  const authStore = makeMemoryAuthStore();
+  const dataStore = makeMemoryDataStore();
+  const routes = loadRoutes(authStore, dataStore);
+  const first = await seedSession(authStore, routes.syncAuth);
+  dataStore.ensureAccount(first.accountId);
+  const hard = await routes.account.DELETE(
+    bearerReq(first.token, {
+      account_id: first.accountId,
+      auth_subject: first.subject,
+      auth_proof: b64url(first.proof)
+    })
+  );
+  eq(hard.status, 200, 'first account delete succeeds before subject reuse');
+  const replacementId = crypto.randomUUID();
+  const salt = crypto.randomBytes(16);
+  const hash = await routes.syncAuth.hashAuthProof(first.proof, salt);
+  authStore._verifiers.set(first.subject, {
+    accountId: replacementId,
+    authSubject: first.subject,
+    verifierSalt: salt,
+    verifierHash: hash
+  });
+  dataStore.ensureAccount(replacementId);
+  const reused = await routes.account.DELETE(
+    bearerReq('dead-session', {
+      account_id: first.accountId,
+      auth_subject: first.subject,
+      auth_proof: b64url(first.proof)
+    })
+  );
+  eq(reused.status, 404, 'lost delete can still be confirmed after the subject is reused');
+  ok(dataStore.accounts.has(replacementId), 'confirming the earlier wipe leaves the replacement account');
+  const second = await seedSession(authStore, routes.syncAuth);
+  // Keep the replacement subject and proof from the first account.
+  authStore._verifiers.delete(second.subject);
+  const replacement = authStore._verifiers.get(first.subject);
+  const { token: replacementToken, tokenHash } = routes.syncAuth.createBearerToken();
+  await authStore.createSession({
+    accountId: replacement.accountId,
+    tokenHash,
+    expiresAt: routes.syncAuth.sessionExpiryFromNow()
+  });
+  const deleteReplacement = await routes.account.DELETE(
+    bearerReq(replacementToken, {
+      account_id: replacementId,
+      auth_subject: first.subject,
+      auth_proof: b64url(first.proof)
+    })
+  );
+  eq(deleteReplacement.status, 200, 'replacement account can be deleted');
+  const confirmFirst = await routes.account.DELETE(
+    bearerReq('dead-session', {
+      account_id: first.accountId,
+      auth_subject: first.subject,
+      auth_proof: b64url(first.proof)
+    })
+  );
+  eq(confirmFirst.status, 404, 'deleting the replacement does not erase the earlier marker');
 });
 
 await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {

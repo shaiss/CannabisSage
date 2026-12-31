@@ -352,6 +352,14 @@ async function main() {
   const src = fs.readFileSync(clientPath, 'utf8');
   assert(!/\beval\b/.test(src), 'client must not eval');
   assert(!src.includes('Math.random'), 'client must not Math.random');
+  assert(
+    /resp\.error === 'conflict'[\s\S]{0,80}refresh\(\)/.test(src),
+    'conflict responses refresh the popup so the store label is shown'
+  );
+  assert(
+    src.includes('changes.csi_sync_conflict'),
+    'popup refreshes when the conflict snapshot is saved'
+  );
 
   const manifest = JSON.parse(fs.readFileSync(path.join(ext, 'manifest.json'), 'utf8'));
   assert(manifest.version === '1.3.35', 'manifest version unchanged');
@@ -2898,6 +2906,81 @@ async function main() {
           reg.accountId
         ),
       'restore clears staged pending bases after skipping'
+    );
+  }
+
+  // A readable but partial live seal must not discard the complete staged bases.
+  {
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const setup = await unlockVault(vault);
+    const recovery = await sc.generateRecoveryKey();
+    const reg = await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: setup.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'full-bases',
+      updatedAt: 1,
+      rev: 1
+    };
+    chrome.storage.local._store.csi_compare = ['sku-a'];
+    await client.syncNow();
+    const fullBases = await client._testOnly.loadBases();
+    assert(Object.keys(fullBases).length >= 2, 'sync stored bases for more than one store');
+    await client._testOnly.savePendingBases(fullBases);
+    const firstId = Object.keys(fullBases)[0];
+    const partial = {};
+    partial[firstId] = fullBases[firstId];
+    await client._testOnly.saveBases(partial);
+    const restored = await client._testOnly.restoreBasesAfterRotation();
+    assert(restored === true, 'restore promotes staged bases over a partial live seal');
+    const after = await client._testOnly.loadBases();
+    assert(
+      Object.keys(after).length === Object.keys(fullBases).length,
+      'partial live seal does not drop staged merge bases'
+    );
+    assert(
+      chrome.storage.local._store.csi_sync_client_bases_pending == null ||
+        !Object.prototype.hasOwnProperty.call(
+          chrome.storage.local._store.csi_sync_client_bases_pending || {},
+          reg.accountId
+        ),
+      'restore clears staged pending bases after promotion'
+    );
+  }
+
+  // An unreadable live seal must not be treated as an empty base map.
+  {
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const setup = await unlockVault(vault);
+    const recovery = await sc.generateRecoveryKey();
+    const reg = await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: setup.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'sealed-bases',
+      updatedAt: 1,
+      rev: 1
+    };
+    await client.syncNow();
+    const sealed = chrome.storage.local._store.csi_sync_client_bases[reg.accountId];
+    sealed.dek_key_version = (sealed.dek_key_version || 1) + 1;
+    await assertRejects(
+      () => client._testOnly.loadBases(),
+      'unreadable merge bases are not loaded as an empty map'
     );
   }
 

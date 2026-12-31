@@ -74,7 +74,10 @@ export type AuthStore = {
     verifierSalt: Buffer;
     verifierHash: Buffer;
   }): Promise<void>;
-  lookupDeletedSubject(authSubject: string): Promise<DeletedVerifierRow | null>;
+  lookupDeletedSubject(
+    authSubject: string,
+    accountId?: string | null
+  ): Promise<DeletedVerifierRow | null>;
   forgetDeletedSubject(authSubject: string): Promise<void>;
   /**
    * Atomically remember the subject for post-delete confirmation and hard-delete
@@ -577,10 +580,16 @@ function createDbAuthStore(): AuthStore {
       `;
     },
 
-    async lookupDeletedSubject(authSubject: string): Promise<DeletedVerifierRow | null> {
+    async lookupDeletedSubject(
+      authSubject: string,
+      accountId?: string | null
+    ): Promise<DeletedVerifierRow | null> {
       const rows = (await db.sql`
         SELECT account_id, verifier_salt, verifier_hash
-        FROM sync_auth_lookup_deleted_subject(${authSubject})
+        FROM sync_auth_lookup_deleted_subject(
+          ${authSubject},
+          ${accountId || null}::uuid
+        )
       `) as Array<{
         account_id: string;
         verifier_salt: unknown;

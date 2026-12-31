@@ -80,12 +80,72 @@ function validSalt() {
 
 function makeMemoryAuthStore() {
   const verifiers = new Map();
+  const deletedSubjects = new Map();
   const sessions = new Map();
   const byTokenHash = new Map();
 
   return {
+    deletedSubjects,
     async lookupSubject(authSubject) {
       return verifiers.get(authSubject) || null;
+    },
+    async rememberDeletedSubject({ authSubject, accountId, verifierSalt, verifierHash }) {
+      const cutoff = Date.now() - 90 * 24 * 60 * 60 * 1000;
+      for (const [key, row] of [...deletedSubjects.entries()]) {
+        if (row.deletedAt < cutoff) deletedSubjects.delete(key);
+      }
+      deletedSubjects.set(authSubject + ':' + accountId, {
+        accountId,
+        authSubject,
+        verifierSalt: Buffer.from(verifierSalt),
+        verifierHash: Buffer.from(verifierHash),
+        deletedAt: Date.now()
+      });
+    },
+    async lookupDeletedSubject(authSubject, accountId) {
+      const cutoff = Date.now() - 90 * 24 * 60 * 60 * 1000;
+      for (const [key, row] of [...deletedSubjects.entries()]) {
+        if (row.deletedAt < cutoff) deletedSubjects.delete(key);
+      }
+      if (accountId) return deletedSubjects.get(authSubject + ':' + accountId) || null;
+      for (const row of deletedSubjects.values()) {
+        if (row.authSubject === authSubject) return row;
+      }
+      return null;
+    },
+    async forgetDeletedSubject(authSubject) {
+      for (const key of [...deletedSubjects.keys()]) {
+        if (key.startsWith(authSubject + ':')) deletedSubjects.delete(key);
+      }
+    },
+    async deleteAccountRememberingSubject({ authSubject, accountId, verifierHash }) {
+      const cutoff = Date.now() - 90 * 24 * 60 * 60 * 1000;
+      for (const [key, marker] of [...deletedSubjects.entries()]) {
+        if (marker.deletedAt < cutoff) deletedSubjects.delete(key);
+      }
+      const row = verifiers.get(authSubject);
+      if (
+        !row ||
+        row.accountId !== accountId ||
+        !row.verifierHash.equals(Buffer.from(verifierHash))
+      ) {
+        return false;
+      }
+      deletedSubjects.set(authSubject + ':' + row.accountId, {
+        accountId: row.accountId,
+        authSubject,
+        verifierSalt: Buffer.from(row.verifierSalt),
+        verifierHash: Buffer.from(row.verifierHash),
+        deletedAt: Date.now()
+      });
+      verifiers.delete(authSubject);
+      for (const [sessionId, session] of sessions.entries()) {
+        if (session.accountId === accountId) {
+          sessions.delete(sessionId);
+          byTokenHash.delete(Buffer.from(session.tokenHash).toString('hex'));
+        }
+      }
+      return true;
     },
     async registerAccount({ authSubject, verifierSalt, verifierHash }) {
       const accountId = crypto.randomUUID();
@@ -366,6 +426,9 @@ function makeMemoryDataStore() {
       dekWraps.delete(accountId);
       records.delete(accountId);
       return had;
+    },
+    async accountExists(accountId) {
+      return accounts.has(accountId);
     }
   };
 }
@@ -518,6 +581,16 @@ const routeFiles = [
     ok(src.includes('getCrudSubjectRateLimiter'), `${rel} uses CRUD account limiter`);
     ok(src.includes('getCrudGlobalRateLimiter'), `${rel} uses CRUD global limiter`);
     ok(!src.includes('getIpRateLimiter('), `${rel} does not reuse login IP limiter`);
+    if (rel.endsWith('account/route.ts')) {
+      ok(
+        src.includes('getAccountProbeIpRateLimiter'),
+        `${rel} uses account-probe IP limiter for sessionless confirm`
+      );
+      ok(
+        src.includes('dummyVerifyAuthProof'),
+        `${rel} dummy-verifies unknown subjects on sessionless confirm`
+      );
+    }
     // Gate must appear before requireActiveSession / store access in each handler.
     const handlers = ['GET', 'PUT', 'DELETE', 'POST']
       .map((m) => {
@@ -620,7 +693,11 @@ await withEnv({ SYNC_API_ENABLED: undefined }, async () => {
     const res = await fn();
     eq(res.status, 404, `${name} disabled -> 404`);
     eq(headerCache(res), 'no-store', `${name} disabled Cache-Control`);
-    eq(res.body, { error: 'not_found' }, `${name} disabled generic body`);
+    if (name === 'account.DELETE') {
+      eq(res.body, { error: 'unavailable' }, 'account delete disabled body');
+    } else {
+      eq(res.body, { error: 'not_found' }, `${name} disabled generic body`);
+    }
   }
   ok(!dbTouched, 'disabled gate does not touch data store');
 });
@@ -945,6 +1022,224 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
   eq(dataStore.keyWraps.has(accountId), false, 'key wraps cleared');
   eq(dataStore.dekWraps.has(accountId), false, 'dek wraps cleared');
   eq(dataStore.accounts.has(accountId), false, 'account cleared');
+
+  for (const row of authStore._sessions.values()) row.revokedAt = new Date();
+  authStore._verifiers.delete(seeded.subject);
+
+  const repeatDelete = await routes.account.DELETE(
+    bearerReq(token, {
+      account_id: accountId,
+      auth_subject: seeded.subject,
+      auth_proof: b64url(seeded.proof)
+    })
+  );
+  // Deleted subjects are retained so a lost success can be confirmed with
+  // subject+proof without probing bare account_id existence.
+  eq(repeatDelete.status, 404, 'repeat delete after cascade confirms not_found');
+  eq(repeatDelete.body, { error: 'not_found' }, 'repeat delete body is not_found');
+
+  const wrongDeletedProof = await routes.account.DELETE(
+    bearerReq(token, {
+      account_id: accountId,
+      auth_subject: seeded.subject,
+      auth_proof: b64url(crypto.randomBytes(32))
+    })
+  );
+  eq(wrongDeletedProof.status, 401, 'deleted subject with wrong proof -> 401');
+});
+
+await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
+  const authStore = makeMemoryAuthStore();
+  const dataStore = makeMemoryDataStore();
+  const routes = loadRoutes(authStore, dataStore);
+  const seeded = await seedSession(authStore, routes.syncAuth);
+  dataStore.ensureAccount(seeded.accountId);
+  const verifier = authStore._verifiers.get(seeded.subject);
+  await authStore.rememberDeletedSubject({
+    authSubject: seeded.subject,
+    accountId: seeded.accountId,
+    verifierSalt: verifier.verifierSalt,
+    verifierHash: verifier.verifierHash
+  });
+  authStore._verifiers.delete(seeded.subject);
+  const prematureRemember = await routes.account.DELETE(
+    bearerReq('dead-session', {
+      account_id: seeded.accountId,
+      auth_subject: seeded.subject,
+      auth_proof: b64url(seeded.proof)
+    })
+  );
+  eq(
+    prematureRemember.status,
+    401,
+    'remembered subject on a still-live account does not confirm delete'
+  );
+  ok(dataStore.accounts.has(seeded.accountId), 'premature remember leaves the live account');
+});
+
+await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
+  const authStore = makeMemoryAuthStore();
+  const dataStore = makeMemoryDataStore();
+  const routes = loadRoutes(authStore, dataStore);
+  const seeded = await seedSession(authStore, routes.syncAuth);
+  dataStore.ensureAccount(seeded.accountId);
+  const originalDelete = authStore.deleteAccountRememberingSubject.bind(authStore);
+  authStore.deleteAccountRememberingSubject = async () => false;
+  const failedLive = await routes.account.DELETE(
+    bearerReq(seeded.token, {
+      account_id: seeded.accountId,
+      auth_subject: seeded.subject,
+      auth_proof: b64url(seeded.proof)
+    })
+  );
+  eq(failedLive.status, 401, 'failed delete while the account is live is not reported missing');
+  ok(dataStore.accounts.has(seeded.accountId), 'failed delete leaves the live account');
+  authStore.deleteAccountRememberingSubject = originalDelete;
+});
+
+await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
+  const authStore = makeMemoryAuthStore();
+  const dataStore = makeMemoryDataStore();
+  const routes = loadRoutes(authStore, dataStore);
+  const first = await seedSession(authStore, routes.syncAuth);
+  dataStore.ensureAccount(first.accountId);
+  const hard = await routes.account.DELETE(
+    bearerReq(first.token, {
+      account_id: first.accountId,
+      auth_subject: first.subject,
+      auth_proof: b64url(first.proof)
+    })
+  );
+  eq(hard.status, 200, 'first account delete succeeds before subject reuse');
+  const replacementId = crypto.randomUUID();
+  const salt = crypto.randomBytes(16);
+  const hash = await routes.syncAuth.hashAuthProof(first.proof, salt);
+  authStore._verifiers.set(first.subject, {
+    accountId: replacementId,
+    authSubject: first.subject,
+    verifierSalt: salt,
+    verifierHash: hash
+  });
+  dataStore.ensureAccount(replacementId);
+  const reused = await routes.account.DELETE(
+    bearerReq('dead-session', {
+      account_id: first.accountId,
+      auth_subject: first.subject,
+      auth_proof: b64url(first.proof)
+    })
+  );
+  eq(reused.status, 404, 'lost delete can still be confirmed after the subject is reused');
+  ok(dataStore.accounts.has(replacementId), 'confirming the earlier wipe leaves the replacement account');
+  const second = await seedSession(authStore, routes.syncAuth);
+  // Keep the replacement subject and proof from the first account.
+  authStore._verifiers.delete(second.subject);
+  const replacement = authStore._verifiers.get(first.subject);
+  const { token: replacementToken, tokenHash } = routes.syncAuth.createBearerToken();
+  await authStore.createSession({
+    accountId: replacement.accountId,
+    tokenHash,
+    expiresAt: routes.syncAuth.sessionExpiryFromNow()
+  });
+  const deleteReplacement = await routes.account.DELETE(
+    bearerReq(replacementToken, {
+      account_id: replacementId,
+      auth_subject: first.subject,
+      auth_proof: b64url(first.proof)
+    })
+  );
+  eq(deleteReplacement.status, 200, 'replacement account can be deleted');
+  const confirmFirst = await routes.account.DELETE(
+    bearerReq('dead-session', {
+      account_id: first.accountId,
+      auth_subject: first.subject,
+      auth_proof: b64url(first.proof)
+    })
+  );
+  eq(confirmFirst.status, 404, 'deleting the replacement does not erase the earlier marker');
+});
+
+await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
+  const authStore = makeMemoryAuthStore();
+  const dataStore = makeMemoryDataStore();
+  const routes = loadRoutes(authStore, dataStore);
+  const seeded = await seedSession(authStore, routes.syncAuth);
+  dataStore.ensureAccount(seeded.accountId);
+  const hard = await routes.account.DELETE(
+    bearerReq(seeded.token, {
+      account_id: seeded.accountId,
+      auth_subject: seeded.subject,
+      auth_proof: b64url(seeded.proof)
+    })
+  );
+  eq(hard.status, 200, 'delete succeeds before retention expiry check');
+  const marker = await authStore.lookupDeletedSubject(seeded.subject, seeded.accountId);
+  ok(marker, 'fresh delete marker is retained');
+  marker.deletedAt = Date.now() - 91 * 24 * 60 * 60 * 1000;
+  const expired = await routes.account.DELETE(
+    bearerReq('dead-session', {
+      account_id: seeded.accountId,
+      auth_subject: seeded.subject,
+      auth_proof: b64url(seeded.proof)
+    })
+  );
+  eq(expired.status, 401, 'marker older than 90 days does not confirm delete');
+  eq(
+    await authStore.lookupDeletedSubject(seeded.subject, seeded.accountId),
+    null,
+    'expired delete marker is removed on lookup'
+  );
+});
+
+await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
+  const authStore = makeMemoryAuthStore();
+  const dataStore = makeMemoryDataStore();
+  const routes = loadRoutes(authStore, dataStore);
+  const stale = await seedSession(authStore, routes.syncAuth);
+  dataStore.ensureAccount(stale.accountId);
+  const staleDelete = await routes.account.DELETE(
+    bearerReq(stale.token, {
+      account_id: stale.accountId,
+      auth_subject: stale.subject,
+      auth_proof: b64url(stale.proof)
+    })
+  );
+  eq(staleDelete.status, 200, 'first delete retains a confirmation marker');
+  const staleMarker = authStore.deletedSubjects.get(stale.subject + ':' + stale.accountId);
+  ok(staleMarker, 'first delete marker is stored');
+  staleMarker.deletedAt = Date.now() - 91 * 24 * 60 * 60 * 1000;
+  const fresh = await seedSession(authStore, routes.syncAuth);
+  dataStore.ensureAccount(fresh.accountId);
+  const freshDelete = await routes.account.DELETE(
+    bearerReq(fresh.token, {
+      account_id: fresh.accountId,
+      auth_subject: fresh.subject,
+      auth_proof: b64url(fresh.proof)
+    })
+  );
+  eq(freshDelete.status, 200, 'later authenticated delete succeeds');
+  eq(
+    authStore.deletedSubjects.get(stale.subject + ':' + stale.accountId),
+    undefined,
+    'authenticated delete prunes markers older than 90 days'
+  );
+});
+
+await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
+  const authStore = makeMemoryAuthStore();
+  const dataStore = makeMemoryDataStore();
+  const routes = loadRoutes(authStore, dataStore);
+  const seeded = await seedSession(authStore, routes.syncAuth);
+  dataStore.ensureAccount(seeded.accountId);
+  authStore._verifiers.delete(seeded.subject);
+  const missingSubject = await routes.account.DELETE(
+    bearerReq('dead-session', {
+      account_id: seeded.accountId,
+      auth_subject: seeded.subject,
+      auth_proof: b64url(seeded.proof)
+    })
+  );
+  eq(missingSubject.status, 401, 'missing subject on a live account -> 401');
+  ok(dataStore.accounts.has(seeded.accountId), 'missing subject does not delete the live account');
 });
 
 // ---------------------------------------------------------------------------

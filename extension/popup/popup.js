@@ -601,18 +601,40 @@
       showStatus(deleted.error || 'Delete failed');
       return;
     }
-    if (CSI.syncClient && typeof CSI.syncClient.forgetRecordType === 'function' && CSI.syncClient.isEnabled()) {
+    let syncCopyError = '';
+    if (CSI.syncClient && CSI.syncClient.isEnabled() && chrome.runtime && chrome.runtime.sendMessage) {
       try {
-        await CSI.syncClient.forgetRecordType('taste_profile');
+        syncCopyError = await new Promise((resolve) => {
+          chrome.runtime.sendMessage(
+            { type: 'CSI_SYNC_CLIENT', op: 'forgetRecordType', payload: { recordType: 'taste_profile' } },
+            (resp) => {
+              const runtimeError = chrome.runtime.lastError;
+              if (runtimeError) {
+                resolve('unavailable');
+                return;
+              }
+              if (resp && resp.ok === true) {
+                resolve('');
+                return;
+              }
+              resolve(resp && resp.error ? String(resp.error) : 'error');
+            }
+          );
+        });
       } catch (e) {
-        /* profile delete already succeeded; merge-base cleanup is best-effort */
+        syncCopyError = 'error';
       }
     }
     document.getElementById('profile-export-out').hidden = true;
     hideImportPreview();
     await loadProfileUi();
     await loadPicksUi();
-    showStatus('Profile deleted');
+    if (!syncCopyError) showStatus('Profile deleted');
+    else if (syncCopyError === 'locked') {
+      showStatus('Profile deleted. Unlock the vault to finish clearing the sync copy.');
+    } else {
+      showStatus('Profile deleted. Sync copy cleanup did not finish.');
+    }
   });
 
   function escapeHtml(value) {
@@ -861,7 +883,7 @@
   await loadProfileUi();
   await refreshLicenseUi();
 
-  // Offline vault + sync client UI are gated off by default (SYNC_VAULT_ENABLED === false).
+  // Offline vault + sync client UI mount when SYNC_VAULT_ENABLED is true (still opt-in).
   // When disabled, mountPopupUi performs no DOM changes and makes no network calls.
   if (CSI.syncVault && typeof CSI.syncVault.mountPopupUi === 'function') {
     CSI.syncVault.mountPopupUi(document);

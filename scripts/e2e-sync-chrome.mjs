@@ -1,0 +1,702 @@
+#!/usr/bin/env node
+/**
+ * Chrome MV3 end-to-end sync checks against a local disposable Postgres.
+ *
+ * Starts a local Next sync API, loads an unpacked extension copy in Chrome,
+ * and drives the service worker through opt-in, sync, delete, profile delete,
+ * sign-out, storage-failure recovery, two-account isolation, and a worker
+ * restart.
+ *
+ * Usage:
+ *   SYNC_DATABASE_URL=postgres://sync_app:sync_app_local_test@127.0.0.1:5432/cannabissage_sync_e2e \
+ *     node scripts/e2e-sync-chrome.mjs
+ */
+import assert from 'assert';
+import { spawn } from 'child_process';
+import fs from 'fs';
+import http from 'http';
+import os from 'os';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { createRequire } from 'module';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(__dirname, '..');
+const webRoot = path.join(root, 'web');
+const requireFromWeb = createRequire(path.join(webRoot, 'package.json'));
+
+const SYNC_DATABASE_URL = (process.env.SYNC_DATABASE_URL || '').trim();
+if (!SYNC_DATABASE_URL) {
+  console.error('SYNC_DATABASE_URL is required');
+  process.exit(2);
+}
+try {
+  const parsedDb = new URL(SYNC_DATABASE_URL);
+  const dbHost = (parsedDb.hostname || '').toLowerCase();
+  if (
+    (parsedDb.protocol !== 'postgres:' && parsedDb.protocol !== 'postgresql:') ||
+    (dbHost !== '127.0.0.1' && dbHost !== 'localhost' && dbHost !== '::1' && dbHost !== '[::1]')
+  ) {
+    console.error('SYNC_DATABASE_URL must be a loopback Postgres URL');
+    process.exit(2);
+  }
+} catch {
+  console.error('SYNC_DATABASE_URL must be a loopback Postgres URL');
+  process.exit(2);
+}
+
+const PORT = Number(process.env.CSI_E2E_PORT || 3456);
+const API_BASE = 'http://127.0.0.1:' + PORT;
+const PASSPHRASE = 'fourteen chars!!';
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function waitForHttp(url, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      fn(value);
+    };
+    const tick = () => {
+      if (Date.now() > deadline) {
+        finish(reject, new Error('server did not become ready'));
+        return;
+      }
+      const req = http.get(url, (res) => {
+        res.resume();
+        finish(resolve, res.statusCode);
+      });
+      const timer = setTimeout(() => {
+        req.destroy();
+        finish(reject, new Error('server did not become ready'));
+      }, Math.max(1, deadline - Date.now()));
+      req.on('error', () => {
+        clearTimeout(timer);
+        if (settled) return;
+        if (Date.now() > deadline) {
+          finish(reject, new Error('server did not become ready'));
+          return;
+        }
+        setTimeout(tick, 250);
+      });
+      req.on('response', () => {
+        clearTimeout(timer);
+      });
+    };
+    tick();
+  });
+}
+
+function copyExtension() {
+  const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'csi-e2e-ext-'));
+  const src = path.join(root, 'extension');
+  fs.cpSync(src, dest, { recursive: true });
+  const manifestPath = path.join(dest, 'manifest.json');
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  const hosts = new Set(manifest.host_permissions || []);
+  hosts.add(API_BASE + '/*');
+  hosts.add('http://127.0.0.1:' + PORT + '/*');
+  manifest.host_permissions = Array.from(hosts);
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+  const cfgPath = path.join(dest, 'data', 'config.json');
+  const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+  cfg.apiBaseUrl = API_BASE;
+  fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+  return dest;
+}
+
+async function resetE2eDatabase() {
+  // Best-effort wipe so prior smoke/e2e runs do not trip rate limits.
+  // Prefer DELETE (granted to sync_app) over TRUNCATE.
+  try {
+    const { createLocalSyncDb } = await import(
+      path.join(webRoot, 'scripts/lib/local-sync-db.mjs')
+    );
+    const db = createLocalSyncDb(SYNC_DATABASE_URL);
+    await db.sql`DELETE FROM sync_rate_limits`;
+    await db.sql`DELETE FROM sync_sessions`;
+    await db.sql`DELETE FROM sync_auth_verifiers`;
+    try {
+      await db.sql`DELETE FROM sync_deleted_auth_subjects`;
+    } catch (deletedSubjectsErr) {
+      // Migration 006 may not be applied yet in older local DBs.
+    }
+    await db.sql`DELETE FROM sync_key_wraps`;
+    await db.sql`DELETE FROM sync_dek_wraps`;
+    await db.sql`DELETE FROM sync_records`;
+    await db.sql`DELETE FROM sync_accounts`;
+    await db.end();
+  } catch (e) {
+    console.warn(
+      'e2e reset skipped:',
+      e && e.message ? e.message : e
+    );
+  }
+}
+
+async function startNextServer() {
+  const child = spawn(
+    process.execPath,
+    [path.join(webRoot, 'node_modules/next/dist/bin/next'), 'dev', '-p', String(PORT)],
+    {
+      cwd: webRoot,
+      env: {
+        ...process.env,
+        SYNC_API_ENABLED: 'true',
+        SYNC_DATABASE_URL,
+        ALLOW_DEV_MOCK: 'false',
+        PORT: String(PORT)
+      },
+      stdio: ['ignore', 'pipe', 'pipe']
+    }
+  );
+  let log = '';
+  child.stdout.on('data', (d) => {
+    log += d.toString();
+  });
+  child.stderr.on('data', (d) => {
+    log += d.toString();
+  });
+  try {
+    await waitForHttp(API_BASE + '/', 60000);
+    // Warm the sync register route so the first extension call is not a compile.
+    await waitForHttp(API_BASE + '/api/sync/auth/register', 60000);
+  } catch (e) {
+    child.kill('SIGTERM');
+    throw new Error('Next failed to start: ' + e.message + '\n' + log.slice(-2000));
+  }
+  return { child, log: () => log };
+}
+
+async function getExtensionWorker(browser) {
+  const deadline = Date.now() + 45000;
+  while (Date.now() < deadline) {
+    const targets = browser.targets();
+    const sw = targets.find(
+      (t) =>
+        t.type() === 'service_worker' &&
+        t.url().startsWith('chrome-extension://') &&
+        t.url().endsWith('/background.js')
+    );
+    if (sw) {
+      const worker = await sw.worker();
+      if (worker) return { target: sw, worker, extensionId: new URL(sw.url()).host };
+    }
+    await sleep(200);
+  }
+  const seen = browser.targets().map((t) => t.type() + ':' + t.url());
+  throw new Error('extension service worker not found; targets=' + JSON.stringify(seen));
+}
+
+async function main() {
+  let puppeteer;
+  try {
+    puppeteer = requireFromWeb('puppeteer');
+  } catch (e) {
+    console.error('Install puppeteer in web/ to run this e2e (npm i -D puppeteer)');
+    process.exit(2);
+  }
+
+  const extPath = copyExtension();
+  await resetE2eDatabase();
+  const server = await startNextServer();
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'csi-e2e-chrome-'));
+
+  let browser;
+  try {
+    // Prefer Chrome for Testing / Chromium via Puppeteer. Branded Google Chrome
+    // ignores --load-extension; Puppeteer's enableExtensions uses loadUnpacked.
+    const launchOpts = {
+      headless: false,
+      userDataDir,
+      enableExtensions: [extPath],
+      // Vault setup + register runs PBKDF2 (>=600k) several times in the SW.
+      protocolTimeout: 600000,
+      args: ['--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage']
+    };
+    if (process.env.CHROME_PATH) {
+      launchOpts.executablePath = process.env.CHROME_PATH;
+    }
+    browser = await puppeteer.launch(launchOpts);
+
+    const { worker } = await getExtensionWorker(browser);
+    console.log('e2e: service worker ready');
+
+    // Point sync client at the local API and confirm feature flag.
+    await worker.evaluate(async (apiBase) => {
+      await chrome.storage.local.set({ csi_api_base: apiBase });
+    }, API_BASE);
+
+    async function sw(fn, arg) {
+      return worker.evaluate(fn, arg);
+    }
+
+    // ---- Account A: setup vault, register, sync a profile ----
+    console.log('e2e: vault setup');
+    const preparedA = await sw(async (passphrase) => {
+      const vault = self.CSI.syncVault;
+      const prepared = await vault.prepareSetup();
+      await vault.completeSetup({
+        passphrase,
+        recoveryKeySavedConfirmed: true,
+        recoveryConfirm: prepared.recoveryDisplay
+      });
+      return { recoveryDisplay: prepared.recoveryDisplay };
+    }, PASSPHRASE);
+
+    console.log('e2e: register');
+    const registeredA = await sw(async (payload) => {
+      const client = self.CSI.syncClient;
+      const sc = self.CSI.syncCrypto;
+      const recovery = await sc.generateRecoveryKey();
+      const reg = await client.enableAndRegister({
+        recoveryKey: recovery.display,
+        vaultRecoveryKey: payload.recoveryDisplay,
+        passphrase: payload.passphrase
+      });
+      return {
+        accountId: reg.accountId,
+        authSubject: reg.authSubject,
+        recoveryDisplay: payload.recoveryDisplay,
+        syncRecovery: recovery.display
+      };
+    }, { passphrase: PASSPHRASE, recoveryDisplay: preparedA.recoveryDisplay });
+
+    console.log('e2e: seed local data + syncNow');
+    await sw(async () => {
+      const client = self.CSI.syncClient;
+      await chrome.storage.local.set({
+        csi_taste_profile: {
+          schemaVersion: 2,
+          goals: ['calm'],
+          updatedAt: 1,
+          rev: 1,
+          boughtBefore: {}
+        },
+        csi_compare: [{ name: 'keep-me', url: 'https://example.com/a' }]
+      });
+      await client.syncNow();
+      return true;
+    });
+    const accountA = registeredA;
+    assert(accountA.accountId, 'account A registered');
+    console.log('e2e: account A ok');
+
+    // Service worker / process restart resilience: relaunch Chrome on the same
+    // profile so the MV3 worker starts cold while storage.local persists.
+    console.log('e2e: relaunch chrome for cold service worker');
+    await browser.close();
+    browser = await puppeteer.launch(launchOpts);
+    const afterReload = await getExtensionWorker(browser);
+    const worker2 = afterReload.worker;
+    console.log('e2e: service worker after relaunch');
+    await worker2.evaluate(async (apiBase) => {
+      await chrome.storage.local.set({ csi_api_base: apiBase });
+    }, API_BASE);
+
+    async function sw2(fn, arg) {
+      return worker2.evaluate(fn, arg);
+    }
+
+    console.log('e2e: unlock after relaunch');
+    await sw2(async (passphrase) => {
+      await self.CSI.syncVault.unlockWithPassphrase(passphrase);
+      return true;
+    }, PASSPHRASE);
+    console.log('e2e: login after relaunch');
+    const unlocked = await sw2(async (payload) => {
+      const client = self.CSI.syncClient;
+      await client.login({
+        authSubject: payload.authSubject,
+        recoveryKey: payload.syncRecovery,
+        vaultRecoveryKey: payload.recoveryDisplay,
+        passphrase: payload.passphrase
+      });
+      const st = await client.status();
+      return { loggedIn: st.loggedIn, configured: st.configured };
+    }, {
+      passphrase: PASSPHRASE,
+      authSubject: accountA.authSubject,
+      syncRecovery: accountA.syncRecovery,
+      recoveryDisplay: accountA.recoveryDisplay
+    });
+    assert(unlocked.loggedIn && unlocked.configured, 'login works after service worker restart');
+    console.log('e2e: login after relaunch ok');
+
+    // Delete profile only removes taste profile; sync copy for other stores remains.
+    const afterProfileDelete = await sw2(async () => {
+      await chrome.storage.local.remove('csi_taste_profile');
+      if (self.CSI.syncClient.forgetRecordType) {
+        await self.CSI.syncClient.forgetRecordType('taste_profile');
+      }
+      const local = await chrome.storage.local.get([
+        'csi_taste_profile',
+        'csi_compare',
+        'csi_sync_client_meta'
+      ]);
+      return {
+        profile: local.csi_taste_profile || null,
+        compare: local.csi_compare || null,
+        meta: local.csi_sync_client_meta || null
+      };
+    });
+    assert(afterProfileDelete.profile == null, 'Delete profile removes taste profile');
+    assert(afterProfileDelete.compare && afterProfileDelete.compare.length === 1, 'compare remains');
+    assert(afterProfileDelete.meta && afterProfileDelete.meta.account_id, 'sync meta remains after profile delete');
+
+    // Injected storage failure during delete, then recoverable retry.
+    const deleteRecover = await sw2(async (payload) => {
+      const client = self.CSI.syncClient;
+      const realRemove = chrome.storage.session.remove.bind(chrome.storage.session);
+      let failedOnce = false;
+      chrome.storage.session.remove = function (keys, cb) {
+        const list = Array.isArray(keys) ? keys : [keys];
+        if (!failedOnce && list.indexOf('csi_sync_client_bearer') !== -1) {
+          failedOnce = true;
+          // chrome.runtime.lastError is not writable here, so fail the call
+          // synchronously. storageRemove treats a thrown remove as an error.
+          throw new Error('injected session failure');
+        }
+        return realRemove(keys, cb);
+      };
+      let firstError = null;
+      try {
+        await client.deleteSyncedData({ recoveryKey: payload.syncRecovery });
+      } catch (e) {
+        firstError = e && e.message ? e.message : 'error';
+      }
+      chrome.storage.session.remove = realRemove;
+      const afterFirst = await chrome.storage.local.get([
+        'csi_sync_client_meta',
+        'csi_sync_client_bases',
+        'csi_sync_client_versions',
+        'csi_sync_delete_pending'
+      ]);
+      const retry = await client.deleteSyncedData({ recoveryKey: payload.syncRecovery });
+      const local = await chrome.storage.local.get([
+        'csi_sync_client_meta',
+        'csi_sync_client_bases',
+        'csi_sync_client_versions',
+        'csi_compare',
+        'csi_sync_delete_pending'
+      ]);
+      return {
+        firstError,
+        injectionFired: failedOnce,
+        firstPending: !!(
+          afterFirst.csi_sync_delete_pending &&
+          (afterFirst.csi_sync_delete_pending === true ||
+            afterFirst.csi_sync_delete_pending.account_id)
+        ),
+        firstPendingConfirmed: !!(
+          afterFirst.csi_sync_delete_pending &&
+          afterFirst.csi_sync_delete_pending.confirmed === true
+        ),
+        pendingAfterRetry: !!(
+          local.csi_sync_delete_pending &&
+          (local.csi_sync_delete_pending === true || local.csi_sync_delete_pending.account_id)
+        ),
+        retryOk: !!(retry && retry.ok),
+        meta: local.csi_sync_client_meta || null,
+        bases: local.csi_sync_client_bases || null,
+        versions: local.csi_sync_client_versions || null,
+        compare: local.csi_compare || null
+      };
+    }, { syncRecovery: accountA.syncRecovery });
+    assert(deleteRecover.injectionFired, 'injected session failure reaches deleteSyncedData');
+    assert(deleteRecover.firstError, 'first delete reports a failure');
+    assert(deleteRecover.firstPending, 'confirmed server delete leaves a local purge marker');
+    assert(deleteRecover.firstPendingConfirmed, 'interrupted purge marker is confirmed');
+    assert(deleteRecover.retryOk, 'delete retry succeeds after injected failure');
+    assert(!deleteRecover.pendingAfterRetry, 'delete retry clears the local purge marker');
+    assert(deleteRecover.meta == null, 'Delete synced data clears sync meta');
+    assert(deleteRecover.bases == null, 'Delete synced data clears sync bases');
+    assert(deleteRecover.versions == null, 'Delete synced data clears sync versions');
+    assert(deleteRecover.compare && deleteRecover.compare.length === 1, 'compare survives synced-data delete');
+
+    // Re-register, sync, then sign-out clears local sync copy.
+    const signedOut = await sw2(async (payload) => {
+      const vault = self.CSI.syncVault;
+      const client = self.CSI.syncClient;
+      const sc = self.CSI.syncCrypto;
+      // Vault may still be unlocked from earlier; ensure configured.
+      let status = await vault.status();
+      if (!status.configured) {
+        const prepared = await vault.prepareSetup();
+        await vault.completeSetup({
+          passphrase: payload.passphrase,
+          recoveryKeySavedConfirmed: true,
+          recoveryConfirm: prepared.recoveryDisplay
+        });
+        payload.recoveryDisplay = prepared.recoveryDisplay;
+      } else if (!status.unlocked) {
+        await vault.unlockWithPassphrase(payload.passphrase);
+      }
+      const recovery = await sc.generateRecoveryKey();
+      const reg = await client.enableAndRegister({
+        recoveryKey: recovery.display,
+        vaultRecoveryKey: payload.recoveryDisplay,
+        passphrase: payload.passphrase
+      });
+      await chrome.storage.local.set({
+        csi_taste_profile: {
+          schemaVersion: 2,
+          goals: ['focus'],
+          updatedAt: 2,
+          rev: 2,
+          boughtBefore: {}
+        }
+      });
+      await client.syncNow();
+      await client.logout();
+      const local = await chrome.storage.local.get([
+        'csi_sync_client_meta',
+        'csi_taste_profile'
+      ]);
+      const bearer = await chrome.storage.session.get('csi_sync_client_bearer');
+      return {
+        accountId: reg.accountId,
+        meta: local.csi_sync_client_meta || null,
+        profile: local.csi_taste_profile || null,
+        bearer: bearer.csi_sync_client_bearer || null
+      };
+    }, { passphrase: PASSPHRASE, recoveryDisplay: accountA.recoveryDisplay });
+    assert(signedOut.meta == null, 'sign-out clears local sync meta');
+    assert(signedOut.bearer == null, 'sign-out clears bearer');
+    assert(signedOut.profile && signedOut.profile.goals[0] === 'focus', 'sign-out keeps taste profile');
+
+    // After sign-out, a remote delete must not be silently resurrected on login.
+    // Local delete while signed out must conflict with remote on the next sync.
+    const resurrection = await sw2(async (payload) => {
+      const vault = self.CSI.syncVault;
+      const client = self.CSI.syncClient;
+      const sc = self.CSI.syncCrypto;
+      let status = await vault.status();
+      if (!status.configured) {
+        const prepared = await vault.prepareSetup();
+        await vault.completeSetup({
+          passphrase: payload.passphrase,
+          recoveryKeySavedConfirmed: true,
+          recoveryConfirm: prepared.recoveryDisplay
+        });
+        payload.recoveryDisplay = prepared.recoveryDisplay;
+      } else if (!status.unlocked) {
+        await vault.unlockWithPassphrase(payload.passphrase);
+      }
+      const recovery = await sc.generateRecoveryKey();
+      const reg = await client.enableAndRegister({
+        recoveryKey: recovery.display,
+        vaultRecoveryKey: payload.recoveryDisplay,
+        passphrase: payload.passphrase
+      });
+      await chrome.storage.local.set({
+        csi_taste_profile: {
+          schemaVersion: 2,
+          enabled: true,
+          goals: ['relaxation'],
+          updatedAt: 3,
+          rev: 3,
+          boughtBefore: {}
+        }
+      });
+      await client.syncNow();
+      const before = await client.downloadAndDecryptRecords();
+      const taste = before.find((row) => row.record_type === 'taste_profile');
+      const bearer = await chrome.storage.session.get('csi_sync_client_bearer');
+      const token =
+        bearer && bearer.csi_sync_client_bearer ? bearer.csi_sync_client_bearer.token : null;
+      const base = (await chrome.storage.local.get('csi_api_base')).csi_api_base;
+      const del = await fetch(String(base).replace(/\/+$/, '') + '/api/sync/records', {
+        method: 'DELETE',
+        headers: {
+          Accept: 'application/json',
+          Authorization: 'Bearer ' + token,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          record_id: taste.record_id,
+          expected_record_version: taste.record_version
+        })
+      });
+      await client.logout();
+      await client.login({
+        recoveryKey: recovery.display,
+        vaultRecoveryKey: payload.recoveryDisplay,
+        passphrase: payload.passphrase
+      });
+      let syncError = null;
+      try {
+        await client.syncNow();
+      } catch (e) {
+        syncError = e && e.message ? e.message : 'error';
+      }
+      const afterConflict = await client.downloadAndDecryptRecords();
+      const stillGone = !afterConflict.find((row) => row.record_type === 'taste_profile');
+      const local = await chrome.storage.local.get(['csi_taste_profile', 'csi_sync_client_meta']);
+      await client.resolveSyncConflict({ choice: 'local' });
+      const afterKeep = await client.downloadAndDecryptRecords();
+      const restored = afterKeep.find((row) => row.record_type === 'taste_profile');
+
+      // Local deletion while signed out.
+      await chrome.storage.local.set({
+        csi_taste_profile: {
+          schemaVersion: 2,
+          enabled: true,
+          goals: ['daytime-focus'],
+          updatedAt: 4,
+          rev: 4,
+          boughtBefore: {}
+        }
+      });
+      await client.syncNow();
+      await client.logout();
+      await chrome.storage.local.remove('csi_taste_profile');
+      await client.login({
+        recoveryKey: recovery.display,
+        vaultRecoveryKey: payload.recoveryDisplay,
+        passphrase: payload.passphrase
+      });
+      let deleteSyncError = null;
+      try {
+        await client.syncNow();
+      } catch (e) {
+        deleteSyncError = e && e.message ? e.message : 'error';
+      }
+      const cleared = await chrome.storage.local.get('csi_taste_profile');
+      await client.resolveSyncConflict({ choice: 'remote' });
+      const afterRemote = await chrome.storage.local.get('csi_taste_profile');
+      await client.logout();
+      return {
+        deleteStatus: del.status,
+        accountId: reg.accountId,
+        syncError: syncError,
+        stillGone: stillGone,
+        localKept: !!(
+          local.csi_taste_profile &&
+          local.csi_taste_profile.goals &&
+          local.csi_taste_profile.goals[0] === 'relaxation'
+        ),
+        reconcilePending: !!(local.csi_sync_client_meta && local.csi_sync_client_meta.reconcile_pending),
+        restoredGoal:
+          restored && restored.payload && restored.payload.goals
+            ? restored.payload.goals[0]
+            : null,
+        deleteSyncError: deleteSyncError,
+        stayedCleared: cleared.csi_taste_profile == null,
+        remoteRestored:
+          afterRemote.csi_taste_profile &&
+          afterRemote.csi_taste_profile.goals &&
+          afterRemote.csi_taste_profile.goals[0] === 'daytime-focus'
+      };
+    }, { passphrase: PASSPHRASE, recoveryDisplay: accountA.recoveryDisplay });
+    assert(resurrection.deleteStatus === 200, 'remote profile deleted before re-login');
+    assert(resurrection.syncError === 'conflict', 're-login does not silently resurrect a deleted profile');
+    assert(resurrection.stillGone, 'conflict leaves the remote deletion in place');
+    assert(resurrection.localKept, 'conflict keeps the local profile');
+    assert(resurrection.restoredGoal === 'relaxation', 'keep local uploads after reconcile');
+    assert(resurrection.deleteSyncError === 'conflict', 'local delete while signed out conflicts on login');
+    assert(resurrection.stayedCleared, 'signed-out delete conflict keeps local cleared');
+    assert(resurrection.remoteRestored, 'keep remote restores after signed-out delete');
+
+    // Two-account isolation: A and B cannot read each other's wraps via the API.
+    const isolation = await sw2(async (payload) => {
+      const vault = self.CSI.syncVault;
+      const client = self.CSI.syncClient;
+      const sc = self.CSI.syncCrypto;
+      let status = await vault.status();
+      if (!status.unlocked) {
+        await vault.unlockWithPassphrase(payload.passphrase);
+      }
+      const recoveryA = await sc.generateRecoveryKey();
+      const a = await client.enableAndRegister({
+        recoveryKey: recoveryA.display,
+        vaultRecoveryKey: payload.recoveryDisplay,
+        passphrase: payload.passphrase
+      });
+      await client.syncLocalWraps();
+      await client.syncNow();
+      const wrapsA = await client.downloadKeyWraps();
+      const recordsA = await client.downloadRecords();
+      const bearerA = await chrome.storage.session.get('csi_sync_client_bearer');
+      const tokenA =
+        bearerA && bearerA.csi_sync_client_bearer
+          ? bearerA.csi_sync_client_bearer.token
+          : null;
+      await client.logout();
+
+      // Second vault/account on the same device profile is simulated by a fresh
+      // register after logout; uses a new recovery key for auth subject.
+      const recoveryB = await sc.generateRecoveryKey();
+      const b = await client.enableAndRegister({
+        recoveryKey: recoveryB.display,
+        vaultRecoveryKey: payload.recoveryDisplay,
+        passphrase: payload.passphrase
+      });
+      await client.syncLocalWraps();
+      await client.syncNow();
+      const wrapsB = await client.downloadKeyWraps();
+      const recordsB = await client.downloadRecords();
+      // A's prior bearer must not authorize reads after logout / account switch.
+      let staleStatus = null;
+      if (tokenA) {
+        const base = (await chrome.storage.local.get('csi_api_base')).csi_api_base;
+        const res = await fetch(String(base).replace(/\/+$/, '') + '/api/sync/key-wraps?limit=10', {
+          headers: {
+            Accept: 'application/json',
+            Authorization: 'Bearer ' + tokenA
+          }
+        });
+        staleStatus = res.status;
+      }
+      const idsA = recordsA.map((row) => row.record_id);
+      const idsB = recordsB.map((row) => row.record_id);
+      const overlap = idsA.filter((id) => idsB.indexOf(id) !== -1);
+      return {
+        accountA: a.accountId,
+        accountB: b.accountId,
+        wrapsA: wrapsA.length,
+        wrapsB: wrapsB.length,
+        recordsA: idsA.length,
+        recordsB: idsB.length,
+        overlap: overlap.length,
+        distinct: a.accountId !== b.accountId,
+        staleStatus: staleStatus
+      };
+    }, { passphrase: PASSPHRASE, recoveryDisplay: accountA.recoveryDisplay });
+    assert(isolation.distinct, 'two accounts are distinct');
+    assert(isolation.wrapsA >= 1, 'account A uploaded wraps');
+    assert(isolation.wrapsB >= 1, 'account B uploaded wraps');
+    assert(isolation.recordsA >= 1, 'account A uploaded records');
+    assert(isolation.recordsB >= 1, 'account B uploaded records');
+    assert(isolation.overlap === 0, 'account B records do not include account A record ids');
+    assert(
+      isolation.staleStatus === 401 || isolation.staleStatus === 403,
+      'prior account bearer is rejected after logout'
+    );
+
+    console.log('e2e-sync-chrome: OK');
+  } finally {
+    if (browser) {
+      try {
+        await browser.close();
+      } catch (e) {
+        /* ignore */
+      }
+    }
+    try {
+      server.child.kill('SIGTERM');
+    } catch (e) {
+      /* ignore */
+    }
+  }
+}
+
+main().catch((err) => {
+  console.error('e2e-sync-chrome FAILED:', err && err.stack ? err.stack : err);
+  process.exit(1);
+});

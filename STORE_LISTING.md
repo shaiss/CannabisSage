@@ -7,11 +7,15 @@ Use this copy when submitting **v1.3+** to the Chrome Web Store. Keep claims fac
 | Field | Value |
 | --- | --- |
 | **Name** | CannabisSage |
-| **Version** | 1.3.34 |
+| **Version** | 1.3.35 |
 | **Category** | Shopping (or Productivity) |
 | **Language** | English |
 | **Support email** | support@cannabissage.app |
 | **Single purpose** | Surface cannabinoid/terpene details on supported dispensary listings and product pages and compare products. Optional Pro tools (filters, taste-map match) are coming soon; there is no live checkout yet. |
+
+## Release notes (v1.3.35)
+
+Optional encrypted sync is available when you turn it on. Sync stays off until you opt in. One sync runs when you enable sync or sign in; later changes upload when you choose Sync now. Sync is not continuous automatic backup. You can export a local copy and delete synced data from the extension. Privacy copy and store disclosures match that opt-in sync. The sync API stays disabled unless the server flag is enabled. No new permissions.
 
 ## Release notes (v1.3.34)
 
@@ -72,7 +76,7 @@ Free features:
 • Hover tooltips and basic chem badges
 • Compare tray (up to 3 products)
 • Product detail panel on supported menus
-- Optional on-device taste profile (opt-in; stays on device unless you turn on optional sync when available)
+- Optional on-device taste profile (opt-in; stays on device unless you turn on optional sync)
 
 Pro features (coming soon; not available for purchase yet):
 • Taste-map match, listing filters & sort
@@ -93,7 +97,7 @@ What it does not do
 • Remote code / sideloaded plugins
 
 Privacy
-- See PRIVACY.md - retailer page reads, optional license email if you already have a Pro key, on-device storage; optional encrypted sync when available (off by default; can include encrypted product names and URLs from compare/save)
+- See PRIVACY.md - retailer page reads, optional license email if you already have a Pro key, on-device storage; optional encrypted sync (off by default until you turn it on; can include encrypted product names and URLs from compare/save)
 
 Packaging
 • Upload the zip from ./scripts/pack-extension.sh
@@ -135,11 +139,11 @@ Inject UI on Trulieve shopd listings/PDPs under `/shopd/*` (Wave 1: Limerick PA,
 
 ### Host permission: CannabisSage site (`https://cannabissage.app/*`, `https://cannabissage.vercel.app/*`)
 
-Call entitlement activate/validate APIs. Manage may open the account page on the production origin (`cannabissage.app`; `cannabissage.vercel.app` kept as Vercel fallback); a stored license key is included in the URL fragment. Upgrade does not open the website. Cards are never entered in the extension.
+Call entitlement activate/validate APIs. Manage may open the account page on the production origin (`cannabissage.app`; `cannabissage.vercel.app` kept as Vercel fallback); a stored license key is included in the URL fragment. Upgrade does not open the website. Cards are never entered in the extension. If the user opts in to sync, the extension also sends encrypted records and encrypted key wraps to the CannabisSage API and can delete that synced data when asked.
 
 ### Permission: `storage`
 
-Persist compare tray, saved products and the on-device restock/deal digest, taste-map prefs, filters, TTL cache, denylist/partners caches, and Pro license entitlement on device.
+Persist compare tray, saved products and the on-device restock/deal digest, taste-map prefs, filters, TTL cache, denylist/partners caches, and Pro license entitlement on device. If you turn on optional sync, also store sync status metadata and encrypted key wraps on device.
 
 ## Single purpose statement
 
@@ -151,14 +155,14 @@ Enhance supported cannabis retailer listing and detail pages by displaying retai
 
 - All extension logic ships inside the package.
 - No eval of remote scripts; adapters are in-repo only.
-- Network: retailer HTML fetches + CannabisSage entitlement HTTPS API + remote denylist JSON (config only) + partner registry JSON (`/partners.json`, config only) + user-initiated navigation from Manage to the CannabisSage account page (a stored license key travels in the URL fragment). Coming-soon copy stays in the extension and does not open the website. There is no live checkout yet. The same partners file feeds the landing Supported list. Not remote extension code.
+- Network: retailer HTML fetches + CannabisSage entitlement HTTPS API + remote denylist JSON (config only) + partner registry JSON (`/partners.json`, config only) + user-initiated navigation from Manage to the CannabisSage account page (a stored license key travels in the URL fragment). After the user opts in to sync, the extension also sends encrypted records and encrypted key wraps to the CannabisSage sync API. Coming-soon copy stays in the extension and does not open the website. There is no live checkout yet. The same partners file feeds the landing Supported list. Not remote extension code.
 
 ## Human steps remaining
 
 1. Chrome Web Store developer account.
 2. Deploy `web/` (Vercel), configure Stripe test→live, webhooks, Customer Portal.
 3. Confirm `extension/data/config.json` + published manifest hosts for `https://cannabissage.app` and `https://cannabissage.vercel.app`. The store package has no localhost hosts. For local `web/` entitlement, run `scripts/prepare-unpacked-dev.sh` and load `dist/unpacked-dev`, then set `chrome.storage.local.csi_api_base` to `http://localhost:3000`.
-4. Upload `dist/cannabis-sage-1.3.34.zip` (includes Curaleaf KOP Sweed + iHeartJane RISE + Beyond Hello West Chester + Dutchie Liberty + Trulieve shopd Limerick).
+4. Upload `dist/cannabis-sage-1.3.35.zip` (includes Curaleaf KOP Sweed + iHeartJane RISE + Beyond Hello West Chester + Dutchie Liberty + Trulieve shopd Limerick).
 5. Paste copy + permission justifications; host `PRIVACY.md` on HTTPS.
 6. Screenshots; privacy questionnaire; submit (age-restricted vertical; no medical claims).
 

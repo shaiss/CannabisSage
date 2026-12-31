@@ -16,7 +16,8 @@ import {
   requireActiveSession,
   clientIp,
   syncDisabledResponse,
-  verifyAuthProof
+  verifyAuthProof,
+  allowRate
 } from '@/lib/sync-auth';
 
 export const dynamic = 'force-dynamic';
@@ -35,18 +36,18 @@ export async function POST(req: NextRequest) {
 
   try {
     const ip = clientIp(req);
-    if (!getIpRateLimiter().check(`rotate:ip:${ip}`)) {
+    if (!(await allowRate(getIpRateLimiter(), `rotate:ip:${ip}`))) {
       return noStoreJson(SyncAuthErrors.tooMany, 429);
     }
 
     const auth = await requireActiveSession(req);
     if (!auth.ok) return auth.response;
 
-    if (!getSubjectRateLimiter().check(`rotate:account:${auth.session.accountId}`)) {
+    if (!(await allowRate(getSubjectRateLimiter(), `rotate:account:${auth.session.accountId}`))) {
       return noStoreJson(SyncAuthErrors.tooMany, 429);
     }
 
-    if (!getGlobalRateLimiter().check('rotate:global')) {
+    if (!(await allowRate(getGlobalRateLimiter(), 'rotate:global'))) {
       return noStoreJson(SyncAuthErrors.tooMany, 429);
     }
 

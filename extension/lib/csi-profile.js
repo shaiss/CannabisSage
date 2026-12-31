@@ -1,9 +1,9 @@
 /**
  * Opt-in local taste profile (Free). Structured shopping prefs only.
- * Storage and network live in csi-storage.js — this file is schema + merge.
+ * Storage and network live in csi-storage.js -- this file is schema + merge.
  *
  * Schema v2 (#73 PR A). v1 migrates once on load/import.
- * avoidEffects is stored and shown only — never used in scoring.
+ * avoidEffects is stored and shown only -- never used in scoring.
  */
 (function (global) {
   'use strict';
@@ -60,7 +60,7 @@
   const TIME_OF_USE = Object.freeze(['daytime', 'evening', 'bedtime']);
   const THC_PREF = Object.freeze(['moderate', 'high', 'terps-first', 'low-thc-high-cbd']);
   const MINORS = Object.freeze(['cbd', 'cbn', 'cbg']);
-  // Stored and shown only — never used in scoring (see applyToTasteMap / picks).
+  // Stored and shown only -- never used in scoring (see applyToTasteMap / picks).
   const AVOID_EFFECTS = Object.freeze([
     'couch-lock',
     'racy',
@@ -137,16 +137,16 @@
     /^\/embedded-menu\/liberty-norristown\/product\/[^/]+\/?$/i;
   /** Fallback when shopd adapter is not loaded. */
   const SHOPD_PRODUCT_RE = /^\/shopd\/product\/[^/]+\/?$/i;
-  /** Fallback when iHeartJane adapter is not loaded — Beyond Hello West Chester only. */
+  /** Fallback when iHeartJane adapter is not loaded -- Beyond Hello West Chester only. */
   const BH_VERIFIED_PRODUCT_RE =
     /^\/pennsylvania-dispensaries\/west-chester\/medical-menu\/menu\/products\/\d+\/[^/]+\/?$/i;
-  /** Fallback when Curaleaf adapter is not loaded — KOP slug only. */
+  /** Fallback when Curaleaf adapter is not loaded -- KOP slug only. */
   const CURALEAF_VERIFIED_PRODUCT_RE =
     /^\/shop\/pennsylvania\/curaleaf-pa-king-of-prussia\/menu\/[^/]+\/[^/]+\/?$/i;
 
   const COPY = Object.freeze({
     title: 'Local taste profile',
-    hint: 'Optional and Free. Stored on this device only. Nothing is saved until you turn it on. Turning off stops using the profile; Delete wipes it. Structured chem fields — not a notes field.',
+    hint: 'Optional and Free. Stays on this device unless you turn on optional sync. Nothing is saved until you turn it on. Turning off stops using the profile; Delete wipes it. Structured chem fields -- not a notes field.',
     enable: 'Save a local taste profile',
     forms: 'Forms',
     formats: 'Formats',
@@ -176,7 +176,7 @@
     dayRatio: 'Daytime CBD:THC ratio',
     flowerMethod: 'Flower method',
     vapeHardware: 'Vape hardware',
-    // avoidEffects: stored and shown only — never used in scoring.
+    // avoidEffects: stored and shown only -- never used in scoring.
     avoidEffects: 'Skip list (shown only)',
     dealTier: 'Deal listing',
     dealsOnly: 'Deals only',
@@ -699,7 +699,7 @@
   }
 
   /**
-   * Hard ceiling for profile.rev — well below Number.MAX_SAFE_INTEGER so
+   * Hard ceiling for profile.rev -- well below Number.MAX_SAFE_INTEGER so
    * rev + 1 never loses precision / freezes the counter (2^53 trap).
    * Import slack: an incoming rev more than this far above stored is treated
    * as forged and ignored when bumping (advance from stored only).
@@ -739,7 +739,7 @@
    * Next commit rev under the write lock.
    * newRev = max(stored, adoptedIncoming) + 1, never above REV_HARD_CAP.
    * If incoming > stored + REV_IMPORT_SLACK, ignore incoming and advance from
-   * stored only — so a forged huge import rev cannot freeze the counter.
+   * stored only -- so a forged huge import rev cannot freeze the counter.
    */
   function nextRev(storedRev, incomingRev) {
     const stored = coerceRev(storedRev).value;
@@ -837,12 +837,12 @@
       return fail('enabled must be boolean');
     }
 
-    // Bare disable / empty load — no field payload.
+    // Bare disable / empty load -- no field payload.
     if (working.enabled !== true && !hasProfileFields(working)) {
       return { ok: true, value: { enabled: false } };
     }
 
-    // Fields without an explicit boolean mean "not opted in" — reject rather than store.
+    // Fields without an explicit boolean mean "not opted in" -- reject rather than store.
     if (working.enabled == null) {
       return fail('profile is not enabled');
     }
@@ -861,7 +861,7 @@
     if (timeOfUse.error) return fail(timeOfUse.error);
     const minors = strictEnumList(working.minors, MINORS, 'minor');
     if (minors.error) return fail(minors.error);
-    // avoidEffects: stored and shown only — never used in scoring.
+    // avoidEffects: stored and shown only -- never used in scoring.
     const avoidEffects = strictEnumList(working.avoidEffects, AVOID_EFFECTS, 'avoidEffect');
     if (avoidEffects.error) return fail(avoidEffects.error);
     const watched = strictEnumList(working.watchedStores, STORE_IDS, 'watched store');
@@ -969,7 +969,7 @@
       avoidTerpenes: avoid.values,
       minors: minors.values,
       budget: budget.value,
-      // avoidEffects: stored and shown only — never used in scoring.
+      // avoidEffects: stored and shown only -- never used in scoring.
       avoidEffects: avoidEffects.values,
       dayRatio: working.dayRatio || null,
       flowerMethod: working.flowerMethod || null,
@@ -1023,7 +1023,7 @@
     if (!diff || !diff.ok) return [];
     return (diff.changes || []).map((c) => {
       if (c.key === '_') return 'Create a new local profile from this file.';
-      // Note only — do not echo forged numeric rev (and never into host DOM).
+      // Note only -- do not echo forged numeric rev (and never into host DOM).
       if (c.key === 'rev' && c.to === 'abnormal') {
         return 'rev: incoming revision is abnormal and will not be adopted';
       }
@@ -1121,7 +1121,7 @@
       )
     );
     (profile.avoidTerpenes || []).forEach((name) => avoid.add(name));
-    // avoidEffects is intentionally ignored here — stored/shown only, never scoring.
+    // avoidEffects is intentionally ignored here -- stored/shown only, never scoring.
     return {
       ...tasteMap,
       preferredTerpenes,

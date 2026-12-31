@@ -167,6 +167,40 @@ const migrationBody = stripSqlComments(migration);
 assertAscii('003_sync.sql', migration);
 assertAscii('003_sync.dry-run.sql', dryRun);
 assertAscii('smoke-sync-schema.mjs', fs.readFileSync(path.join(__dirname, 'smoke-sync-schema.mjs'), 'utf8'));
+const limitsMigration = readWeb('db/migrations/005_sync_limits.sql');
+assertAscii('005_sync_limits.sql', limitsMigration);
+assert(
+  /FOR UPDATE SKIP LOCKED/.test(limitsMigration),
+  '005_sync_limits.sql must skip locked expired rate-limit rows during cleanup'
+);
+const deletedSubjectsMigration = readWeb('db/migrations/006_sync_deleted_subjects.sql');
+assertAscii('006_sync_deleted_subjects.sql', deletedSubjectsMigration);
+assert(
+  /sync_deleted_auth_subjects/.test(deletedSubjectsMigration) &&
+    /sync_auth_remember_deleted_subject/.test(deletedSubjectsMigration) &&
+    /sync_auth_lookup_deleted_subject/.test(deletedSubjectsMigration) &&
+    /sync_auth_forget_deleted_subject/.test(deletedSubjectsMigration) &&
+    /sync_auth_delete_account_remembering/.test(deletedSubjectsMigration),
+  '006_sync_deleted_subjects.sql must retain, forget, and atomically delete with remembered subjects'
+);
+const deletedSubjectsReuseMigration = readWeb('db/migrations/007_sync_deleted_subjects_reuse.sql');
+assertAscii('007_sync_deleted_subjects_reuse.sql', deletedSubjectsReuseMigration);
+assert(
+  /PRIMARY KEY \(auth_subject, account_id\)/.test(deletedSubjectsReuseMigration) &&
+    /sync_auth_lookup_deleted_subject/.test(deletedSubjectsReuseMigration) &&
+    /NOT APPLIED AUTOMATICALLY/.test(deletedSubjectsReuseMigration),
+  '007_sync_deleted_subjects_reuse.sql must key retained markers by subject and account'
+);
+const deletedSubjectsRetentionMigration = readWeb(
+  'db/migrations/008_sync_deleted_subjects_retention.sql'
+);
+assertAscii('008_sync_deleted_subjects_retention.sql', deletedSubjectsRetentionMigration);
+assert(
+  /sync_auth_prune_deleted_subjects/.test(deletedSubjectsRetentionMigration) &&
+    /INTERVAL '90 days'/.test(deletedSubjectsRetentionMigration) &&
+    /NOT APPLIED AUTOMATICALLY/.test(deletedSubjectsRetentionMigration),
+  '008_sync_deleted_subjects_retention.sql must prune markers older than 90 days'
+);
 
 // Manual-apply convention (match 002): marked NOT APPLIED AUTOMATICALLY; db.ts must not auto-run it.
 assert(
@@ -276,8 +310,14 @@ assert(
 );
 
 assert(
-  /CREATE ROLE cannabissage_sync|cannabissage_sync LOGIN/i.test(migration),
-  '003_sync.sql must document least-privilege sync role creation'
+  /CREATE ROLE sync_app|sync_app LOGIN|CREATE ROLE cannabissage_sync|cannabissage_sync LOGIN/i.test(
+    migration
+  ),
+  '003_sync.sql must document least-privilege sync role creation (sync_app)'
+);
+assert(
+  /Canonical role name is sync_app|cannabissage_sync/i.test(migration),
+  '003_sync.sql must reconcile sync_app with the legacy cannabissage_sync name'
 );
 assert(
   /GRANT SELECT,\s*INSERT,\s*UPDATE,\s*DELETE ON/i.test(migration),

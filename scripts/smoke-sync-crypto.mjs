@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+globalThis.__CSI_SYNC_TEST_HOOKS__ = true;
 /**
  * Headless checks for extension/lib/csi-sync-crypto.js (WebCrypto via Node).
  * Run: node scripts/smoke-sync-crypto.mjs
@@ -57,6 +58,7 @@ function loadModule(clock) {
     atob: (s) => Buffer.from(s, 'base64').toString('binary'),
     Buffer,
     Date,
+    __CSI_SYNC_TEST_HOOKS__: true,
     globalThis: null
   };
   sandbox.globalThis = sandbox;
@@ -85,6 +87,7 @@ async function main() {
       btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
       atob: (s) => Buffer.from(s, 'base64').toString('binary'),
       Buffer,
+      __CSI_SYNC_TEST_HOOKS__: true,
       globalThis: null
     };
     sandbox.globalThis = sandbox;

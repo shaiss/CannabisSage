@@ -1,7 +1,7 @@
 /**
  * Offline MV3 sync vault lifecycle (local wraps + in-memory key ring).
  * Attaches CSI.syncVault. Requires CSI.syncCrypto. Makes no network calls.
- * Gated behind SYNC_VAULT_ENABLED (default false).
+ * Gated behind SYNC_VAULT_ENABLED (true in this release; sync still opt-in).
  */
 (function (global) {
   'use strict';
@@ -14,7 +14,7 @@
   const sc = CSI.syncCrypto;
 
   // Off by default: zero visible UI or behavior change until explicitly enabled.
-  const SYNC_VAULT_ENABLED = false;
+  const SYNC_VAULT_ENABLED = true;
 
   const STORAGE_KEY = 'csi_sync_vault';
   const SESSION_KEY = 'csi_sync_vault_session';
@@ -1368,6 +1368,41 @@
     });
   }
 
+  function pendingSyncKeys(opts) {
+    return enqueueOp(async function () {
+      assertEnabled();
+      opts = opts || {};
+      await requireUnlockedRing();
+      if (opts.passphrase == null) throw SyncVaultError('recovery_required');
+      const local = storageArea('local');
+      if (!local) throw SyncVaultError();
+      const got = await storageGet(local, 'csi_sync_vault_pending_rotation');
+      const pending = got.csi_sync_vault_pending_rotation;
+      if (!pending || !pending.account_id) throw SyncVaultError('not_configured');
+      const bound = await ensureMetaLoaded();
+      if (!bound || bound.account_id !== pending.account_id) {
+        throw SyncVaultError('conflict');
+      }
+      const passWraps = (pending.umk_wraps || [])
+        .map(deserializeUmkWrap)
+        .filter(function (w) {
+          return w.wrap_kind === 'passphrase';
+        });
+      if (!passWraps.length) throw SyncVaultError();
+      const umk = await sc.unwrapUmkWithPassphrase(passWraps[0], opts.passphrase);
+      const dekWraps = (pending.dek_wraps || []).map(deserializeDekWrap);
+      const deks = {};
+      for (let i = 0; i < dekWraps.length; i++) {
+        deks[dekWraps[i].dek_slot] = await sc.unwrapDek(dekWraps[i], umk);
+      }
+      return {
+        accountId: pending.account_id,
+        deks: deks,
+        dekKeyVersion: pending.dek_key_version
+      };
+    });
+  }
+
   function reencryptRecordsForPendingRotation(opts) {
     return enqueueOp(async function () {
       assertEnabled();
@@ -1946,12 +1981,17 @@
     }
     if (opts && opts.keepRecoveryDisplay) return;
     const displays = root.querySelectorAll
-      ? root.querySelectorAll('#csi-vault-recovery-display')
+      ? root.querySelectorAll('#csi-vault-recovery-display, #csi-sync-generated-recovery')
       : [];
     for (let i = 0; i < displays.length; i++) {
       displays[i].textContent = '';
+      if (displays[i].id === 'csi-sync-generated-recovery') displays[i].hidden = true;
     }
     if (root.id === 'csi-vault-recovery-display') root.textContent = '';
+    if (root.id === 'csi-sync-generated-recovery') {
+      root.textContent = '';
+      root.hidden = true;
+    }
   }
 
   /**
@@ -2197,6 +2237,7 @@
     pendingRotationMatchesRecovery: pendingRotationMatchesRecovery,
     pendingRotationInfo: pendingRotationInfo,
     reencryptRecordsForPendingRotation: reencryptRecordsForPendingRotation,
+    pendingSyncKeys: pendingSyncKeys,
     getUnlockedSyncKeys: getUnlockedSyncKeys,
     getStoredWraps: getStoredWraps,
     touchUnlocked: touchUnlocked,
@@ -2206,8 +2247,11 @@
     isExtensionInternalSender: isExtensionInternalSender,
     mountPopupUi: mountPopupUi,
     clearSensitiveInputs: clearSensitiveInputs,
-    probeSessionCryptoKeySupport: probeSessionCryptoKeySupport,
-    _testOnly: {
+    probeSessionCryptoKeySupport: probeSessionCryptoKeySupport
+  };
+
+  if (global.__CSI_SYNC_TEST_HOOKS__) {
+    CSI.syncVault._testOnly = {
       setEnabled: function (v) {
         enabledOverride = v === null ? null : !!v;
       },
@@ -2236,6 +2280,7 @@
       getMeta: function () {
         return meta;
       }
-    }
-  };
+    };
+  }
+
 })(typeof globalThis !== 'undefined' ? globalThis : this);

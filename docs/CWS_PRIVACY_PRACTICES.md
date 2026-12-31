@@ -14,9 +14,9 @@ Disclose conservatively. Do **not** answer No because the data is end-to-end
 encrypted. Encryption means CannabisSage cannot read contents; it does not change
 whether the category of data leaves the device when a user turns sync on.
 
-Sync is opt-in, off by default, and currently compiled/locked off
-(`SYNC_VAULT_ENABLED = false`). Until a shipped build lets any user enable sync,
-treat sync as unavailable for checkbox answers that depend on it.
+Sync is opt-in and off by default. From the release that lets any user enable
+sync in a shipped build, answer the sync-dependent categories below for that
+release. Authentication information remains Yes regardless of sync state.
 
 ## Single purpose
 
@@ -57,7 +57,7 @@ separate from license or checkout email.
 
 ### Website content
 
-- **Yes** only if a synced record contains product or page text taken from
+- **Yes** if a synced record contains product or page text taken from
   dispensary/retailer sites. Ids alone do not count.
 - From code: **Yes** once sync can be enabled. `compare` and `saved_watch` store
   product **names** (and compare also stores cannabinoid/terpene chemistry) taken
@@ -65,7 +65,7 @@ separate from license or checkout email.
 
 ### Web history
 
-- **Yes** only if a synced record contains URLs or page-visit timestamps.
+- **Yes** if a synced record contains URLs or page-visit timestamps.
 - From code: **Yes** once sync can be enabled. Product URLs appear in `compare`,
   `taste_profile.boughtBefore` keys, and `saved_watch`. Page-observation
   timestamps appear as `seenAt` on saved-watch observations. See appendix.
@@ -94,11 +94,12 @@ separate from license or checkout email.
 
 If you turn on optional sync, the extension also stores sync status information on
 your device, such as a random sync account identifier, and encrypted key wraps.
-While sync is set up, the extension keeps a local copy of the last synced data to
-merge changes (`csi_sync_client_bases`). That copy is stored unencrypted in
-extension storage. Delete synced data clears all of it; Delete profile clears
-only the taste profile part; other parts are replaced on the next successful
-sync. Unencrypted encryption keys are not stored in permanent extension storage.
+While sync is set up, the extension keeps an encrypted local copy of the last
+synced data to merge changes (`csi_sync_client_bases`). That copy is encrypted
+with your on-device sync keys before it is written to extension storage. Delete
+synced data clears all of it; Delete profile clears only the taste profile part;
+other parts are replaced on the next successful sync. Unencrypted encryption keys
+are not stored in permanent extension storage.
 
 ### Host: `https://cannabissage.app/*` (addition when sync ships)
 
@@ -272,9 +273,7 @@ Object. Normalized by `CSI.digest.normalizeWatch` (`extension/lib/csi-digest.js`
 | `saved_watch` | Yes (`name`) | Yes | Yes (`seenAt`) |
 
 Authentication information is **Yes** regardless of sync state because of the
-existing license-key flow. Once any user can enable sync in a shipped build:
-Health **Yes**, Website content **Yes**, Web history **Yes**, and (conservative)
-User activity **Yes**. This file does not set answers for builds where sync is
-locked off; those dashboard answers stay as currently published until the
-sync-enabling release. Confirm User activity against the live privacy page before
-enablement.
+existing license-key flow. From this sync-enabling release: Health **Yes**,
+Website content **Yes**, Web history **Yes**, and (conservative) User activity
+**Yes**. Authentication information stays **Yes** in every build. Confirm User
+activity against the live privacy page before flipping that checkbox.

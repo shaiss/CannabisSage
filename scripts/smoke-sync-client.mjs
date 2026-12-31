@@ -1594,15 +1594,6 @@ async function main() {
       rev: 20,
       boughtBefore: {}
     };
-    // Recreate against a server tombstone requires explicit forget/recreate intent.
-    await client.forgetRecordType('taste_profile');
-    chrome.storage.local._store.csi_taste_profile = {
-      schemaVersion: 2,
-      goals: ['calm'],
-      updatedAt: 20,
-      rev: 20,
-      boughtBefore: {}
-    };
     await client.syncNow();
     const beforeLimit = (await client.downloadAndDecryptRecords()).find(
       (row) => row.record_type === 'taste_profile'

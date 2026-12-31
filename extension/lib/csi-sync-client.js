@@ -2190,16 +2190,21 @@
             delete bases[recordId];
             delete tombstones[recordId];
             delete nonces[recordId];
-            await clearForgetPendingRecord(recordId);
+            // Keep recreate intent so a later local profile can restore_deleted
+            // against the server tombstone without an extra forgetRecordType.
+            await stateStore.addForgetPendingRecord(accountId, recordId);
             forgetPending = await stateStore.loadForgetPending();
             await persistStoreProgress();
             continue;
           }
-          // Intentional recreate only after forgetRecordType (local tombstone
-          // and/or forgetPending). A missing base alone is not intent.
+          // Intentional recreate: forgetPending, or a local tombstone that still
+          // matches the current server tombstone version (not a newer peer delete).
+          const localTomb = tombstones[recordId];
           const recreateIntent =
-            tombstones[recordId] != null ||
-            forgetPendingHas(forgetPending, recordId, accountId);
+            forgetPendingHas(forgetPending, recordId, accountId) ||
+            (localTomb != null &&
+              serverTomb != null &&
+              localTomb.version === serverTomb.version);
           if (recreateIntent && serverTomb) {
             const uploaded = await uploadRecordWithConflictMerge({
               recordId: recordId,
@@ -2215,6 +2220,7 @@
             // Drop recreate intent as soon as the server accepts restore_deleted
             // so a crash before local adopt cannot resurrect a later peer delete.
             await clearForgetPendingRecord(recordId);
+            delete tombstones[recordId];
             forgetPending = await stateStore.loadForgetPending();
             await adoptRestoreUpload(store, recordId, localValue, uploaded);
             continue;
@@ -2223,10 +2229,11 @@
         }
         // Require explicit recreate intent even when this device has no local
         // sync progress, so an interrupted restore cannot undo a newer delete.
+        const localTomb = tombstones[recordId];
         if (
           serverTomb &&
           (forgetPendingHas(forgetPending, recordId, accountId) ||
-            tombstones[recordId] != null)
+            (localTomb != null && localTomb.version === serverTomb.version))
         ) {
           const uploaded = await uploadRecordWithConflictMerge({
             recordId: recordId,
@@ -2240,6 +2247,7 @@
           });
           await assertStillUnlocked(startedGen);
           await clearForgetPendingRecord(recordId);
+          delete tombstones[recordId];
           forgetPending = await stateStore.loadForgetPending();
           await adoptRestoreUpload(store, recordId, localValue, uploaded);
           continue;

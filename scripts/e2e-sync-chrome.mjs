@@ -460,6 +460,139 @@ async function main() {
     assert(signedOut.bearer == null, 'sign-out clears bearer');
     assert(signedOut.profile && signedOut.profile.goals[0] === 'focus', 'sign-out keeps taste profile');
 
+    // After sign-out, a remote delete must not be silently resurrected on login.
+    // Local delete while signed out must conflict with remote on the next sync.
+    const resurrection = await sw2(async (payload) => {
+      const vault = self.CSI.syncVault;
+      const client = self.CSI.syncClient;
+      const sc = self.CSI.syncCrypto;
+      let status = await vault.status();
+      if (!status.configured) {
+        const prepared = await vault.prepareSetup();
+        await vault.completeSetup({
+          passphrase: payload.passphrase,
+          recoveryKeySavedConfirmed: true,
+          recoveryConfirm: prepared.recoveryDisplay
+        });
+        payload.recoveryDisplay = prepared.recoveryDisplay;
+      } else if (!status.unlocked) {
+        await vault.unlockWithPassphrase(payload.passphrase);
+      }
+      const recovery = await sc.generateRecoveryKey();
+      const reg = await client.enableAndRegister({
+        recoveryKey: recovery.display,
+        vaultRecoveryKey: payload.recoveryDisplay,
+        passphrase: payload.passphrase
+      });
+      await chrome.storage.local.set({
+        csi_taste_profile: {
+          schemaVersion: 2,
+          enabled: true,
+          goals: ['relaxation'],
+          updatedAt: 3,
+          rev: 3,
+          boughtBefore: {}
+        }
+      });
+      await client.syncNow();
+      const before = await client.downloadAndDecryptRecords();
+      const taste = before.find((row) => row.record_type === 'taste_profile');
+      const bearer = await chrome.storage.session.get('csi_sync_client_bearer');
+      const token =
+        bearer && bearer.csi_sync_client_bearer ? bearer.csi_sync_client_bearer.token : null;
+      const base = (await chrome.storage.local.get('csi_api_base')).csi_api_base;
+      const del = await fetch(String(base).replace(/\/+$/, '') + '/api/sync/records', {
+        method: 'DELETE',
+        headers: {
+          Accept: 'application/json',
+          Authorization: 'Bearer ' + token,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          record_id: taste.record_id,
+          expected_record_version: taste.record_version
+        })
+      });
+      await client.logout();
+      await client.login({
+        recoveryKey: recovery.display,
+        vaultRecoveryKey: payload.recoveryDisplay,
+        passphrase: payload.passphrase
+      });
+      let syncError = null;
+      try {
+        await client.syncNow();
+      } catch (e) {
+        syncError = e && e.message ? e.message : 'error';
+      }
+      const afterConflict = await client.downloadAndDecryptRecords();
+      const stillGone = !afterConflict.find((row) => row.record_type === 'taste_profile');
+      const local = await chrome.storage.local.get(['csi_taste_profile', 'csi_sync_client_meta']);
+      await client.resolveSyncConflict({ choice: 'local' });
+      const afterKeep = await client.downloadAndDecryptRecords();
+      const restored = afterKeep.find((row) => row.record_type === 'taste_profile');
+
+      // Local deletion while signed out.
+      await chrome.storage.local.set({
+        csi_taste_profile: {
+          schemaVersion: 2,
+          enabled: true,
+          goals: ['daytime-focus'],
+          updatedAt: 4,
+          rev: 4,
+          boughtBefore: {}
+        }
+      });
+      await client.syncNow();
+      await client.logout();
+      await chrome.storage.local.remove('csi_taste_profile');
+      await client.login({
+        recoveryKey: recovery.display,
+        vaultRecoveryKey: payload.recoveryDisplay,
+        passphrase: payload.passphrase
+      });
+      let deleteSyncError = null;
+      try {
+        await client.syncNow();
+      } catch (e) {
+        deleteSyncError = e && e.message ? e.message : 'error';
+      }
+      const cleared = await chrome.storage.local.get('csi_taste_profile');
+      await client.resolveSyncConflict({ choice: 'remote' });
+      const afterRemote = await chrome.storage.local.get('csi_taste_profile');
+      await client.logout();
+      return {
+        deleteStatus: del.status,
+        accountId: reg.accountId,
+        syncError: syncError,
+        stillGone: stillGone,
+        localKept: !!(
+          local.csi_taste_profile &&
+          local.csi_taste_profile.goals &&
+          local.csi_taste_profile.goals[0] === 'relaxation'
+        ),
+        reconcilePending: !!(local.csi_sync_client_meta && local.csi_sync_client_meta.reconcile_pending),
+        restoredGoal:
+          restored && restored.payload && restored.payload.goals
+            ? restored.payload.goals[0]
+            : null,
+        deleteSyncError: deleteSyncError,
+        stayedCleared: cleared.csi_taste_profile == null,
+        remoteRestored:
+          afterRemote.csi_taste_profile &&
+          afterRemote.csi_taste_profile.goals &&
+          afterRemote.csi_taste_profile.goals[0] === 'daytime-focus'
+      };
+    }, { passphrase: PASSPHRASE, recoveryDisplay: accountA.recoveryDisplay });
+    assert(resurrection.deleteStatus === 200, 'remote profile deleted before re-login');
+    assert(resurrection.syncError === 'conflict', 're-login does not silently resurrect a deleted profile');
+    assert(resurrection.stillGone, 'conflict leaves the remote deletion in place');
+    assert(resurrection.localKept, 'conflict keeps the local profile');
+    assert(resurrection.restoredGoal === 'relaxation', 'keep local uploads after reconcile');
+    assert(resurrection.deleteSyncError === 'conflict', 'local delete while signed out conflicts on login');
+    assert(resurrection.stayedCleared, 'signed-out delete conflict keeps local cleared');
+    assert(resurrection.remoteRestored, 'keep remote restores after signed-out delete');
+
     // Two-account isolation: A and B cannot read each other's wraps via the API.
     const isolation = await sw2(async (payload) => {
       const vault = self.CSI.syncVault;

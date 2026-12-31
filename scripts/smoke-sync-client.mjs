@@ -2421,6 +2421,165 @@ async function main() {
     );
   }
 
+  // Deterministic record ids + expected_version 0 would recreate a deleted
+  // remote row after logout clears local sync meta. Post-login reconcile must
+  // surface that as a conflict instead of a silent upload.
+  {
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const setup = await unlockVault(vault);
+    const recovery = await sc.generateRecoveryKey();
+    const reg = await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: setup.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'pre-logout',
+      updatedAt: 1,
+      rev: 1
+    };
+    await client.syncNow();
+    const tasteRow = (await client.downloadRecords()).find((row) => row.record_id);
+    assert(tasteRow && tasteRow.record_id, 'profile uploaded before logout');
+    const recordId = tasteRow.record_id;
+    const bearer = await client._testOnly.loadBearer();
+    const deleted = await api.fetchFn('https://cannabissage.app/api/sync/records', {
+      method: 'DELETE',
+      headers: {
+        Authorization: 'Bearer ' + bearer.token,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        record_id: recordId,
+        expected_record_version: tasteRow.record_version
+      })
+    });
+    assert(deleted.ok, 'remote profile deleted while this device still has a session');
+    // Prove create rules: expected_version 0 inserts when that deterministic id is free.
+    const resurrectProbe = await api.fetchFn('https://cannabissage.app/api/sync/records', {
+      method: 'PUT',
+      headers: {
+        Authorization: 'Bearer ' + bearer.token,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        record_id: recordId,
+        dek_slot: tasteRow.dek_slot,
+        key_version: tasteRow.key_version,
+        format_version: tasteRow.format_version || 1,
+        record_version: 1,
+        expected_record_version: 0,
+        nonce: tasteRow.nonce,
+        ciphertext: tasteRow.ciphertext
+      })
+    });
+    assert(resurrectProbe.ok, 'expected_version 0 recreates the same record id after delete');
+    api.state.records.get(reg.accountId).delete(recordId);
+    assert(
+      !api.state.records.get(reg.accountId).has(recordId),
+      'remote profile deleted again before logout'
+    );
+    await client.logout();
+    assert(
+      chrome.storage.local._store.csi_taste_profile.note === 'pre-logout',
+      'logout keeps the local taste profile'
+    );
+    assert(!(await client._testOnly.loadMeta()), 'logout clears local sync meta');
+    await client.login({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: setup.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    const metaAfterLogin = await client._testOnly.loadMeta();
+    assert(metaAfterLogin && metaAfterLogin.reconcile_pending, 'login marks reconcile pending');
+    const sender = { id: RUNTIME_ID };
+    const conflicted = await client.handleRuntimeMessage(
+      { type: 'CSI_SYNC_CLIENT', op: 'syncNow', payload: {} },
+      sender
+    );
+    assert(
+      conflicted && conflicted.error === 'conflict',
+      'post-logout local profile does not silently recreate a deleted remote'
+    );
+    assert(
+      !api.state.records.get(reg.accountId).has(recordId),
+      'conflict leaves the remote deletion in place'
+    );
+    const keptLocal = await client.handleRuntimeMessage(
+      { type: 'CSI_SYNC_CLIENT', op: 'resolveSyncConflict', payload: { choice: 'local' } },
+      sender
+    );
+    assert(keptLocal && keptLocal.ok === true, 'keep local resolves the resurrection conflict');
+    const restored = (await client.downloadAndDecryptRecords()).find(
+      (row) => row.record_type === 'taste_profile'
+    );
+    assert(
+      restored && restored.payload.note === 'pre-logout',
+      'keep local uploads the local profile after reconcile'
+    );
+    const st = await client.status();
+    assert(st.lastSuccessfulSyncAt, 'status reports last successful sync');
+    assert(st.hasUnsyncedLocalChanges === false, 'status reports no pending local changes');
+  }
+
+  // Local deletion while signed out must not silently restore remote on login.
+  {
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const setup = await unlockVault(vault);
+    const recovery = await sc.generateRecoveryKey();
+    await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: setup.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['focus'],
+      note: 'signed-out-delete',
+      updatedAt: 2,
+      rev: 2
+    };
+    await client.syncNow();
+    await client.logout();
+    delete chrome.storage.local._store.csi_taste_profile;
+    await client.login({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: setup.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    const sender = { id: RUNTIME_ID };
+    const conflicted = await client.handleRuntimeMessage(
+      { type: 'CSI_SYNC_CLIENT', op: 'syncNow', payload: {} },
+      sender
+    );
+    assert(
+      conflicted && conflicted.error === 'conflict',
+      'local delete while signed out conflicts with remote on login'
+    );
+    assert(
+      chrome.storage.local._store.csi_taste_profile == null,
+      'conflict keeps the local profile cleared'
+    );
+    const keptRemote = await client.handleRuntimeMessage(
+      { type: 'CSI_SYNC_CLIENT', op: 'resolveSyncConflict', payload: { choice: 'remote' } },
+      sender
+    );
+    assert(keptRemote && keptRemote.ok === true, 'keep remote resolves the signed-out delete conflict');
+    assert(
+      chrome.storage.local._store.csi_taste_profile &&
+        chrome.storage.local._store.csi_taste_profile.note === 'signed-out-delete',
+      'keep remote restores the remote profile'
+    );
+  }
+
   console.log(`smoke-sync-client: OK (${checks} checks)`);
 }
 

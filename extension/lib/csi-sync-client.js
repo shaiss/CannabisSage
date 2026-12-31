@@ -969,11 +969,15 @@
         { token: login.body.token, account_id: accountId }
       );
       await clearBearer();
+      // A brand-new register may seed the first upload. Logging into an
+      // existing account (HTTP 409) must reconcile before any silent upload.
       await saveMeta({
         account_id: accountId,
         auth_subject: authSubject,
         enabled_at: existing.enabled_at || Date.now(),
-        record_ids: existing.record_ids || null
+        record_ids: existing.record_ids || null,
+        reconcile_pending: reg.status === 409,
+        last_successful_sync_at: existing.last_successful_sync_at || null
       });
       await rebindVaultToAccount(accountId, opts);
       await assertStillUnlocked(startedGen);
@@ -1106,11 +1110,15 @@
     }
     try {
       await clearBearer();
+      // After login, download/reconcile before any create-upload. Local data
+      // with no known server base must not silently recreate a deleted row.
       await saveMeta({
         account_id: accountId,
         auth_subject: authSubject,
         enabled_at: meta.enabled_at || Date.now(),
-        record_ids: meta.record_ids || null
+        record_ids: meta.record_ids || null,
+        reconcile_pending: true,
+        last_successful_sync_at: meta.last_successful_sync_at || null
       });
       await saveBearer(pendingBearer);
       await clearConflictSnapshot();
@@ -2685,6 +2693,9 @@
           await persistStoreProgress();
           continue;
         }
+        // Post-login reconcile: local data with no server base must not
+        // recreate a deleted remote row via deterministic record ids.
+        if (meta.reconcile_pending) throw SyncClientError('conflict');
         const recordId =
           recordIds[store.recordType] ||
           (accountId ? await recordIdForStore(accountId, store.recordType) : randomRecordId());
@@ -2734,6 +2745,9 @@
           await persistStoreProgress();
           continue;
         }
+        // Post-login reconcile: a local clear made while signed out must not
+        // silently restore the remote row.
+        if (meta.reconcile_pending) throw SyncClientError('conflict');
         await assertStillUnlocked(startedGen);
         await commitLocalStore(
           store.key,
@@ -2820,6 +2834,11 @@
     }
     await assertStillUnlocked(startedGen);
     await persistStoreProgress();
+    const done = await loadMeta();
+    if (!done || done.account_id !== accountId) throw SyncClientError('not_configured');
+    done.reconcile_pending = false;
+    done.last_successful_sync_at = Date.now();
+    await saveMeta(done);
     return { ok: true, records: remote.length };
   }
 
@@ -3117,7 +3136,16 @@
     throw SyncClientError('delete_failed');
   }
 
-  function storeNeedsChoice(store, localValue, remoteRow, recordIds, versions, bases, tombstones) {
+  function storeNeedsChoice(
+    store,
+    localValue,
+    remoteRow,
+    recordIds,
+    versions,
+    bases,
+    tombstones,
+    reconcilePending
+  ) {
     const knownId = recordIds[store.recordType];
     const previouslySynced = !!(
       knownId &&
@@ -3125,7 +3153,7 @@
     );
     if (!remoteRow && localValue == null) return false;
     if (!remoteRow && localValue != null) {
-      if (!previouslySynced) return false;
+      if (!previouslySynced) return !!reconcilePending;
       const base = knownId ? bases[knownId] : undefined;
       return base === undefined || !payloadsEqual(localValue, base);
     }
@@ -3144,7 +3172,7 @@
           (tombstoned && remoteMatchesTombstone(tombstones[remoteRow.record_id], remoteRow));
         return !remoteUnchanged;
       }
-      return false;
+      return !!reconcilePending;
     }
     if (payloadsEqual(localValue, remoteRow.payload)) return false;
     const tombstoned = tombstones[remoteRow.record_id] != null;
@@ -3192,12 +3220,24 @@
     const bases = await loadBases();
     const tombstones = await loadTombstones();
     const stores = await syncStores();
+    const reconcilePending = !!meta.reconcile_pending;
     const conflicted = {};
     for (let i = 0; i < stores.length; i++) {
       const store = stores[i];
       const localValue = await readLocalStore(store.key);
       const remoteRow = remoteByType[store.recordType];
-      if (!storeNeedsChoice(store, localValue, remoteRow, recordIds, versions, bases, tombstones)) {
+      if (
+        !storeNeedsChoice(
+          store,
+          localValue,
+          remoteRow,
+          recordIds,
+          versions,
+          bases,
+          tombstones,
+          reconcilePending
+        )
+      ) {
         continue;
       }
       conflicted[store.recordType] = {
@@ -3263,6 +3303,7 @@
       await rememberConflictSnapshot();
       throw SyncClientError('conflict');
     }
+    const reconcilePending = !!meta.reconcile_pending;
     const types = Object.keys(snapshotVersions);
     for (let t = 0; t < types.length; t++) {
       const recordType = types[t];
@@ -3277,7 +3318,18 @@
       if (Object.prototype.hasOwnProperty.call(snapshotVersions, store.recordType)) continue;
       const localValue = await readLocalStore(store.key);
       const remoteRow = remoteByType[store.recordType];
-      if (storeNeedsChoice(store, localValue, remoteRow, recordIds, versions, bases, tombstones)) {
+      if (
+        storeNeedsChoice(
+          store,
+          localValue,
+          remoteRow,
+          recordIds,
+          versions,
+          bases,
+          tombstones,
+          reconcilePending
+        )
+      ) {
         await rememberConflictSnapshot();
         throw SyncClientError('conflict');
       }
@@ -3300,16 +3352,12 @@
       if (choice === 'remote') {
         if (!remoteRow) {
           const knownId = recordIds[store.recordType];
-          const previouslySynced = !!(
-            knownId &&
-            (versions[knownId] != null || bases[knownId] != null || tombstones[knownId] != null)
-          );
-          // A missing remote row is a deletion only for a store this account
-          // already synced. Unsynced local data stays on the device.
-          if (localValue != null && previouslySynced) {
+          // Keep remote accepts the deletion: clear local for snapshotted
+          // stores, including post-login orphans with no prior sync base.
+          if (localValue != null) {
             await commitLocalStore(store.key, localValue, null);
           }
-          if (knownId && previouslySynced) {
+          if (knownId) {
             delete versions[knownId];
             delete bases[knownId];
             delete tombstones[knownId];
@@ -3383,9 +3431,34 @@
     await saveAccountMap(LOCAL_TOMBSTONES_KEY, tombstones, accountId);
     await saveAccountMap(LOCAL_NONCES_KEY, nonces, accountId);
     latest.record_ids = recordIds;
+    latest.reconcile_pending = false;
+    latest.last_successful_sync_at = Date.now();
     await saveMeta(latest);
     await clearConflictSnapshot();
     return { ok: true, choice: choice };
+  }
+
+  async function hasUnsyncedLocalChanges(meta) {
+    if (!meta || !meta.account_id) return false;
+    const recordIds =
+      meta.record_ids && typeof meta.record_ids === 'object' ? meta.record_ids : {};
+    const versions = await loadVersions();
+    const bases = await loadBases();
+    const tombstones = await loadTombstones();
+    const stores = await syncStores();
+    for (let i = 0; i < stores.length; i++) {
+      const store = stores[i];
+      const localValue = await readLocalStore(store.key);
+      const knownId = recordIds[store.recordType];
+      if (knownId && tombstones[knownId] != null) return true;
+      if (localValue == null) {
+        if (knownId && (versions[knownId] != null || bases[knownId] != null)) return true;
+        continue;
+      }
+      if (!knownId || bases[knownId] === undefined) return true;
+      if (!payloadsEqual(localValue, bases[knownId])) return true;
+    }
+    return false;
   }
 
   async function status() {
@@ -3393,7 +3466,9 @@
       return {
         enabled: false,
         configured: false,
-        loggedIn: false
+        loggedIn: false,
+        lastSuccessfulSyncAt: null,
+        hasUnsyncedLocalChanges: false
       };
     }
     const meta = await loadMeta();
@@ -3421,12 +3496,25 @@
       !bearer.account_id ||
       bearer.account_id === meta.account_id;
     if (bearer && !accountMatch) await clearBearer();
+    const loggedIn = !!(bearer && bearer.token && accountMatch);
+    let unsynced = false;
+    if (loggedIn && unlocked && meta && meta.account_id) {
+      try {
+        unsynced = await hasUnsyncedLocalChanges(meta);
+      } catch (e) {
+        unsynced = false;
+      }
+    }
     return {
       enabled: true,
       configured: !!(meta && meta.auth_subject && meta.account_id),
-      loggedIn: !!(bearer && bearer.token && accountMatch),
+      loggedIn: loggedIn,
       accountId: meta && meta.account_id ? meta.account_id : null,
-      authSubject: meta && meta.auth_subject ? meta.auth_subject : null
+      authSubject: meta && meta.auth_subject ? meta.auth_subject : null,
+      lastSuccessfulSyncAt:
+        meta && meta.last_successful_sync_at ? meta.last_successful_sync_at : null,
+      hasUnsyncedLocalChanges: unsynced,
+      reconcilePending: !!(meta && meta.reconcile_pending)
     };
   }
 
@@ -3544,7 +3632,7 @@
     const hint = doc.createElement('p');
     hint.className = 'hint';
     hint.textContent =
-      'Optional encrypted sync stays off until you enable it here. Delete removes live server ciphertext for this account; it does not claim backups or point-in-time recovery history are erased.';
+      'Optional encrypted sync stays off until you enable it here. Changes upload only when you choose Sync now; sync is not automatic backup. Delete removes live server ciphertext for this account; it does not claim backups or point-in-time recovery history are erased.';
     section.appendChild(hint);
 
     const statusEl = doc.createElement('p');
@@ -3683,8 +3771,27 @@
           const s = resp.status;
           if (s.authSubject && !subjectInput.value) subjectInput.value = s.authSubject;
           if (!s.configured) statusEl.textContent = 'Sync: not configured';
-          else if (s.loggedIn) statusEl.textContent = 'Sync: logged in';
-          else statusEl.textContent = 'Sync: logged out';
+          else if (!s.loggedIn) statusEl.textContent = 'Sync: logged out';
+          else {
+            let line = 'Sync: logged in';
+            if (s.lastSuccessfulSyncAt) {
+              try {
+                line +=
+                  '. Last successful sync: ' +
+                  new Date(s.lastSuccessfulSyncAt).toLocaleString();
+              } catch (e) {
+                line += '. Last successful sync: recorded';
+              }
+            } else {
+              line += '. No successful sync yet';
+            }
+            if (s.hasUnsyncedLocalChanges) {
+              line += '. Local changes not yet synced; choose Sync now to upload.';
+            } else {
+              line += '. No local changes waiting to sync.';
+            }
+            statusEl.textContent = line;
+          }
           if (after) after();
         }
       );
@@ -3747,7 +3854,8 @@
           subjectInput.value = resp.result.authSubject;
         }
         sendOp('syncNow', {}, function () {
-          statusEl.textContent = 'Sync: enabled and synced';
+          statusEl.textContent =
+            'Sync: enabled. Later changes upload when you choose Sync now.';
         });
       });
     });
@@ -3763,14 +3871,15 @@
         passphrase: passphrase
       }, function () {
         sendOp('syncNow', {}, function () {
-          statusEl.textContent = 'Sync: logged in and synced';
+          statusEl.textContent =
+            'Sync: logged in. Later changes upload when you choose Sync now.';
         });
       });
     });
 
     syncBtn.addEventListener('click', function () {
       sendOp('syncNow', {}, function () {
-        statusEl.textContent = 'Sync: complete';
+        statusEl.textContent = 'Sync: complete. Changes upload when you choose Sync now.';
       });
     });
 

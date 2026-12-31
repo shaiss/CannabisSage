@@ -2591,6 +2591,56 @@ async function main() {
     assert(restored.ok, 'recreate after a repeated local delete syncs');
   }
 
+  {
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const prepared = await vault.prepareSetup();
+    await vault.completeSetup({
+      passphrase: PASSPHRASE,
+      recoveryKeySavedConfirmed: true,
+      recoveryConfirm: prepared.recoveryDisplay
+    });
+    const recovery = await sc.generateRecoveryKey();
+    await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: prepared.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'account-a',
+      updatedAt: 1,
+      rev: 1
+    };
+    await client.syncNow();
+    const recordId = (await client.downloadRecords())[0].record_id;
+    delete chrome.storage.local._store.csi_taste_profile;
+    await client.forgetRecordType('taste_profile');
+    await client.syncNow();
+    const state = chrome.storage.local._store.csi_sync_client_state;
+    const accountA = state.meta.account_id;
+    assert(
+      state.forgetPending &&
+        state.forgetPending.account_id === accountA &&
+        state.forgetPending.versions[recordId] === 1,
+      'account A keeps its observed tombstone version'
+    );
+    state.meta.account_id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    state.versions = {};
+    delete chrome.storage.local._store.csi_taste_profile;
+    await client.forgetRecordType('taste_profile');
+    const pending = chrome.storage.local._store.csi_sync_client_state.forgetPending;
+    assert(
+      pending &&
+        pending.account_id === 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' &&
+        pending.versions[recordId] === 0,
+      'a foreign account marker does not supply the tombstone version'
+    );
+  }
+
   console.log(`smoke-sync-client: OK (${checks} checks)`);
 }
 

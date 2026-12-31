@@ -2023,8 +2023,12 @@
       // version on recreate intent. A second local delete must not replace it
       // with 0, or a later recreate can never match the server tombstone.
       const pending = await stateStore.loadForgetPending();
+      const accountId = meta.account_id || null;
+      const pendingAccount = pending && pending.account_id ? pending.account_id : null;
       if (
         pending &&
+        accountId &&
+        pendingAccount === accountId &&
         pending.versions &&
         typeof pending.versions[recordId] === 'number' &&
         pending.versions[recordId] > 0

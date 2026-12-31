@@ -1393,15 +1393,15 @@
     createKeyRing: createKeyRing,
     deriveAuthProof: deriveAuthProof,
     deriveAuthSubject: deriveAuthSubject,
-    // Test helpers for frozen AAD vectors
-    _aad: {
+  };
+
+  if (global.__CSI_SYNC_TEST_HOOKS__) {
+    CSI.syncCrypto._aad = {
       keywrap: buildKeywrapAad,
       dekwrap: buildDekwrapAad,
       record: buildRecordAad
-    },
-    // Test-only wrap helpers that may accept a caller-supplied salt.
-    // Production wrap/rotation entry points always generate a fresh CSPRNG salt.
-    _testOnly: {
+    };
+    CSI.syncCrypto._testOnly = {
       wrapUmkWithPassphrase: function (opts) {
         return wrapUmkWithPassphraseInternal(opts, resolveSaltForTest);
       },
@@ -1411,6 +1411,6 @@
       wrapDek: function (opts) {
         return wrapDekInternal(opts, resolveSaltForTest);
       }
-    }
-  };
+    };
+  }
 })(typeof globalThis !== 'undefined' ? globalThis : this);

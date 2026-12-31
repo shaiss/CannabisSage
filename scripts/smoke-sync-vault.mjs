@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+globalThis.__CSI_SYNC_TEST_HOOKS__ = true;
 /**
  * Headless checks for extension/lib/csi-sync-vault.js (offline MV3 vault lifecycle).
  * Run: node scripts/smoke-sync-vault.mjs
@@ -263,6 +264,7 @@ function loadVault(chrome, clock) {
     Buffer,
     Date,
     chrome,
+    __CSI_SYNC_TEST_HOOKS__: true,
     globalThis: null
   };
   sandbox.globalThis = sandbox;

@@ -15,7 +15,8 @@ import {
   readJsonBody,
   sessionExpiryFromNow,
   syncDisabledResponse,
-  verifyAuthProof
+  verifyAuthProof,
+  allowRate
 } from '@/lib/sync-auth';
 
 export const dynamic = 'force-dynamic';
@@ -35,11 +36,11 @@ export async function POST(req: NextRequest) {
 
   try {
     const ip = clientIp(req);
-    if (!getIpRateLimiter().check(`login:ip:${ip}`)) {
+    if (!(await allowRate(getIpRateLimiter(), `login:ip:${ip}`))) {
       return noStoreJson(SyncAuthErrors.tooMany, 429);
     }
 
-    if (!getGlobalRateLimiter().check('login:global')) {
+    if (!(await allowRate(getGlobalRateLimiter(), 'login:global'))) {
       return noStoreJson(SyncAuthErrors.tooMany, 429);
     }
 
@@ -53,7 +54,7 @@ export async function POST(req: NextRequest) {
       return noStoreJson(SyncAuthErrors.badRequest, 400);
     }
 
-    if (!getSubjectRateLimiter().check(`login:subject:${authSubject}`)) {
+    if (!(await allowRate(getSubjectRateLimiter(), `login:subject:${authSubject}`))) {
       return noStoreJson(SyncAuthErrors.tooMany, 429);
     }
 

@@ -1,4 +1,5 @@
-import { getSyncDb, type SyncSql } from './sync-db';
+import { createHmac, createHash, timingSafeEqual } from 'crypto';
+import { getSyncDb, syncDatabaseUrl, type SyncSql } from './sync-db';
 import {
   base64UrlDecode,
   base64UrlEncode,
@@ -21,6 +22,12 @@ export const MAX_RECORD_PAGE_BYTES = Math.floor(2.5 * 1024 * 1024);
 export const PBKDF2_MIN_ITERATIONS = 600000;
 export const PBKDF2_MAX_ITERATIONS = 10000000;
 export const SALT_B64URL_LENGTH = 22; // 16 bytes base64url-unpadded
+/** Hard cap on wrapped UMK / DEK ciphertext bytes (32-byte key + 16-byte tag + headroom). */
+export const MAX_WRAPPED_KEY_BYTES = 128;
+/** Per-account live record quota (ciphertext rows, not including wraps). */
+export const MAX_RECORDS_PER_ACCOUNT = 256;
+/** Reject repeated identical list cursors that would loop forever. */
+export const MAX_IDENTICAL_CURSOR_REPEATS = 2;
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -318,8 +325,67 @@ export function fitRecordPageBytes(
 export function parseListCursor(value: unknown): string | null {
   if (value === undefined || value === null || value === '') return null;
   if (typeof value !== 'string') return null;
-  if (value.length > 200) return null;
+  if (value.length > 512) return null;
   return value;
+}
+
+function cursorHmacSecret(): Buffer {
+  const explicit = (process.env.SYNC_CURSOR_HMAC_SECRET || '').trim();
+  if (explicit) return createHash('sha256').update(explicit, 'utf8').digest();
+  const dbUrl = syncDatabaseUrl() || 'sync-cursor-dev';
+  return createHash('sha256').update('cs-sync-cursor|' + dbUrl, 'utf8').digest();
+}
+
+/**
+ * Opaque list cursor: base64url(payload) + '.' + base64url(hmac).
+ * Payload is account-bound so a stolen cursor cannot be reused cross-account.
+ */
+export function encodeOpaqueCursor(
+  accountId: string,
+  kind: 'uuid' | 'dek',
+  raw: string | null
+): string | null {
+  if (!raw) return null;
+  const payload = Buffer.from(
+    JSON.stringify({ a: accountId, k: kind, c: raw }),
+    'utf8'
+  );
+  const sig = createHmac('sha256', cursorHmacSecret()).update(payload).digest();
+  return base64UrlEncode(payload) + '.' + base64UrlEncode(sig);
+}
+
+export function decodeOpaqueCursor(
+  accountId: string,
+  kind: 'uuid' | 'dek',
+  value: unknown
+): { ok: true; cursor: string | null } | { ok: false } {
+  if (value === undefined || value === null || value === '') {
+    return { ok: true, cursor: null };
+  }
+  if (typeof value !== 'string' || value.length > 512) return { ok: false };
+  const parts = value.split('.');
+  if (parts.length !== 2) return { ok: false };
+  const payload = base64UrlDecode(parts[0]);
+  const sig = base64UrlDecode(parts[1]);
+  if (!payload || !sig || sig.length !== 32) return { ok: false };
+  const expected = createHmac('sha256', cursorHmacSecret()).update(payload).digest();
+  if (expected.length !== sig.length || !timingSafeEqual(expected, sig)) return { ok: false };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(payload.toString('utf8'));
+  } catch {
+    return { ok: false };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { ok: false };
+  const obj = parsed as Record<string, unknown>;
+  if (obj.a !== accountId || obj.k !== kind || typeof obj.c !== 'string') return { ok: false };
+  if (kind === 'uuid') {
+    if (!isCanonicalUuid(obj.c)) return { ok: false };
+    return { ok: true, cursor: obj.c };
+  }
+  const dek = parseDekListCursorRaw(obj.c);
+  if (!dek.ok) return { ok: false };
+  return { ok: true, cursor: dek.cursor };
 }
 
 /** UUID list cursor for key-wraps and records. Absent cursor is ok. */
@@ -335,14 +401,10 @@ export function parseUuidListCursor(
 
 const DEK_CURSOR_PART_RE = /^(0|[1-9][0-9]*)$/;
 
-/** Composite dek_slot:umk_key_version:dek_key_version cursor. Absent cursor is ok. */
-export function parseDekListCursor(
-  value: unknown
+function parseDekListCursorRaw(
+  value: string
 ): { ok: true; cursor: string | null } | { ok: false } {
-  if (value === undefined || value === null || value === '') {
-    return { ok: true, cursor: null };
-  }
-  if (typeof value !== 'string' || value.length > 200) return { ok: false };
+  if (value.length > 200) return { ok: false };
   const parts = value.split(':');
   if (parts.length !== 3) return { ok: false };
   if (
@@ -358,6 +420,17 @@ export function parseDekListCursor(
   if (parseDekSlot(slot) === null) return { ok: false };
   if (parsePgInt(umk) === null || parsePgInt(dek) === null) return { ok: false };
   return { ok: true, cursor: value };
+}
+
+/** Composite dek_slot:umk_key_version:dek_key_version cursor. Absent cursor is ok. */
+export function parseDekListCursor(
+  value: unknown
+): { ok: true; cursor: string | null } | { ok: false } {
+  if (value === undefined || value === null || value === '') {
+    return { ok: true, cursor: null };
+  }
+  if (typeof value !== 'string') return { ok: false };
+  return parseDekListCursorRaw(value);
 }
 
 export function parseByteField(
@@ -533,7 +606,7 @@ function createDbSyncDataStore(): SyncDataStore {
       const results = await tenantTransaction(accountId, (sql) => [
         sql`
           SELECT pg_advisory_xact_lock(
-            hashtext(${accountId} || ':key-wrap:' || ${row.wrapKind} || ':' || ${String(row.keyVersion)})
+            hashtext(${accountId} || ':key-wrap:' || ${row.wrapKind})
           )
         `,
         sql`
@@ -546,11 +619,17 @@ function createDbSyncDataStore(): SyncDataStore {
           FOR UPDATE
         `,
         sql`
-          SELECT key_version
+          SELECT key_version, format_version, nonce, wrapped_umk, kdf_params
           FROM sync_key_wraps
           WHERE account_id = ${accountId}::uuid
             AND wrap_id = ${row.wrapId}::uuid
           FOR UPDATE
+        `,
+        sql`
+          SELECT COALESCE(MAX(key_version), 0)::int AS max_version
+          FROM sync_key_wraps
+          WHERE account_id = ${accountId}::uuid
+            AND wrap_kind = ${row.wrapKind}
         `,
         sql`
           INSERT INTO sync_key_wraps (
@@ -574,6 +653,13 @@ function createDbSyncDataStore(): SyncDataStore {
               AND key_version = ${row.keyVersion}
               AND wrap_id <> ${row.wrapId}::uuid
           )
+          AND NOT EXISTS (
+            SELECT 1
+            FROM sync_key_wraps
+            WHERE account_id = ${accountId}::uuid
+              AND wrap_kind = ${row.wrapKind}
+              AND key_version > ${row.keyVersion}
+          )
           ON CONFLICT (account_id, wrap_id) DO UPDATE SET
             wrap_kind = EXCLUDED.wrap_kind,
             key_version = EXCLUDED.key_version,
@@ -582,15 +668,35 @@ function createDbSyncDataStore(): SyncDataStore {
             nonce = EXCLUDED.nonce,
             wrapped_umk = EXCLUDED.wrapped_umk
           WHERE sync_key_wraps.account_id = ${accountId}::uuid
-            AND sync_key_wraps.key_version <= EXCLUDED.key_version
+            AND (
+              sync_key_wraps.key_version < EXCLUDED.key_version
+              OR (
+                sync_key_wraps.key_version = EXCLUDED.key_version
+                AND sync_key_wraps.format_version = EXCLUDED.format_version
+                AND sync_key_wraps.nonce = EXCLUDED.nonce
+                AND sync_key_wraps.wrapped_umk = EXCLUDED.wrapped_umk
+                AND sync_key_wraps.kdf_params = EXCLUDED.kdf_params
+                AND sync_key_wraps.wrap_kind = EXCLUDED.wrap_kind
+              )
+            )
           RETURNING account_id, wrap_id, wrap_kind, key_version, format_version,
                     kdf_params, nonce, wrapped_umk
         `
       ]);
       const occupied = results[1] as Array<{ wrap_id: string }>;
       if (occupied?.length) return { ok: false as const, conflict: true as const };
-      const existing = results[2] as Array<{ key_version: number }>;
-      const rows = results[3] as Array<Record<string, unknown>>;
+      const existing = results[2] as Array<{
+        key_version: number;
+        format_version: number;
+        nonce: unknown;
+        wrapped_umk: unknown;
+      }>;
+      const maxRows = results[3] as Array<{ max_version: number }>;
+      const maxVersion = Number(maxRows?.[0]?.max_version ?? 0);
+      if (!existing?.length && maxVersion > row.keyVersion) {
+        return { ok: false as const, conflict: true as const };
+      }
+      const rows = results[4] as Array<Record<string, unknown>>;
       const out = rows?.[0];
       if (!out) {
         if (existing?.length && Number(existing[0].key_version) > row.keyVersion) {
@@ -726,6 +832,7 @@ function createDbSyncDataStore(): SyncDataStore {
             nonce = EXCLUDED.nonce,
             wrapped_dek = EXCLUDED.wrapped_dek
           WHERE sync_dek_wraps.account_id = ${accountId}::uuid
+            AND sync_dek_wraps.format_version = EXCLUDED.format_version
             AND sync_dek_wraps.nonce = EXCLUDED.nonce
             AND sync_dek_wraps.wrapped_dek = EXCLUDED.wrapped_dek
             AND sync_dek_wraps.kdf_params = EXCLUDED.kdf_params
@@ -799,13 +906,23 @@ function createDbSyncDataStore(): SyncDataStore {
             AND dek_slot = ${input.dekSlot}
             AND dek_key_version > ${input.keyVersion}
           LIMIT 1
+        `,
+        sql`
+          SELECT count(*)::int AS n
+          FROM sync_records
+          WHERE account_id = ${accountId}::uuid
         `
       ]);
       if ((newer[0] as Array<unknown>)?.length) {
         return { ok: false as const, conflict: true as const };
       }
+      const countRows = newer[1] as Array<{ n: number }>;
+      const recordCount = Number(countRows?.[0]?.n ?? 0);
       if (input.expectedRecordVersion === 0) {
         if (input.recordVersion !== 1) {
+          return { ok: false as const, conflict: true as const };
+        }
+        if (recordCount >= MAX_RECORDS_PER_ACCOUNT) {
           return { ok: false as const, conflict: true as const };
         }
         try {
@@ -834,6 +951,11 @@ function createDbSyncDataStore(): SyncDataStore {
                   AND dek_slot = ${input.dekSlot}
                   AND dek_key_version > ${input.keyVersion}
               )
+              AND (
+                SELECT count(*)::int
+                FROM sync_records
+                WHERE account_id = ${accountId}::uuid
+              ) < ${MAX_RECORDS_PER_ACCOUNT}
               RETURNING account_id, record_id, dek_slot, key_version, record_version,
                         format_version, nonce, ciphertext, server_written_at
             `
@@ -871,6 +993,44 @@ function createDbSyncDataStore(): SyncDataStore {
         }
       }
 
+      // Exact same-version retry is idempotent when the payload matches.
+      if (input.recordVersion === input.expectedRecordVersion) {
+        const same = await tenantTransaction(accountId, (sql) => [
+          recordLock(sql, accountId, input.recordId),
+          sql`
+            SELECT account_id, record_id, dek_slot, key_version, record_version,
+                   format_version, nonce, ciphertext, server_written_at
+            FROM sync_records
+            WHERE account_id = ${accountId}::uuid
+              AND record_id = ${input.recordId}::uuid
+              AND record_version = ${input.recordVersion}
+              AND format_version = ${input.formatVersion}
+              AND dek_slot = ${input.dekSlot}
+              AND key_version = ${input.keyVersion}
+              AND nonce = ${input.nonce}
+              AND ciphertext = ${input.ciphertext}
+            FOR UPDATE
+          `
+        ]);
+        const rows = same[1] as Array<Record<string, unknown>>;
+        const out = rows?.[0];
+        if (!out) return { ok: false as const, conflict: true as const };
+        return {
+          ok: true as const,
+          row: {
+            accountId: String(out.account_id),
+            recordId: String(out.record_id),
+            dekSlot: Number(out.dek_slot),
+            keyVersion: Number(out.key_version),
+            recordVersion: Number(out.record_version),
+            formatVersion: Number(out.format_version),
+            nonce: asBuffer(out.nonce),
+            ciphertext: asBuffer(out.ciphertext),
+            serverWrittenAt: new Date(out.server_written_at as string | Date)
+          }
+        };
+      }
+
       if (input.recordVersion !== input.expectedRecordVersion + 1) {
         return { ok: false as const, conflict: true as const };
       }
@@ -883,13 +1043,13 @@ function createDbSyncDataStore(): SyncDataStore {
           SET dek_slot = ${input.dekSlot},
               key_version = ${input.keyVersion},
               record_version = ${input.recordVersion},
-              format_version = ${input.formatVersion},
               nonce = ${input.nonce},
               ciphertext = ${input.ciphertext},
               server_written_at = date_trunc('minute', now())
           WHERE account_id = ${accountId}::uuid
             AND record_id = ${input.recordId}::uuid
             AND record_version = ${input.expectedRecordVersion}
+            AND format_version = ${input.formatVersion}
             AND NOT EXISTS (
               SELECT 1
               FROM sync_dek_wraps

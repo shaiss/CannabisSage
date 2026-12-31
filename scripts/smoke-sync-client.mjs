@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+globalThis.__CSI_SYNC_TEST_HOOKS__ = true;
 /**
  * Headless checks for extension/lib/csi-sync-client.js (gated sync client).
  * Mock fetch + mock chrome.storage. Zero live network.
@@ -126,6 +127,7 @@ function loadClient(chrome, fetchFn) {
     atob: (s) => Buffer.from(s, 'base64').toString('binary'),
     btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
     fetch: fetchFn,
+    __CSI_SYNC_TEST_HOOKS__: true,
     globalThis: null
   };
   sandbox.globalThis = sandbox;

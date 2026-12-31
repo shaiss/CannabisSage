@@ -28,9 +28,11 @@
   const ROTATION_CLEANUP_KEY = 'csi_sync_client_rotation_cleanup';
   const ROTATION_ROLLBACK_KEY = 'csi_sync_client_rotation_rollback';
   const LOGOUT_TIMEOUT_MS = 4000;
+  const DEFAULT_REQUEST_TIMEOUT_MS = 20000;
   const DEFAULT_PAGE_LIMIT = 50;
   const RECORD_PAGE_LIMIT = 32;
   const MAX_CONFLICT_RETRIES = 3;
+  const MAX_PAGE_ROUNDS = 64;
   const HEX = '0123456789abcdef';
 
   let apiBaseOverride = null;
@@ -233,12 +235,99 @@
     await saveAccountMap(LOCAL_VERSIONS_KEY, map);
   }
 
+  function basesAad(accountId) {
+    return 'cs-sync|local-bases|' + accountId;
+  }
+
+  async function sealBasesMap(accountId, map) {
+    const keys = await vault.getUnlockedSyncKeys();
+    if (!keys || !keys.accountId || keys.accountId !== accountId) {
+      throw SyncClientError('locked');
+    }
+    const dekSlots = Object.keys(keys.deks || {});
+    if (!dekSlots.length) throw SyncClientError('missing_dek');
+    const dekSlot = Number(dekSlots.sort(function (a, b) {
+      return Number(a) - Number(b);
+    })[0]);
+    const dek = keys.deks[dekSlot];
+    if (!dek) throw SyncClientError('missing_dek');
+    const nonce = crypto.getRandomValues(new Uint8Array(12));
+    const plaintext = new TextEncoder().encode(JSON.stringify(map || {}));
+    const ciphertext = new Uint8Array(
+      await crypto.subtle.encrypt(
+        {
+          name: 'AES-GCM',
+          iv: nonce,
+          additionalData: new TextEncoder().encode(basesAad(accountId)),
+          tagLength: 128
+        },
+        dek,
+        plaintext
+      )
+    );
+    return {
+      enc: 1,
+      v: 1,
+      dek_slot: dekSlot,
+      nonce: bytesToBase64Url(nonce),
+      ciphertext: bytesToBase64Url(ciphertext)
+    };
+  }
+
+  async function openBasesMap(accountId, sealed) {
+    if (!sealed || typeof sealed !== 'object') return {};
+    // Legacy plaintext map (pre-encryption). Treat as empty for merge safety;
+    // the next successful sync rewrites an encrypted envelope.
+    if (!sealed.enc) return {};
+    const keys = await vault.getUnlockedSyncKeys();
+    if (!keys || !keys.accountId || keys.accountId !== accountId) {
+      throw SyncClientError('locked');
+    }
+    const dek = keys.deks[sealed.dek_slot];
+    if (!dek) throw SyncClientError('missing_dek');
+    const nonce = base64UrlToBytes(sealed.nonce);
+    const ciphertext = base64UrlToBytes(sealed.ciphertext);
+    const plaintext = new Uint8Array(
+      await crypto.subtle.decrypt(
+        {
+          name: 'AES-GCM',
+          iv: nonce,
+          additionalData: new TextEncoder().encode(basesAad(accountId)),
+          tagLength: 128
+        },
+        dek,
+        ciphertext
+      )
+    );
+    const parsed = JSON.parse(new TextDecoder().decode(plaintext));
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  }
+
   async function loadBases() {
-    return loadAccountMap(LOCAL_BASES_KEY);
+    const accountId = await currentAccountId();
+    if (!accountId) return {};
+    const local = storageArea('local');
+    if (!local) throw SyncClientError();
+    const got = await storageGet(local, [LOCAL_BASES_KEY]);
+    const root = got[LOCAL_BASES_KEY];
+    if (!root || typeof root !== 'object') return {};
+    const sealed = root[accountId];
+    if (sealed == null) return {};
+    return openBasesMap(accountId, sealed);
   }
 
   async function saveBases(map) {
-    await saveAccountMap(LOCAL_BASES_KEY, map);
+    const accountId = await currentAccountId();
+    if (!accountId) throw SyncClientError('not_configured');
+    const local = storageArea('local');
+    if (!local) throw SyncClientError();
+    const sealed = await sealBasesMap(accountId, map || {});
+    const got = await storageGet(local, [LOCAL_BASES_KEY]);
+    const root = got[LOCAL_BASES_KEY] && typeof got[LOCAL_BASES_KEY] === 'object'
+      ? got[LOCAL_BASES_KEY]
+      : {};
+    root[accountId] = sealed;
+    await storageSet(local, { [LOCAL_BASES_KEY]: root });
   }
 
   async function loadTombstones() {
@@ -277,10 +366,11 @@
   }
 
   function remoteMatchesTombstone(entry, remoteRow) {
+    // Nonce-less tombstones must not silently match a remote row by version
+    // alone (recreated records can reuse version 1).
     const nonce = tombstoneNonce(entry);
-    if (nonce) return recordNonce(remoteRow) === nonce;
-    const version = tombstoneVersion(entry);
-    return version != null && remoteRow && remoteRow.record_version === version;
+    if (!nonce) return false;
+    return recordNonce(remoteRow) === nonce;
   }
 
   function remoteRecreatedAfterDelete(entry, remoteRow) {
@@ -535,16 +625,20 @@
       headers.Authorization = 'Bearer ' + opts.bearer;
     }
     const fetchFn = getFetch();
+    const timeoutMs =
+      typeof opts.timeoutMs === 'number' && opts.timeoutMs > 0
+        ? opts.timeoutMs
+        : DEFAULT_REQUEST_TIMEOUT_MS;
     let attempt = 0;
     while (attempt < 3) {
       attempt += 1;
       const controller =
-        opts.timeoutMs && typeof AbortController === 'function' ? new AbortController() : null;
+        typeof AbortController === 'function' ? new AbortController() : null;
       let timer = null;
       if (controller) {
         timer = setTimeout(function () {
           controller.abort();
-        }, opts.timeoutMs);
+        }, timeoutMs);
       }
       let res;
       let text = '';
@@ -556,6 +650,14 @@
           signal: controller ? controller.signal : undefined
         });
         text = await res.text();
+      } catch (netErr) {
+        if (timer) clearTimeout(timer);
+        if (attempt >= 3) throw SyncClientError('upload_failed');
+        const backoffMs = 250 * attempt * attempt;
+        await new Promise(function (resolve) {
+          setTimeout(resolve, backoffMs);
+        });
+        continue;
       } finally {
         if (timer) clearTimeout(timer);
       }
@@ -567,13 +669,30 @@
           body = null;
         }
       }
+      // Proof failures (auth_proof in body) are not session death. Only drop the
+      // bearer when the caller opts in or the request was session-only.
       if (res.status === 401 && opts.bearer && opts.clearBearerOn401 !== false) {
-        const current = await loadBearer();
-        if (current && current.token === opts.bearer) await clearBearer();
+        const bodyHasProof =
+          opts.body &&
+          typeof opts.body === 'object' &&
+          typeof opts.body.auth_proof === 'string' &&
+          opts.body.auth_proof;
+        if (!bodyHasProof) {
+          const current = await loadBearer();
+          if (current && current.token === opts.bearer) await clearBearer();
+        }
       }
       if (res.status !== 429 || attempt >= 3) {
         return { status: res.status, body: body, ok: res.ok };
       }
+      const retryAfter = Number(res.headers && res.headers.get && res.headers.get('retry-after'));
+      const backoffMs =
+        Number.isFinite(retryAfter) && retryAfter > 0
+          ? Math.min(retryAfter * 1000, 8000)
+          : 400 * attempt * attempt;
+      await new Promise(function (resolve) {
+        setTimeout(resolve, backoffMs);
+      });
     }
     return { status: 429, body: null, ok: false };
   }
@@ -1484,8 +1603,8 @@
           const info = await vault.pendingRotationInfo();
           if (info && info.rotationId) pendingSnap.rotationId = info.rotationId;
         }
-        await finishCommittedRotation(session, opts.passphrase, pendingSnap);
         await saveMeta(Object.assign({}, meta, { auth_subject: nextSubject }));
+        await finishCommittedRotation(session, opts.passphrase, pendingSnap);
         return { ok: true, authSubject: nextSubject };
       }
       if (pendingState === 'unchanged') {
@@ -1615,9 +1734,11 @@
       }
     }
     if (!serverRotated) throw SyncClientError('rotate_failed');
-    await finishCommittedRotation(session, opts.passphrase, snapshot);
+    // Persist the new subject before wrap cleanup so a failed cleanup cannot
+    // leave the local subject pointing at the old recovery-derived identity.
     const rotatedMeta = (await loadMeta()) || meta;
     await saveMeta(Object.assign({}, rotatedMeta, { auth_subject: nextSubject }));
+    await finishCommittedRotation(session, opts.passphrase, snapshot);
     return { ok: true, authSubject: nextSubject };
   }
 
@@ -1919,7 +2040,11 @@
 
   async function findRemoteRecord(session, recordId) {
     let cursor = null;
+    let rounds = 0;
+    const seenCursors = Object.create(null);
     for (;;) {
+      if (rounds >= MAX_PAGE_ROUNDS) throw SyncClientError('download_failed');
+      rounds += 1;
       const q =
         '/api/sync/records?limit=' +
         RECORD_PAGE_LIMIT +
@@ -1932,6 +2057,8 @@
         if (res.body.records[i].record_id === recordId) return res.body.records[i];
       }
       if (!res.body.next_cursor) return null;
+      if (seenCursors[res.body.next_cursor]) throw SyncClientError('download_failed');
+      seenCursors[res.body.next_cursor] = 1;
       cursor = res.body.next_cursor;
     }
   }
@@ -1971,8 +2098,12 @@
     const session = sessionOverride || (await requireBearer());
     const out = [];
     let cursor = null;
+    let rounds = 0;
+    const seenCursors = Object.create(null);
     const limit = pageLimit || DEFAULT_PAGE_LIMIT;
     for (;;) {
+      if (rounds >= MAX_PAGE_ROUNDS) throw SyncClientError('download_failed');
+      rounds += 1;
       const q =
         path +
         '?limit=' +
@@ -1986,6 +2117,8 @@
         out.push(res.body[collectionKey][i]);
       }
       if (!res.body.next_cursor) break;
+      if (seenCursors[res.body.next_cursor]) throw SyncClientError('download_failed');
+      seenCursors[res.body.next_cursor] = 1;
       cursor = res.body.next_cursor;
     }
     return out;
@@ -2232,7 +2365,7 @@
         delete bases[id];
       }
       await saveAccountMap(LOCAL_VERSIONS_KEY, versions, accountId);
-      await saveAccountMap(LOCAL_BASES_KEY, bases, accountId);
+      await saveBases(bases);
       await saveAccountMap(LOCAL_TOMBSTONES_KEY, tombstones, accountId);
       await saveAccountMap(LOCAL_NONCES_KEY, nonces, accountId);
       latest.record_ids = recordIds;
@@ -2596,16 +2729,6 @@
       if (op === 'rotateAuthProof') {
         return { ok: true, result: await rotateAuthProof(payload) };
       }
-      if (op === 'uploadKeyWraps') {
-        const wraps =
-          payload.wraps || (await vault.getStoredWraps()).umkWraps;
-        return { ok: true, result: await uploadKeyWraps(wraps) };
-      }
-      if (op === 'uploadDekWraps') {
-        const wraps =
-          payload.wraps || (await vault.getStoredWraps()).dekWraps;
-        return { ok: true, result: await uploadDekWraps(wraps) };
-      }
       if (op === 'syncLocalWraps') {
         return { ok: true, result: await syncLocalWraps() };
       }
@@ -2617,21 +2740,6 @@
         delete safe.dek;
         delete safe.deks;
         return { ok: true, result: await uploadRecordWithConflictMerge(safe) };
-      }
-      if (op === 'downloadKeyWraps') {
-        return { ok: true, wraps: await downloadKeyWraps() };
-      }
-      if (op === 'downloadDekWraps') {
-        return { ok: true, wraps: await downloadDekWraps() };
-      }
-      if (op === 'downloadAndDecryptRecords') {
-        const safe = Object.assign({}, payload);
-        delete safe.dek;
-        delete safe.deks;
-        return {
-          ok: true,
-          records: await downloadAndDecryptRecords(safe)
-        };
       }
       if (op === 'exportPlaintextBundle') {
         return { ok: true, bundle: await exportPlaintextBundle(payload) };
@@ -2693,7 +2801,7 @@
     const hint = doc.createElement('p');
     hint.className = 'hint';
     hint.textContent =
-      'Encrypted sync is experimental and off unless explicitly enabled in this build. Delete removes live server ciphertext for this account; it does not claim backups or point-in-time recovery history are erased.';
+      'Optional encrypted sync stays off until you enable it here. Delete removes live server ciphertext for this account; it does not claim backups or point-in-time recovery history are erased.';
     section.appendChild(hint);
 
     const statusEl = doc.createElement('p');
@@ -2744,6 +2852,35 @@
     logoutBtn.id = 'csi-sync-logout';
     logoutBtn.textContent = 'Sync logout';
     section.appendChild(logoutBtn);
+
+    const exportBtn = doc.createElement('button');
+    exportBtn.type = 'button';
+    exportBtn.id = 'csi-sync-export';
+    exportBtn.textContent = 'Export local sync copy';
+    section.appendChild(exportBtn);
+
+    const rotateBtn = doc.createElement('button');
+    rotateBtn.type = 'button';
+    rotateBtn.id = 'csi-sync-rotate';
+    rotateBtn.textContent = 'Rotate recovery key';
+    section.appendChild(rotateBtn);
+
+    const newRecoveryLabel = doc.createElement('label');
+    newRecoveryLabel.textContent = 'New recovery key (for rotate)';
+    const newRecoveryInput = doc.createElement('input');
+    newRecoveryInput.type = 'password';
+    newRecoveryInput.id = 'csi-sync-new-recovery-key';
+    newRecoveryInput.setAttribute('autocomplete', 'off');
+    newRecoveryInput.setAttribute('data-csi-sensitive', '1');
+    newRecoveryLabel.appendChild(newRecoveryInput);
+    section.appendChild(newRecoveryLabel);
+
+    const conflictHint = doc.createElement('p');
+    conflictHint.id = 'csi-sync-conflict-hint';
+    conflictHint.className = 'hint';
+    conflictHint.textContent =
+      'If Sync now reports a conflict, keep editing locally and sync again after resolving duplicates.';
+    section.appendChild(conflictHint);
 
     const deleteBtn = doc.createElement('button');
     deleteBtn.type = 'button';
@@ -2843,15 +2980,70 @@
     });
 
     syncBtn.addEventListener('click', function () {
-      sendOp('syncNow');
+      sendOp('syncNow', {}, function (resp) {
+        if (resp && resp.result && resp.result.conflict) {
+          statusEl.textContent =
+            'Sync: conflict - keep local edits and sync again after reviewing duplicates';
+        }
+      });
     });
 
     logoutBtn.addEventListener('click', function () {
       sendOp('logout');
     });
 
+    exportBtn.addEventListener('click', function () {
+      sendOp('exportPlaintextBundle', {}, function (resp) {
+        if (!resp || !resp.bundle) {
+          showFailure(resp, 'export failed');
+          return;
+        }
+        statusEl.textContent = 'Sync: export ready (' + Object.keys(resp.bundle).length + ' keys)';
+        try {
+          const blob = new Blob([JSON.stringify(resp.bundle, null, 2)], {
+            type: 'application/json'
+          });
+          const url = URL.createObjectURL(blob);
+          const a = doc.createElement('a');
+          a.href = url;
+          a.download = 'cannabissage-sync-export.json';
+          a.click();
+          setTimeout(function () {
+            URL.revokeObjectURL(url);
+          }, 1000);
+        } catch (e) {
+          statusEl.textContent = 'Sync: export ready (download unavailable)';
+        }
+      });
+    });
+
+    rotateBtn.addEventListener('click', function () {
+      const recoveryKey = recoveryInput.value;
+      const newRecoveryKey = newRecoveryInput.value;
+      const passphrase = vaultPassphrase();
+      clearSensitive();
+      newRecoveryInput.value = '';
+      sendOp('rotateAuthProof', {
+        currentRecoveryKey: recoveryKey,
+        newRecoveryKey: newRecoveryKey,
+        passphrase: passphrase
+      }, function (resp) {
+        if (resp && resp.result && resp.result.authSubject) {
+          subjectInput.value = resp.result.authSubject;
+        }
+        statusEl.textContent = 'Sync: recovery key rotated';
+      });
+    });
+
     deleteBtn.addEventListener('click', function () {
       const recoveryKey = recoveryInput.value;
+      const confirmed =
+        typeof global.confirm === 'function'
+          ? global.confirm(
+              'Delete live synced ciphertext for this account on the server and clear the local sync copy? Working taste profile, compare, and saved items on this device are not deleted. Server backups are not claimed erased.'
+            )
+          : true;
+      if (!confirmed) return;
       clearSensitive();
       sendOp('deleteSyncedData', { recoveryKey: recoveryKey });
     });
@@ -2887,8 +3079,12 @@
     exportPlaintextBundle: exportPlaintextBundle,
     deleteSyncedData: deleteSyncedData,
     handleRuntimeMessage: handleRuntimeMessage,
-    mountPopupUi: mountPopupUi,
-    _testOnly: {
+    mountPopupUi: mountPopupUi
+  };
+
+  // Test hooks are attached only when the harness opts in before load.
+  if (global.__CSI_SYNC_TEST_HOOKS__) {
+    CSI.syncClient._testOnly = {
       setEnabled: function (v) {
         enabledOverride = v === null ? null : !!v;
       },
@@ -2908,8 +3104,9 @@
       mergePayloads: mergePayloads,
       clearBearer: clearBearer,
       clearMeta: clearMeta,
+      purgeLocalSyncCopy: purgeLocalSyncCopy,
       deriveProofB64: deriveProofB64,
       bytesToBase64Url: bytesToBase64Url
-    }
-  };
+    };
+  }
 })(typeof globalThis !== 'undefined' ? globalThis : this);

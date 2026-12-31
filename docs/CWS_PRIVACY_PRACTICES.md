@@ -94,11 +94,12 @@ separate from license or checkout email.
 
 If you turn on optional sync, the extension also stores sync status information on
 your device, such as a random sync account identifier, and encrypted key wraps.
-While sync is set up, the extension keeps a local copy of the last synced data to
-merge changes (`csi_sync_client_bases`). That copy is stored unencrypted in
-extension storage. Delete synced data clears all of it; Delete profile clears
-only the taste profile part; other parts are replaced on the next successful
-sync. Unencrypted encryption keys are not stored in permanent extension storage.
+While sync is set up, the extension keeps an encrypted local copy of the last
+synced data to merge changes (`csi_sync_client_bases`). That copy is encrypted
+with your on-device sync keys before it is written to extension storage. Delete
+synced data clears all of it; Delete profile clears only the taste profile part;
+other parts are replaced on the next successful sync. Unencrypted encryption keys
+are not stored in permanent extension storage.
 
 ### Host: `https://cannabissage.app/*` (addition when sync ships)
 

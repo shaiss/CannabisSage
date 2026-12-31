@@ -13,7 +13,8 @@ import {
   readJsonBody,
   requireActiveSession,
   syncDisabledResponse,
-  verifyAuthProof
+  verifyAuthProof,
+  allowRate
 } from '@/lib/sync-auth';
 import { getSyncDataStore } from '@/lib/sync-data';
 
@@ -32,17 +33,17 @@ export async function DELETE(req: NextRequest) {
 
   try {
     const ip = clientIp(req);
-    if (!getCrudIpRateLimiter().check(`account:ip:${ip}`)) {
+    if (!(await allowRate(getCrudIpRateLimiter(), `account:ip:${ip}`))) {
       return noStoreJson(SyncAuthErrors.tooMany, 429);
     }
 
     const auth = await requireActiveSession(req);
     if (!auth.ok) return auth.response;
 
-    if (!getCrudSubjectRateLimiter().check(`account:account:${auth.session.accountId}`)) {
+    if (!(await allowRate(getCrudSubjectRateLimiter(), `account:account:${auth.session.accountId}`))) {
       return noStoreJson(SyncAuthErrors.tooMany, 429);
     }
-    if (!getCrudGlobalRateLimiter().check('account:global')) {
+    if (!(await allowRate(getCrudGlobalRateLimiter(), 'account:global'))) {
       return noStoreJson(SyncAuthErrors.tooMany, 429);
     }
 

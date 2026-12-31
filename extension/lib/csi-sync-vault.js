@@ -2206,8 +2206,11 @@
     isExtensionInternalSender: isExtensionInternalSender,
     mountPopupUi: mountPopupUi,
     clearSensitiveInputs: clearSensitiveInputs,
-    probeSessionCryptoKeySupport: probeSessionCryptoKeySupport,
-    _testOnly: {
+    probeSessionCryptoKeySupport: probeSessionCryptoKeySupport
+  };
+
+  if (global.__CSI_SYNC_TEST_HOOKS__) {
+    CSI.syncVault._testOnly = {
       setEnabled: function (v) {
         enabledOverride = v === null ? null : !!v;
       },
@@ -2236,6 +2239,7 @@
       getMeta: function () {
         return meta;
       }
-    }
-  };
+    };
+  }
+
 })(typeof globalThis !== 'undefined' ? globalThis : this);

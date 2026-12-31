@@ -2103,66 +2103,6 @@ async function main() {
     const bases =
       chrome.storage.local._store.csi_sync_client_state.byAccount[reg.accountId].bases;
     assert(bases[recordId].note === 'winner', 'losing restore advances base to winner');
-
-    // Interrupted restore: journaled restoreAttempt after PUT, crash before
-    // local adopt. Next sync must finish from the journal, not forgetPending.
-    const chromeStuck = makeChromeMock();
-    const stuckState = structuredClone(
-      chrome.storage.local._store.csi_sync_client_state
-    );
-    if (stuckState.byAccount && stuckState.byAccount[reg.accountId]) {
-      delete stuckState.byAccount[reg.accountId].bases[recordId];
-      delete stuckState.byAccount[reg.accountId].versions[recordId];
-      delete stuckState.byAccount[reg.accountId].nonces[recordId];
-    }
-    const winnerRemote = (await client.downloadAndDecryptRecords()).find(
-      (row) => row.record_id === recordId
-    );
-    stuckState.forgetPending = {
-      account_id: reg.accountId,
-      record_ids: [recordId]
-    };
-    stuckState.restoreAttempt = {
-      account_id: reg.accountId,
-      record_id: recordId,
-      phase: 'adopt',
-      expected_tomb_version: 1,
-      record_version: winnerRemote.record_version,
-      nonce: winnerRemote.nonce,
-      payload: winnerRemote.payload,
-      expected_local: {
-        goals: ['calm'],
-        note: 'interrupted-loser',
-        updatedAt: 3,
-        rev: 3
-      },
-      store_key: 'csi_taste_profile'
-    };
-    const stuck = loadClient(chromeStuck, api.fetchFn);
-    stuck.client._testOnly.setEnabled(true);
-    stuck.vault._testOnly.setEnabled(true);
-    await stuck.client.login({
-      authSubject: reg.authSubject,
-      recoveryKey: recovery.display,
-      vaultRecoveryKey: prepared.recoveryDisplay,
-      passphrase: PASSPHRASE
-    });
-    chromeStuck.storage.local._store.csi_sync_client_state = stuckState;
-    chromeStuck.storage.local._store.csi_taste_profile = {
-      goals: ['calm'],
-      note: 'interrupted-loser',
-      updatedAt: 3,
-      rev: 3
-    };
-    await stuck.client.syncNow();
-    assert(
-      chromeStuck.storage.local._store.csi_taste_profile.note === 'winner',
-      'interrupted restore resumes from restoreAttempt journal'
-    );
-    assert(
-      (chromeStuck.storage.local._store.csi_sync_client_state.restoreAttempt == null),
-      'restoreAttempt clears after resume'
-    );
   }
 
   {

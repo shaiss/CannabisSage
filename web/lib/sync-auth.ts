@@ -75,6 +75,7 @@ export type AuthStore = {
     verifierHash: Buffer;
   }): Promise<void>;
   lookupDeletedSubject(authSubject: string): Promise<DeletedVerifierRow | null>;
+  forgetDeletedSubject(authSubject: string): Promise<void>;
   registerAccount(input: {
     authSubject: string;
     verifierSalt: Buffer;
@@ -583,6 +584,10 @@ function createDbAuthStore(): AuthStore {
         verifierSalt: asBuffer(row.verifier_salt),
         verifierHash: asBuffer(row.verifier_hash)
       };
+    },
+
+    async forgetDeletedSubject(authSubject: string): Promise<void> {
+      await db.sql`SELECT sync_auth_forget_deleted_subject(${authSubject})`;
     },
 
     async registerAccount(input): Promise<{ accountId: string }> {

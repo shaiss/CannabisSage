@@ -2775,6 +2775,48 @@ async function main() {
     );
   }
 
+  // Confirmed pending with leftover meta is finished on the next login settle.
+  {
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const setup = await unlockVault(vault);
+    const recovery = await sc.generateRecoveryKey();
+    const reg = await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: setup.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    chrome.storage.local._store.csi_sync_client_bases = {
+      [reg.accountId]: { leftover: true }
+    };
+    chrome.storage.local._store.csi_sync_delete_pending = {
+      account_id: reg.accountId,
+      confirmed: true
+    };
+    assert(await client._testOnly.loadMeta(), 'confirmed-pending fixture keeps meta');
+    await client.login({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: setup.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    assert(
+      chrome.storage.local._store.csi_sync_delete_pending == null,
+      'login clears the confirmed marker after finishing the purge'
+    );
+    assert(
+      chrome.storage.local._store.csi_sync_client_bases == null ||
+        !Object.prototype.hasOwnProperty.call(
+          chrome.storage.local._store.csi_sync_client_bases || {},
+          reg.accountId
+        ),
+      'login settle clears leftover sync bases from the confirmed purge'
+    );
+    assert(await client._testOnly.loadMeta(), 'login recreates meta after settling the purge');
+  }
+
   // Staged merge bases must not overwrite newer live bases under the current key.
   {
     const api = makeMockApi();

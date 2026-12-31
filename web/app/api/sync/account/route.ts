@@ -90,6 +90,10 @@ export async function DELETE(req: NextRequest) {
         ) {
           return noStoreJson(SyncAuthErrors.unauthorized, 401);
         }
+        // A remembered subject is not proof of wipe if the account is still
+        // live (for example remember succeeded and hard-delete then failed).
+        const stillExists = await getSyncDataStore().accountExists(deleted.accountId);
+        if (stillExists) return noStoreJson(SyncAuthErrors.unauthorized, 401);
         return noStoreJson(SyncAuthErrors.notFound, 404);
       }
       const proofOk = await verifyAuthProof(
@@ -148,8 +152,15 @@ export async function DELETE(req: NextRequest) {
       verifierHash: verifier.verifierHash
     });
     const store = getSyncDataStore();
-    const deleted = await store.hardDeleteAccount(auth.session.accountId);
+    let deleted = false;
+    try {
+      deleted = await store.hardDeleteAccount(auth.session.accountId);
+    } catch (hardDeleteErr) {
+      await authStore.forgetDeletedSubject(authSubject);
+      throw hardDeleteErr;
+    }
     if (!deleted) {
+      await authStore.forgetDeletedSubject(authSubject);
       return noStoreJson(SyncAuthErrors.notFound, 404);
     }
     return noStoreJson({ ok: true });

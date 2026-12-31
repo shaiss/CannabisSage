@@ -99,6 +99,9 @@ function makeMemoryAuthStore() {
     async lookupDeletedSubject(authSubject) {
       return deletedSubjects.get(authSubject) || null;
     },
+    async forgetDeletedSubject(authSubject) {
+      deletedSubjects.delete(authSubject);
+    },
     async registerAccount({ authSubject, verifierSalt, verifierHash }) {
       const accountId = crypto.randomUUID();
       verifiers.set(authSubject, {
@@ -998,6 +1001,35 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
     })
   );
   eq(wrongDeletedProof.status, 401, 'deleted subject with wrong proof -> 401');
+});
+
+await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
+  const authStore = makeMemoryAuthStore();
+  const dataStore = makeMemoryDataStore();
+  const routes = loadRoutes(authStore, dataStore);
+  const seeded = await seedSession(authStore, routes.syncAuth);
+  dataStore.ensureAccount(seeded.accountId);
+  const verifier = authStore._verifiers.get(seeded.subject);
+  await authStore.rememberDeletedSubject({
+    authSubject: seeded.subject,
+    accountId: seeded.accountId,
+    verifierSalt: verifier.verifierSalt,
+    verifierHash: verifier.verifierHash
+  });
+  authStore._verifiers.delete(seeded.subject);
+  const prematureRemember = await routes.account.DELETE(
+    bearerReq('dead-session', {
+      account_id: seeded.accountId,
+      auth_subject: seeded.subject,
+      auth_proof: b64url(seeded.proof)
+    })
+  );
+  eq(
+    prematureRemember.status,
+    401,
+    'remembered subject on a still-live account does not confirm delete'
+  );
+  ok(dataStore.accounts.has(seeded.accountId), 'premature remember leaves the live account');
 });
 
 await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {

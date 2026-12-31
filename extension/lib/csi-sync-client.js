@@ -3092,14 +3092,13 @@
     const pending = await loadDeletePending();
     if (!pending) return;
     if (pending.confirmed && (await pendingDeleteApplies(pending))) {
-      const meta = await loadMeta();
-      if (!meta || !meta.account_id) {
-        await finishConfirmedLocalPurge(
-          'Local sync copy cleared. Server account was already gone.',
-          pending.account_id
-        );
-        return;
-      }
+      // Finish even when meta is still present (for example clearMeta failed
+      // after the server wipe was confirmed).
+      await finishConfirmedLocalPurge(
+        'Local sync copy cleared. Server account was already gone.',
+        pending.account_id
+      );
+      return;
     }
     await clearDeletePending();
   }

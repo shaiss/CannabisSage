@@ -178,8 +178,9 @@ assertAscii('006_sync_deleted_subjects.sql', deletedSubjectsMigration);
 assert(
   /sync_deleted_auth_subjects/.test(deletedSubjectsMigration) &&
     /sync_auth_remember_deleted_subject/.test(deletedSubjectsMigration) &&
-    /sync_auth_lookup_deleted_subject/.test(deletedSubjectsMigration),
-  '006_sync_deleted_subjects.sql must retain deleted subjects for confirmed wipe probes'
+    /sync_auth_lookup_deleted_subject/.test(deletedSubjectsMigration) &&
+    /sync_auth_forget_deleted_subject/.test(deletedSubjectsMigration),
+  '006_sync_deleted_subjects.sql must retain and forget deleted subjects for wipe probes'
 );
 
 // Manual-apply convention (match 002): marked NOT APPLIED AUTOMATICALLY; db.ts must not auto-run it.

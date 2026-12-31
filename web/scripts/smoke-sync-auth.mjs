@@ -174,6 +174,9 @@ function makeMemoryStore() {
     async lookupDeletedSubject(authSubject) {
       return deletedSubjects.get(authSubject) || null;
     },
+    async forgetDeletedSubject(authSubject) {
+      deletedSubjects.delete(authSubject);
+    },
     async registerAccount({ authSubject, verifierSalt, verifierHash }) {
       if (verifiers.has(authSubject)) {
         const err = new Error('duplicate key value violates unique constraint');

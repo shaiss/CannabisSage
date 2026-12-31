@@ -155,6 +155,8 @@ async function startNextServer() {
         ...process.env,
         SYNC_API_ENABLED: 'true',
         SYNC_DATABASE_URL,
+        SYNC_CURSOR_HMAC_SECRET:
+          process.env.SYNC_CURSOR_HMAC_SECRET || 'ci-sync-cursor-hmac',
         ALLOW_DEV_MOCK: 'false',
         PORT: String(PORT)
       },
@@ -221,6 +223,8 @@ async function main() {
       headless: false,
       userDataDir,
       enableExtensions: [extPath],
+      // Required for enableExtensions path lists on modern Puppeteer/Chrome.
+      pipe: true,
       // Vault setup + register runs PBKDF2 (>=600k) several times in the SW.
       protocolTimeout: 600000,
       args: ['--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage']
@@ -234,6 +238,7 @@ async function main() {
     console.log('e2e: service worker ready');
 
     // Point sync client at the local API and confirm feature flag.
+    // apiBase() only honors _testOnly.setApiBase (not storage); set both.
     await worker.evaluate(async (apiBase) => {
       await chrome.storage.local.set({ csi_api_base: apiBase });
       // PR B keeps SYNC_VAULT_ENABLED false in source; e2e opts in via test hooks.
@@ -242,6 +247,7 @@ async function main() {
       }
       if (self.CSI.syncClient && self.CSI.syncClient._testOnly) {
         self.CSI.syncClient._testOnly.setEnabled(true);
+        self.CSI.syncClient._testOnly.setApiBase(apiBase);
       }
     }, API_BASE);
 
@@ -286,7 +292,7 @@ async function main() {
       await chrome.storage.local.set({
         csi_taste_profile: {
           schemaVersion: 2,
-          goals: ['calm'],
+          goals: ['relaxation'],
           updatedAt: 1,
           rev: 1,
           boughtBefore: {}
@@ -315,6 +321,7 @@ async function main() {
       }
       if (self.CSI.syncClient && self.CSI.syncClient._testOnly) {
         self.CSI.syncClient._testOnly.setEnabled(true);
+        self.CSI.syncClient._testOnly.setApiBase(apiBase);
       }
     }, API_BASE);
 
@@ -347,6 +354,7 @@ async function main() {
     assert(unlocked.loggedIn && unlocked.configured, 'login works after service worker restart');
     console.log('e2e: login after relaunch ok');
 
+    console.log('e2e: after profile delete');
     // Delete profile only removes taste profile; sync copy for other stores remains.
     const afterProfileDelete = await sw2(async () => {
       await chrome.storage.local.remove('csi_taste_profile');
@@ -373,6 +381,7 @@ async function main() {
     assert(afterProfileDelete.compare && afterProfileDelete.compare.length === 1, 'compare remains');
     assert(afterProfileDelete.meta && afterProfileDelete.meta.account_id, 'sync meta remains after profile delete');
 
+    console.log('e2e: delete recover');
     // Injected storage failure during delete, then recoverable retry.
     const deleteRecover = await sw2(async (payload) => {
       const client = self.CSI.syncClient;
@@ -452,6 +461,7 @@ async function main() {
     assert(deleteRecover.versions == null, 'Delete synced data clears sync versions');
     assert(deleteRecover.compare && deleteRecover.compare.length === 1, 'compare survives synced-data delete');
 
+    console.log('e2e: signed-out keep');
     // Re-register, sync, then sign-out clears local sync copy.
     const signedOut = await sw2(async (payload) => {
       const vault = self.CSI.syncVault;
@@ -470,6 +480,11 @@ async function main() {
       } else if (!status.unlocked) {
         await vault.unlockWithPassphrase(payload.passphrase);
       }
+      if (client._testOnly) {
+        client._testOnly.setEnabled(true);
+        client._testOnly.setApiBase(payload.apiBase);
+      }
+      if (vault._testOnly) vault._testOnly.setEnabled(true);
       const recovery = await sc.generateRecoveryKey();
       const reg = await client.enableAndRegister({
         recoveryKey: recovery.display,
@@ -479,7 +494,7 @@ async function main() {
       await chrome.storage.local.set({
         csi_taste_profile: {
           schemaVersion: 2,
-          goals: ['focus'],
+          goals: ['daytime-focus'],
           updatedAt: 2,
           rev: 2,
           boughtBefore: {}
@@ -495,6 +510,9 @@ async function main() {
       const bearer = await chrome.storage.session.get('csi_sync_client_bearer');
       return {
         accountId: reg.accountId,
+        authSubject: reg.authSubject,
+        syncRecovery: recovery.display,
+        recoveryDisplay: payload.recoveryDisplay,
         meta:
           (local.csi_sync_client_state && local.csi_sync_client_state.meta) ||
           local.csi_sync_client_meta ||
@@ -502,16 +520,20 @@ async function main() {
         profile: local.csi_taste_profile || null,
         bearer: bearer.csi_sync_client_bearer || null
       };
-    }, { passphrase: PASSPHRASE, recoveryDisplay: accountA.recoveryDisplay });
+    }, {
+      passphrase: PASSPHRASE,
+      recoveryDisplay: accountA.recoveryDisplay,
+      apiBase: API_BASE
+    });
     assert(signedOut.bearer == null, 'sign-out clears bearer');
     assert(signedOut.meta && signedOut.meta.account_id, 'sign-out keeps sync meta (session-only logout)');
-    assert(signedOut.profile && signedOut.profile.goals[0] === 'focus', 'sign-out keeps taste profile');
+    assert(signedOut.profile && signedOut.profile.goals[0] === 'daytime-focus', 'sign-out keeps taste profile');
 
+    console.log('e2e: delete+recreate');
     // Delete then recreate taste profile must sync via restore_deleted.
     const recreate = await sw2(async (payload) => {
       const vault = self.CSI.syncVault;
       const client = self.CSI.syncClient;
-      const sc = self.CSI.syncCrypto;
       let status = await vault.status();
       if (!status.configured) {
         const prepared = await vault.prepareSetup();
@@ -524,33 +546,30 @@ async function main() {
       } else if (!status.unlocked) {
         await vault.unlockWithPassphrase(payload.passphrase);
       }
-      if (client._testOnly) client._testOnly.setEnabled(true);
+      if (client._testOnly) {
+        client._testOnly.setEnabled(true);
+        client._testOnly.setApiBase(payload.apiBase);
+      }
       if (vault._testOnly) vault._testOnly.setEnabled(true);
-      const recovery = await sc.generateRecoveryKey();
-      await client.enableAndRegister({
-        recoveryKey: recovery.display,
+      // Same account as the signed-out session — do not mint a new auth subject.
+      await client.login({
+        authSubject: payload.authSubject,
+        recoveryKey: payload.syncRecovery,
         vaultRecoveryKey: payload.recoveryDisplay,
         passphrase: payload.passphrase
       });
-      await chrome.storage.local.set({
-        csi_taste_profile: {
-          schemaVersion: 2,
-          goals: ['calm'],
-          updatedAt: 10,
-          rev: 10,
-          boughtBefore: {}
-        }
-      });
+      // Align with remote before intentional delete + recreate.
       await client.syncNow();
       await chrome.storage.local.remove('csi_taste_profile');
       await client.forgetRecordType('taste_profile');
       await client.syncNow();
       const afterDelete = await client._testOnly.downloadRecordsAndServerTombstones();
+      const liveTaste = afterDelete.records.filter((row) => row.record_type === 'taste_profile');
       await chrome.storage.local.set({
         csi_taste_profile: {
           schemaVersion: 2,
-          goals: ['recreated'],
-          updatedAt: 11,
+          goals: ['mood-creative'],
+          updatedAt: Date.now(),
           rev: 11,
           boughtBefore: {}
         }
@@ -560,22 +579,28 @@ async function main() {
       const taste = after.find((row) => row.record_type === 'taste_profile');
       await client.logout();
       return {
-        deletedLive: afterDelete.records.length,
+        deletedLive: liveTaste.length,
         tombstones: afterDelete.tombstones.length,
         restoredGoal: taste && taste.payload && taste.payload.goals && taste.payload.goals[0],
         recoveryDisplay: payload.recoveryDisplay
       };
-    }, { passphrase: PASSPHRASE, recoveryDisplay: accountA.recoveryDisplay });
+    }, {
+      passphrase: PASSPHRASE,
+      recoveryDisplay: signedOut.recoveryDisplay,
+      authSubject: signedOut.authSubject,
+      syncRecovery: signedOut.syncRecovery,
+      apiBase: API_BASE
+    });
     assert(recreate.deletedLive === 0, 'delete clears the live remote profile');
     assert(recreate.tombstones >= 1, 'server tombstone exists after delete');
-    assert(recreate.restoredGoal === 'recreated', 'recreate syncs via restore_deleted');
+    assert(recreate.restoredGoal === 'mood-creative', 'recreate syncs via restore_deleted');
 
-    // A stale device snapshot with matching local data must not resurrect a
-    // remote deletion.
+    // A signed-out device that still holds a pre-delete local copy must not
+    // resurrect another device's deletion after it signs back in.
+    console.log('e2e: signed-out no-resurrect');
     const noResurrect = await sw2(async (payload) => {
       const vault = self.CSI.syncVault;
       const client = self.CSI.syncClient;
-      const sc = self.CSI.syncCrypto;
       let status = await vault.status();
       if (!status.configured) {
         const prepared = await vault.prepareSetup();
@@ -588,36 +613,42 @@ async function main() {
       } else if (!status.unlocked) {
         await vault.unlockWithPassphrase(payload.passphrase);
       }
-      if (client._testOnly) client._testOnly.setEnabled(true);
+      if (client._testOnly) {
+        client._testOnly.setEnabled(true);
+        client._testOnly.setApiBase(payload.apiBase);
+      }
       if (vault._testOnly) vault._testOnly.setEnabled(true);
-      const recovery = await sc.generateRecoveryKey();
-      await client.enableAndRegister({
-        recoveryKey: recovery.display,
+      await client.login({
+        authSubject: payload.authSubject,
+        recoveryKey: payload.syncRecovery,
         vaultRecoveryKey: payload.recoveryDisplay,
         passphrase: payload.passphrase
       });
-      await chrome.storage.local.set({
-        csi_taste_profile: {
-          schemaVersion: 2,
-          goals: ['keep-stale'],
-          updatedAt: 20,
-          rev: 20,
-          boughtBefore: {}
-        }
-      });
+      // Align local with remote so the signed-out snapshot matches the merge base.
       await client.syncNow();
       const before = await client.downloadAndDecryptRecords();
       const taste = before.find((row) => row.record_type === 'taste_profile');
-      const bearer = await chrome.storage.session.get('csi_sync_client_bearer');
-      const token =
-        bearer && bearer.csi_sync_client_bearer ? bearer.csi_sync_client_bearer.token : null;
-      const base = (await chrome.storage.local.get('csi_api_base')).csi_api_base;
+      if (!taste) throw new Error('expected live taste profile before deletion');
+      const base = payload.apiBase;
       const snap = await chrome.storage.local.get(['csi_sync_client_state', 'csi_taste_profile']);
+      await client.logout();
+      // Another device deletes while this device is signed out.
+      const other = await client.login({
+        authSubject: payload.authSubject,
+        recoveryKey: payload.syncRecovery,
+        vaultRecoveryKey: payload.recoveryDisplay,
+        passphrase: payload.passphrase
+      });
+      const otherBearer = await chrome.storage.session.get('csi_sync_client_bearer');
+      const otherToken =
+        otherBearer && otherBearer.csi_sync_client_bearer
+          ? otherBearer.csi_sync_client_bearer.token
+          : null;
       const del = await fetch(String(base).replace(/\/+$/, '') + '/api/sync/records', {
         method: 'DELETE',
         headers: {
           Accept: 'application/json',
-          Authorization: 'Bearer ' + token,
+          Authorization: 'Bearer ' + otherToken,
           'Content-Type': 'application/json'
         },
         body: JSON.stringify({
@@ -625,20 +656,35 @@ async function main() {
           expected_record_version: taste.record_version
         })
       });
+      await client.logout();
+      // Signed-out device comes back with its pre-delete local copy.
       await chrome.storage.local.set({
         csi_sync_client_state: snap.csi_sync_client_state,
         csi_taste_profile: snap.csi_taste_profile
+      });
+      await client.login({
+        authSubject: payload.authSubject,
+        recoveryKey: payload.syncRecovery,
+        vaultRecoveryKey: payload.recoveryDisplay,
+        passphrase: payload.passphrase
       });
       await client.syncNow();
       const after = await client.downloadAndDecryptRecords();
       const local = await chrome.storage.local.get('csi_taste_profile');
       await client.logout();
       return {
+        otherLogin: !!(other && other.accountId),
         deleteStatus: del.status,
         stillGone: !after.find((row) => row.record_type === 'taste_profile'),
         localCleared: local.csi_taste_profile == null
       };
-    }, { passphrase: PASSPHRASE, recoveryDisplay: recreate.recoveryDisplay });
+    }, {
+      passphrase: PASSPHRASE,
+      recoveryDisplay: signedOut.recoveryDisplay,
+      authSubject: signedOut.authSubject,
+      syncRecovery: signedOut.syncRecovery,
+      apiBase: API_BASE
+    });
     assert(noResurrect.deleteStatus === 200, 'remote profile deleted');
     assert(noResurrect.stillGone, 'stale device does not resurrect remote deletion');
     assert(noResurrect.localCleared, 'matching stale local is cleared');
@@ -652,6 +698,13 @@ async function main() {
       if (!status.unlocked) {
         await vault.unlockWithPassphrase(payload.passphrase);
       }
+      if (client._testOnly) {
+        client._testOnly.setEnabled(true);
+        client._testOnly.setApiBase(payload.apiBase);
+        // Drop prior account meta so a new recovery key can mint a new auth subject.
+        await client._testOnly.clearMeta();
+      }
+      if (vault._testOnly) vault._testOnly.setEnabled(true);
       const recoveryA = await sc.generateRecoveryKey();
       const a = await client.enableAndRegister({
         recoveryKey: recoveryA.display,
@@ -671,6 +724,7 @@ async function main() {
 
       // Second vault/account on the same device profile is simulated by a fresh
       // register after logout; uses a new recovery key for auth subject.
+      if (client._testOnly) await client._testOnly.clearMeta();
       const recoveryB = await sc.generateRecoveryKey();
       const b = await client.enableAndRegister({
         recoveryKey: recoveryB.display,
@@ -684,7 +738,7 @@ async function main() {
       // A's prior bearer must not authorize reads after logout / account switch.
       let staleStatus = null;
       if (tokenA) {
-        const base = (await chrome.storage.local.get('csi_api_base')).csi_api_base;
+        const base = payload.apiBase;
         const res = await fetch(String(base).replace(/\/+$/, '') + '/api/sync/key-wraps?limit=10', {
           headers: {
             Accept: 'application/json',
@@ -707,7 +761,7 @@ async function main() {
         distinct: a.accountId !== b.accountId,
         staleStatus: staleStatus
       };
-    }, { passphrase: PASSPHRASE, recoveryDisplay: accountA.recoveryDisplay });
+    }, { passphrase: PASSPHRASE, recoveryDisplay: accountA.recoveryDisplay, apiBase: API_BASE });
     assert(isolation.distinct, 'two accounts are distinct');
     assert(isolation.wrapsA >= 1, 'account A uploaded wraps');
     assert(isolation.wrapsB >= 1, 'account B uploaded wraps');

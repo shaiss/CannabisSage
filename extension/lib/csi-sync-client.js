@@ -336,8 +336,8 @@
     }
   }
 
-  async function loadBases() {
-    const accountId = await currentAccountId();
+  async function loadBases(accountIdOverride) {
+    const accountId = accountIdOverride || (await currentAccountId());
     if (!accountId) return {};
     const local = storageArea('local');
     if (!local) throw SyncClientError();
@@ -353,8 +353,8 @@
     return typeof opened === 'object' ? opened : {};
   }
 
-  async function saveBases(map) {
-    const accountId = await currentAccountId();
+  async function saveBases(map, accountIdOverride) {
+    const accountId = accountIdOverride || (await currentAccountId());
     if (!accountId) throw SyncClientError('not_configured');
     const local = storageArea('local');
     if (!local) throw SyncClientError();
@@ -888,11 +888,14 @@
     // newer remote generation. After adoption the old seal cannot be read.
     let priorBases = null;
     let priorUnreadable = false;
-    try {
-      priorBases = await loadBases();
-    } catch (e) {
-      priorUnreadable = !!(e && e.message === 'rotation_pending');
-      if (!priorUnreadable) throw e;
+    const lookupAccountId = (await currentAccountId()) || accountId;
+    if (lookupAccountId) {
+      try {
+        priorBases = await loadBases(lookupAccountId);
+      } catch (e) {
+        priorUnreadable = !!(e && e.message === 'rotation_pending');
+        if (!priorUnreadable) throw e;
+      }
     }
     await vault.adoptRemoteGeneration({
       accountId: accountId,
@@ -902,17 +905,19 @@
       recoveryKey: opts.vaultRecoveryKey || opts.recoveryKey
     });
     if (priorBases && typeof priorBases === 'object') {
-      await saveBases(priorBases);
+      await saveBases(priorBases, accountId);
     } else if (priorUnreadable) {
-      await rebaseUnreadableBases();
+      await rebaseUnreadableBases(accountId);
     }
   }
 
-  async function rebaseUnreadableBases() {
-    const liveSeal = await readAccountSeal(LOCAL_BASES_KEY);
+  async function rebaseUnreadableBases(accountIdOverride) {
+    const accountId = accountIdOverride || (await currentAccountId());
+    if (!accountId) return;
+    const liveSeal = await readAccountSeal(LOCAL_BASES_KEY, accountId);
     if (!liveSeal) return;
     try {
-      await loadBases();
+      await loadBases(accountId);
       return;
     } catch (e) {
       if (!e || e.message !== 'rotation_pending') throw e;
@@ -920,11 +925,12 @@
     // No local rotation can reopen this seal. Drop the unreadable ancestors and
     // require a conflict choice before any upload or remote restore.
     const meta = (await loadMeta()) || {};
-    if (meta.account_id) {
+    if (meta.account_id || accountId) {
+      meta.account_id = meta.account_id || accountId;
       meta.reconcile_pending = true;
       await saveMeta(meta);
     }
-    await saveBases({});
+    await saveBases({}, accountId);
   }
 
   async function ensureVaultMatchesAccount(accountId, opts, bearer) {
@@ -1051,6 +1057,12 @@
   }
 
   async function login(opts) {
+    return runExclusive(function () {
+      return loginUnlocked(opts);
+    });
+  }
+
+  async function loginUnlocked(opts) {
     assertEnabled();
     opts = opts || {};
     let vaultSnap = null;
@@ -1141,18 +1153,22 @@
       // After a history-free login (for example post-logout), download/reconcile
       // before any create-upload. Intact local sync history from a vault lock
       // or expired session must not be treated as a blank slate.
+      const latestMeta = (await loadMeta()) || meta;
       const hasSyncHistory = !!(
-        meta.record_ids &&
-        typeof meta.record_ids === 'object' &&
-        Object.keys(meta.record_ids).length
+        latestMeta.record_ids &&
+        typeof latestMeta.record_ids === 'object' &&
+        Object.keys(latestMeta.record_ids).length
       );
       await saveMeta({
         account_id: accountId,
         auth_subject: authSubject,
-        enabled_at: meta.enabled_at || Date.now(),
-        record_ids: meta.record_ids || null,
-        reconcile_pending: hasSyncHistory ? !!meta.reconcile_pending : true,
-        last_successful_sync_at: meta.last_successful_sync_at || null
+        enabled_at: latestMeta.enabled_at || meta.enabled_at || Date.now(),
+        record_ids: latestMeta.record_ids || meta.record_ids || null,
+        reconcile_pending: hasSyncHistory
+          ? !!(latestMeta.reconcile_pending || meta.reconcile_pending)
+          : true,
+        last_successful_sync_at:
+          latestMeta.last_successful_sync_at || meta.last_successful_sync_at || null
       });
       await saveBearer(pendingBearer);
       await clearConflictSnapshot();
@@ -1183,13 +1199,24 @@
     if (vault.hasPendingRotation && (await vault.hasPendingRotation())) return;
     const journal = await loadRotationRollback();
     if (!journal || typeof journal !== 'object') {
-      // A committed rotation can leave a staged seal after the journal is gone.
-      // Promote it when the current key can open it, otherwise leave the live seal.
-      if (await readAccountSeal(LOCAL_BASES_PENDING_KEY)) {
-        try {
-          await restoreBasesAfterRotation();
-        } catch (e) {
-          // Later unlocked syncs can retry the staged seal.
+      // Without a journal, a readable live map is the newer authority. Promote
+      // the staged seal only when the live seal cannot be read.
+      const pendingSeal = await readAccountSeal(LOCAL_BASES_PENDING_KEY);
+      if (pendingSeal) {
+        const liveSeal = await readAccountSeal(LOCAL_BASES_KEY);
+        const keys = await vault.getUnlockedSyncKeys();
+        const version = keys && typeof keys.dekKeyVersion === 'number' ? keys.dekKeyVersion : 1;
+        const liveReadable =
+          liveSeal &&
+          (!liveSeal.enc ||
+            typeof liveSeal.dek_key_version !== 'number' ||
+            liveSeal.dek_key_version === version);
+        if (!liveReadable) {
+          try {
+            await restoreBasesAfterRotation();
+          } catch (e) {
+            // Later unlocked syncs can retry the staged seal.
+          }
         }
       }
       return;
@@ -1231,8 +1258,8 @@
     if (restored) await clearRotationRollback();
   }
 
-  async function readAccountSeal(storageKey) {
-    const accountId = await currentAccountId();
+  async function readAccountSeal(storageKey, accountIdOverride) {
+    const accountId = accountIdOverride || (await currentAccountId());
     if (!accountId) return null;
     const local = storageArea('local');
     if (!local) return null;
@@ -1377,8 +1404,15 @@
     if (liveReadable) {
       const accountId = await currentAccountId();
       const opened = accountId ? await openBasesMap(accountId, liveSeal) : null;
-      if (opened && typeof opened === 'object') {
-        await clearPendingBases();
+      const pending = await loadPendingBases();
+      if (opened && typeof opened === 'object' && pending && typeof pending === 'object') {
+        const covers = Object.keys(pending).every(function (id) {
+          return Object.prototype.hasOwnProperty.call(opened, id);
+        });
+        // Keep the staged seal when live bases do not cover it. A readable
+        // live map is still usable, so this leftover seal must not block sync
+        // or overwrite the live map.
+        if (covers) await clearPendingBases();
         return false;
       }
     }
@@ -1858,6 +1892,10 @@
     if (!cleanup) return;
     const meta = await loadMeta();
     if (cleanup.account_id && (!meta || meta.account_id !== cleanup.account_id)) return;
+    // Confirm the sync API is reachable before treating a wrap DELETE 404 as
+    // success. A disabled API also returns 404 and must not clear this marker.
+    await downloadKeyWrapsWithBearer(session);
+    await downloadDekWrapsWithBearer(session);
     const previous = Array.isArray(cleanup.previousUmkWraps) ? cleanup.previousUmkWraps : [];
     for (let i = 0; i < previous.length; i++) {
       await deleteRemoteKeyWrap(session, previous[i]);
@@ -1935,6 +1973,17 @@
    * Compromise rotation: new recovery key => new auth_proof; revoke other sessions.
    */
   let rotationBusy = false;
+  let syncBusy = false;
+  let exclusiveTail = Promise.resolve();
+
+  function runExclusive(task) {
+    const run = exclusiveTail.then(task, task);
+    exclusiveTail = run.then(
+      function () {},
+      function () {}
+    );
+    return run;
+  }
 
   async function rotateAuthProof(opts) {
     assertEnabled();
@@ -2791,18 +2840,23 @@
    * Upload local stores, apply remote records, and only then advance versions.
    */
   async function syncNow() {
-    try {
-      return await syncNowUnlocked();
-    } catch (syncErr) {
-      if (syncErr && syncErr.message === 'conflict') {
-        try {
-          await rememberConflictSnapshot();
-        } catch (snapErr) {
-          // The conflict still stands if the snapshot cannot be saved.
+    return runExclusive(async function () {
+      syncBusy = true;
+      try {
+        return await syncNowUnlocked();
+      } catch (syncErr) {
+        if (syncErr && syncErr.message === 'conflict') {
+          try {
+            await rememberConflictSnapshot();
+          } catch (snapErr) {
+            // The conflict still stands if the snapshot cannot be saved.
+          }
         }
+        throw syncErr;
+      } finally {
+        syncBusy = false;
       }
-      throw syncErr;
-    }
+    });
   }
 
   async function syncNowUnlocked() {
@@ -3550,6 +3604,12 @@
    * Resolve a sync conflict by keeping the local stores or the remote records.
    */
   async function resolveSyncConflict(opts) {
+    return runExclusive(function () {
+      return resolveSyncConflictUnlocked(opts);
+    });
+  }
+
+  async function resolveSyncConflictUnlocked(opts) {
     assertEnabled();
     opts = opts || {};
     const choice = opts.choice;
@@ -3781,10 +3841,13 @@
     }
     if (!unlocked) {
       await clearSessionBearer();
-    } else if (meta && meta.account_id) {
+    } else if (meta && meta.account_id && !syncBusy) {
       try {
-        await recoverCommittedRotation();
-        await applyForgetPending();
+        await runExclusive(async function () {
+          if (syncBusy) return;
+          await recoverCommittedRotation();
+          await applyForgetPending();
+        });
       } catch (e) {
         // Status still reports the vault state if cleanup cannot finish.
       }

@@ -3167,6 +3167,217 @@ async function main() {
     assert(reg.accountId, 'remote rotation fixture keeps the account id');
   }
 
+  // Login must keep reconcile_pending when remote adoption cannot read old bases.
+  {
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const setup = await unlockVault(vault);
+    const recovery = await sc.generateRecoveryKey();
+    const reg = await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: setup.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'rebase-login',
+      updatedAt: 1,
+      rev: 1
+    };
+    await client.syncNow();
+    const staleStore = structuredClone(chrome.storage.local._store);
+    const newRecovery = await sc.generateRecoveryKey();
+    const rotated = await client.rotateAuthProof({
+      currentRecoveryKey: recovery.display,
+      vaultRecoveryKey: setup.recoveryDisplay,
+      newRecoveryKey: newRecovery.display,
+      passphrase: PASSPHRASE
+    });
+    assert(rotated && rotated.ok, 'remote rotation for rebase-login fixture succeeds');
+
+    const chromeStale = makeChromeMock();
+    Object.keys(staleStore).forEach(function (key) {
+      chromeStale.storage.local._store[key] = staleStore[key];
+    });
+    const staleSeal = chromeStale.storage.local._store.csi_sync_client_bases[reg.accountId];
+    staleSeal.dek_key_version = (staleSeal.dek_key_version || 1) + 7;
+    const stale = loadClient(chromeStale, api.fetchFn);
+    stale.client._testOnly.setEnabled(true);
+    stale.vault._testOnly.setEnabled(true);
+    await stale.vault.unlockWithPassphrase(PASSPHRASE);
+    await stale.client.login({
+      recoveryKey: newRecovery.display,
+      vaultRecoveryKey: newRecovery.display,
+      passphrase: PASSPHRASE
+    });
+    const metaAfter = await stale.client._testOnly.loadMeta();
+    assert(
+      metaAfter && metaAfter.reconcile_pending,
+      'login keeps reconcile pending after unreadable bases are rebased'
+    );
+    assert(
+      metaAfter.record_ids && Object.keys(metaAfter.record_ids).length >= 1,
+      'rebase-login fixture still has record ids'
+    );
+  }
+
+  // Sign-in after logout must adopt a newer remote generation without an account id.
+  {
+    const api = makeMockApi();
+    const chromeA = makeChromeMock();
+    const deviceA = loadClient(chromeA, api.fetchFn);
+    deviceA.client._testOnly.setEnabled(true);
+    deviceA.vault._testOnly.setEnabled(true);
+    const setupA = await unlockVault(deviceA.vault);
+    const recovery = await deviceA.crypto.generateRecoveryKey();
+    const reg = await deviceA.client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: setupA.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    chromeA.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'device-a',
+      updatedAt: 1,
+      rev: 1
+    };
+    await deviceA.client.syncNow();
+
+    const chromeB = makeChromeMock();
+    const deviceB = loadClient(chromeB, api.fetchFn);
+    deviceB.client._testOnly.setEnabled(true);
+    deviceB.vault._testOnly.setEnabled(true);
+    await deviceB.client.login({
+      authSubject: reg.authSubject,
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: setupA.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    await deviceB.client.logout();
+    assert(!(await deviceB.client._testOnly.loadMeta()), 'logout clears device B sync meta');
+
+    const newRecovery = await deviceA.crypto.generateRecoveryKey();
+    const rotated = await deviceA.client.rotateAuthProof({
+      currentRecoveryKey: recovery.display,
+      vaultRecoveryKey: setupA.recoveryDisplay,
+      newRecoveryKey: newRecovery.display,
+      passphrase: PASSPHRASE
+    });
+    assert(rotated && rotated.ok, 'device A rotates keys while device B is signed out');
+
+    await deviceB.client.login({
+      recoveryKey: newRecovery.display,
+      vaultRecoveryKey: newRecovery.display,
+      passphrase: PASSPHRASE
+    });
+    const metaB = await deviceB.client._testOnly.loadMeta();
+    assert(metaB && metaB.account_id === reg.accountId, 'post-logout login stores the account id');
+    const vaultB = deviceB.vault._testOnly.getMeta();
+    assert(
+      vaultB && vaultB.umk_key_version > 1,
+      'post-logout login adopts the remote vault generation'
+    );
+  }
+
+  // A leftover staged seal must not replace live bases that dropped a staged id.
+  {
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const setup = await unlockVault(vault);
+    const recovery = await sc.generateRecoveryKey();
+    const reg = await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: setup.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'stale-pending',
+      updatedAt: 1,
+      rev: 1
+    };
+    chrome.storage.local._store.csi_compare = ['sku-a'];
+    await client.syncNow();
+    const fullBases = await client._testOnly.loadBases();
+    const ids = Object.keys(fullBases);
+    assert(ids.length >= 2, 'stale pending fixture has two merge bases');
+    await client._testOnly.savePendingBases(fullBases);
+    const newerLive = {};
+    newerLive[ids[0]] = fullBases[ids[0]];
+    await client._testOnly.saveBases(newerLive);
+    delete chrome.storage.local._store.csi_sync_client_rotation_rollback;
+    await client._testOnly.recoverCommittedRotation();
+    const after = await client._testOnly.loadBases();
+    assert(
+      !Object.prototype.hasOwnProperty.call(after, ids[1]),
+      'recovery does not restore a staged id that live bases already dropped'
+    );
+    assert(
+      Object.prototype.hasOwnProperty.call(
+        chrome.storage.local._store.csi_sync_client_bases_pending || {},
+        reg.accountId
+      ),
+      'staged bases stay until live bases cover them'
+    );
+    const synced = await client.syncNow();
+    assert(synced && synced.ok === true, 'Sync now proceeds with readable live bases');
+  }
+
+  // Disabled wrap routes must not clear a leftover rotation cleanup marker.
+  {
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    let apiDisabled = false;
+    const fetchFn = async function (url, init) {
+      const path = new URL(url).pathname;
+      if (
+        apiDisabled &&
+        (path === '/api/sync/key-wraps' || path === '/api/sync/dek-wraps')
+      ) {
+        return {
+          ok: false,
+          status: 404,
+          async text() {
+            return JSON.stringify({ error: 'not_found' });
+          }
+        };
+      }
+      return api.fetchFn(url, init);
+    };
+    const { client, vault, crypto: sc } = loadClient(chrome, fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const setup = await unlockVault(vault);
+    const recovery = await sc.generateRecoveryKey();
+    const reg = await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: setup.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    await client.syncNow();
+    chrome.storage.local._store.csi_sync_client_rotation_cleanup = {
+      account_id: reg.accountId,
+      previousUmkWraps: [{ wrap_id: 'old-wrap', key_version: 1 }],
+      previousDekWraps: []
+    };
+    chrome.storage.local._store.csi_sync_client_rotation_rollback = {
+      previousUmkWraps: [{ wrap_id: 'old-wrap', key_version: 1 }]
+    };
+    apiDisabled = true;
+    await client.status();
+    assert(
+      chrome.storage.local._store.csi_sync_client_rotation_cleanup &&
+        chrome.storage.local._store.csi_sync_client_rotation_cleanup.account_id === reg.accountId,
+      'status does not clear rotation cleanup when wrap routes return 404'
+    );
+  }
+
   console.log(`smoke-sync-client: OK (${checks} checks)`);
 }
 

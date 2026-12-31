@@ -2125,9 +2125,17 @@ async function main() {
     stuckState.restoreAttempt = {
       account_id: reg.accountId,
       record_id: recordId,
+      phase: 'adopt',
+      expected_tomb_version: 1,
       record_version: winnerRemote.record_version,
       nonce: winnerRemote.nonce,
       payload: winnerRemote.payload,
+      expected_local: {
+        goals: ['calm'],
+        note: 'interrupted-loser',
+        updatedAt: 3,
+        rev: 3
+      },
       store_key: 'csi_taste_profile'
     };
     const stuck = loadClient(chromeStuck, api.fetchFn);

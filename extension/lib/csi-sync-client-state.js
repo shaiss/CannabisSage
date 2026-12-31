@@ -522,8 +522,8 @@
   }
 
   /**
-   * Durable proof that this device completed restore_deleted for a record and
-   * still needs to adopt the payload locally / advance merge metadata.
+   * Durable restore journal: phase `uploading` before PUT, `adopt` after the
+   * server accepts restore_deleted and before local metadata advances.
    */
   async function saveRestoreAttempt(row) {
     if (!row || !row.record_id) return;
@@ -531,9 +531,14 @@
       state.restoreAttempt = {
         account_id: row.account_id || null,
         record_id: row.record_id,
+        phase: row.phase === 'adopt' ? 'adopt' : 'uploading',
+        expected_tomb_version:
+          row.expected_tomb_version != null ? row.expected_tomb_version : null,
         record_version: row.record_version != null ? row.record_version : null,
         nonce: row.nonce != null ? row.nonce : null,
         payload: row.payload !== undefined ? cloneJson(row.payload) : null,
+        expected_local:
+          row.expected_local !== undefined ? cloneJson(row.expected_local) : null,
         store_key: row.store_key || null
       };
     });

@@ -2008,6 +2008,7 @@
     // Survive the sync that clears the local tombstone so a later recreate can
     // call restore_deleted without treating any missing base as intent.
     await stateStore.addForgetPendingRecord(meta.account_id || null, recordId);
+    await stateStore.clearRestoreAttemptIfRecord(recordId);
     return { ok: true };
   }
 
@@ -2136,36 +2137,119 @@
         forgetPending = await stateStore.loadForgetPending();
       }
     }
-    async function adoptUploadedLocalStore(storeKey, expectedLocal, uploaded) {
-      const uploadedPayload =
-        uploaded.payload !== undefined ? uploaded.payload : expectedLocal;
-      // Always commit so a restore race that adopted a peer payload replaces the
-      // losing local value before the merge base advances.
-      await commitLocalStore(storeKey, expectedLocal, uploadedPayload);
-      return uploadedPayload;
+    const suppressRestoreIds = {};
+    async function finishRestoreAdoption(store, attempt, remoteRow, localValue) {
+      const attemptId = attempt.record_id;
+      const journalPayload =
+        attempt.payload != null
+          ? assertSyncedPayload(store.recordType, attempt.payload)
+          : assertSyncedPayload(store.recordType, remoteRow.payload);
+      const remotePayload = assertSyncedPayload(store.recordType, remoteRow.payload);
+      let nextLocal = journalPayload;
+      if (localValue == null) {
+        nextLocal = null;
+      } else if (!payloadsEqual(localValue, journalPayload)) {
+        if (
+          attempt.expected_local != null &&
+          payloadsEqual(localValue, attempt.expected_local)
+        ) {
+          // Still the pre-restore snapshot - adopt the journaled/remote result.
+          nextLocal = remotePayload;
+        } else {
+          // Preserve edits made after the journaled restore snapshot.
+          try {
+            nextLocal = mergePayloads(journalPayload, localValue, remotePayload).payload;
+          } catch (e) {
+            throw SyncClientError('conflict');
+          }
+          nextLocal = assertSyncedPayload(store.recordType, nextLocal);
+        }
+      } else if (!payloadsEqual(journalPayload, remotePayload)) {
+        // Peer edited after our restore; journaled payload is the merge base.
+        try {
+          nextLocal = mergePayloads(journalPayload, localValue, remotePayload).payload;
+        } catch (e) {
+          nextLocal = remotePayload;
+        }
+        nextLocal = assertSyncedPayload(store.recordType, nextLocal);
+      }
+      if (localValue == null && nextLocal == null) {
+        // User deleted locally while restore was in flight.
+        await clearForgetPendingRecord(attemptId);
+        forgetPending = await stateStore.loadForgetPending();
+        await stateStore.clearRestoreAttemptIfRecord(attemptId);
+        restoreAttempt = await stateStore.loadRestoreAttempt();
+        suppressRestoreIds[attemptId] = true;
+        return false;
+      }
+      if (localValue == null || !payloadsEqual(localValue, nextLocal)) {
+        await commitLocalStore(store.key, localValue, nextLocal);
+      }
+      versions[attemptId] = remoteRow.record_version;
+      bases[attemptId] = nextLocal;
+      nonces[attemptId] = remoteRow.nonce || attempt.nonce;
+      delete tombstones[attemptId];
+      recordIds[store.recordType] = attemptId;
+      await clearForgetPendingRecord(attemptId);
+      forgetPending = await stateStore.loadForgetPending();
+      await stateStore.clearRestoreAttemptIfRecord(attemptId);
+      restoreAttempt = await stateStore.loadRestoreAttempt();
+      await persistStoreProgress();
+      return true;
     }
-    async function journalAndAdoptRestore(store, recordId, localValue, uploaded) {
+    async function journalAndAdoptRestore(store, recordId, localValue, serverTomb) {
+      await stateStore.saveRestoreAttempt({
+        account_id: accountId,
+        record_id: recordId,
+        phase: 'uploading',
+        expected_tomb_version: serverTomb.version,
+        expected_local: localValue,
+        store_key: store.key
+      });
+      const uploaded = await uploadRecordWithConflictMerge({
+        recordId: recordId,
+        dekSlot: store.slot,
+        recordType: store.recordType,
+        schemaVersion: 1,
+        payload: localValue,
+        expectedRecordVersion: serverTomb.version,
+        restoreDeleted: true,
+        persistBase: false
+      });
+      await assertStillUnlocked(startedGen);
       const uploadedPayload =
         uploaded.payload !== undefined ? uploaded.payload : localValue;
       const uploadedNonce = recordNonce(uploaded.record) || null;
       await stateStore.saveRestoreAttempt({
         account_id: accountId,
         record_id: recordId,
+        phase: 'adopt',
+        expected_tomb_version: serverTomb.version,
         record_version: uploaded.recordVersion,
         nonce: uploadedNonce,
         payload: uploadedPayload,
+        expected_local: localValue,
         store_key: store.key
       });
-      await adoptUploadedLocalStore(store.key, localValue, uploaded);
-      versions[recordId] = uploaded.recordVersion;
-      bases[recordId] = uploadedPayload;
-      delete tombstones[recordId];
-      nonces[recordId] = uploadedNonce || nonces[recordId];
-      await clearForgetPendingRecord(recordId);
-      forgetPending = await stateStore.loadForgetPending();
-      await stateStore.clearRestoreAttemptIfRecord(recordId);
-      await persistStoreProgress();
-      return uploadedPayload;
+      restoreAttempt = await stateStore.loadRestoreAttempt();
+      const currentLocal = await readLocalStore(store.key);
+      await finishRestoreAdoption(
+        store,
+        restoreAttempt,
+        uploaded.record
+          ? Object.assign({}, uploaded.record, {
+              payload: uploadedPayload,
+              record_version: uploaded.recordVersion,
+              nonce: uploadedNonce
+            })
+          : {
+              record_id: recordId,
+              record_version: uploaded.recordVersion,
+              nonce: uploadedNonce,
+              payload: uploadedPayload
+            },
+        currentLocal
+      );
     }
     let restoreAttempt = await stateStore.loadRestoreAttempt();
     if (
@@ -2189,50 +2273,38 @@
         restoreAttempt.record_id &&
         (restoreAttempt.store_key === store.key ||
           restoreAttempt.record_id === knownId ||
-          (remoteRow && restoreAttempt.record_id === remoteRow.record_id))
+          (remoteRow && restoreAttempt.record_id === remoteRow.record_id) ||
+          (!remoteRow && restoreAttempt.store_key === store.key))
       ) {
         const attemptId = restoreAttempt.record_id;
         if (!remoteRow || remoteRow.record_id !== attemptId) {
-          // Our restore landed, then another device deleted it. Do not use
-          // forgetPending to restore again.
+          // Restore landed then another device deleted it - do not resurrect.
           await clearForgetPendingRecord(attemptId);
           forgetPending = await stateStore.loadForgetPending();
-          await stateStore.clearRestoreAttemptIfRecord(attemptId);
-          restoreAttempt = await stateStore.loadRestoreAttempt();
-        } else {
-          const attemptNonce =
-            restoreAttempt.nonce != null ? String(restoreAttempt.nonce) : null;
-          const remoteNonce =
-            remoteRow.nonce != null ? String(remoteRow.nonce) : null;
-          const sameVersion =
-            restoreAttempt.record_version != null &&
-            remoteRow.record_version === restoreAttempt.record_version;
-          const sameNonce = attemptNonce && remoteNonce && attemptNonce === remoteNonce;
-          const samePayload =
+          if (
+            localValue != null &&
             restoreAttempt.payload != null &&
-            payloadsEqual(restoreAttempt.payload, remoteRow.payload);
-          if (sameVersion && (sameNonce || samePayload)) {
-            const restored = assertSyncedPayload(
-              store.recordType,
-              restoreAttempt.payload != null ? restoreAttempt.payload : remoteRow.payload
-            );
-            if (localValue == null || !payloadsEqual(localValue, restored)) {
-              await commitLocalStore(store.key, localValue, restored);
-            }
-            versions[attemptId] = remoteRow.record_version;
-            bases[attemptId] = restored;
-            nonces[attemptId] = remoteNonce || restoreAttempt.nonce;
-            delete tombstones[attemptId];
-            recordIds[store.recordType] = attemptId;
-            await clearForgetPendingRecord(attemptId);
-            forgetPending = await stateStore.loadForgetPending();
-            await stateStore.clearRestoreAttemptIfRecord(attemptId);
-            restoreAttempt = await stateStore.loadRestoreAttempt();
-            await persistStoreProgress();
-            continue;
+            payloadsEqual(localValue, restoreAttempt.payload)
+          ) {
+            await commitLocalStore(store.key, localValue, null);
           }
+          delete tombstones[attemptId];
           await stateStore.clearRestoreAttemptIfRecord(attemptId);
           restoreAttempt = await stateStore.loadRestoreAttempt();
+          suppressRestoreIds[attemptId] = true;
+          await persistStoreProgress();
+          if ((await readLocalStore(store.key)) == null) continue;
+        } else {
+          const finished = await finishRestoreAdoption(
+            store,
+            restoreAttempt,
+            remoteRow,
+            localValue
+          );
+          if (finished) continue;
+          if (suppressRestoreIds[attemptId]) {
+            if ((await readLocalStore(store.key)) == null) continue;
+          }
         }
       }
       const previouslySynced = !!(
@@ -2276,43 +2348,19 @@
           const recreateIntent =
             tombstones[recordId] != null ||
             forgetPendingHas(forgetPending, recordId, accountId);
-          if (recreateIntent && serverTomb) {
-            const uploaded = await uploadRecordWithConflictMerge({
-              recordId: recordId,
-              dekSlot: store.slot,
-              recordType: store.recordType,
-              schemaVersion: 1,
-              payload: localValue,
-              expectedRecordVersion: serverTomb.version,
-              restoreDeleted: true,
-              // Defer base write until after journalAndAdoptRestore so a crash
-              // cannot leave the peer base paired with the losing local value.
-              persistBase: false
-            });
-            await assertStillUnlocked(startedGen);
-            await journalAndAdoptRestore(store, recordId, localValue, uploaded);
+          if (recreateIntent && serverTomb && !suppressRestoreIds[recordId]) {
+            await journalAndAdoptRestore(store, recordId, localValue, serverTomb);
             restoreAttempt = await stateStore.loadRestoreAttempt();
             continue;
           }
           throw SyncClientError('conflict');
         }
-        if (serverTomb) {
+        if (serverTomb && !suppressRestoreIds[recordId]) {
           // No local sync progress for this id: treat new local data as an
           // intentional recreate of the same record identity (restore_deleted).
           // previouslySynced missing-base without forgetPending still conflicts
           // above, which is the interrupted-sync footgun Entelligence flagged.
-          const uploaded = await uploadRecordWithConflictMerge({
-            recordId: recordId,
-            dekSlot: store.slot,
-            recordType: store.recordType,
-            schemaVersion: 1,
-            payload: localValue,
-            expectedRecordVersion: serverTomb.version,
-            restoreDeleted: true,
-            persistBase: false
-          });
-          await assertStillUnlocked(startedGen);
-          await journalAndAdoptRestore(store, recordId, localValue, uploaded);
+          await journalAndAdoptRestore(store, recordId, localValue, serverTomb);
           restoreAttempt = await stateStore.loadRestoreAttempt();
           continue;
         }

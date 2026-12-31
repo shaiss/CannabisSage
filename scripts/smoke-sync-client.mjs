@@ -2104,21 +2104,31 @@ async function main() {
       chrome.storage.local._store.csi_sync_client_state.byAccount[reg.accountId].bases;
     assert(bases[recordId].note === 'winner', 'losing restore advances base to winner');
 
-    // Interrupted restore: server already live, local still has recreate intent
-    // and the losing payload, with no base yet. Next sync must adopt remote.
+    // Interrupted restore: journaled restoreAttempt after PUT, crash before
+    // local adopt. Next sync must finish from the journal, not forgetPending.
     const chromeStuck = makeChromeMock();
     const stuckState = structuredClone(
       chrome.storage.local._store.csi_sync_client_state
     );
-    // Simulate crash after PUT succeeded but before local adopt/persist.
     if (stuckState.byAccount && stuckState.byAccount[reg.accountId]) {
       delete stuckState.byAccount[reg.accountId].bases[recordId];
       delete stuckState.byAccount[reg.accountId].versions[recordId];
       delete stuckState.byAccount[reg.accountId].nonces[recordId];
     }
+    const winnerRemote = (await client.downloadAndDecryptRecords()).find(
+      (row) => row.record_id === recordId
+    );
     stuckState.forgetPending = {
       account_id: reg.accountId,
       record_ids: [recordId]
+    };
+    stuckState.restoreAttempt = {
+      account_id: reg.accountId,
+      record_id: recordId,
+      record_version: winnerRemote.record_version,
+      nonce: winnerRemote.nonce,
+      payload: winnerRemote.payload,
+      store_key: 'csi_taste_profile'
     };
     const stuck = loadClient(chromeStuck, api.fetchFn);
     stuck.client._testOnly.setEnabled(true);
@@ -2139,7 +2149,11 @@ async function main() {
     await stuck.client.syncNow();
     assert(
       chromeStuck.storage.local._store.csi_taste_profile.note === 'winner',
-      'interrupted restore resumes by adopting the live remote payload'
+      'interrupted restore resumes from restoreAttempt journal'
+    );
+    assert(
+      (chromeStuck.storage.local._store.csi_sync_client_state.restoreAttempt == null),
+      'restoreAttempt clears after resume'
     );
   }
 

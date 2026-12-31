@@ -2097,6 +2097,38 @@ async function main() {
         c.body.includes('restore_deleted')
     );
     assert(resurrectPuts.length === 0, 'signed-out stale device does not restore_deleted');
+
+    // Recreate intent from the first deletion must not restore a later tombstone.
+    chromeB.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'b-recreate',
+      updatedAt: 2,
+      rev: 2
+    };
+    chromeA.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'a-restore',
+      updatedAt: 2,
+      rev: 2
+    };
+    await a.client.syncNow();
+    delete chromeA.storage.local._store.csi_taste_profile;
+    await a.client.forgetRecordType('taste_profile');
+    await a.client.syncNow();
+    const newerTomb = api.state.tombstones.get(reg.accountId)?.get(recordId);
+    assert(newerTomb && newerTomb.record_version > 1, 'peer delete after restore writes a newer tombstone');
+    let newerDeleteConflict = false;
+    try {
+      await b.client.syncNow();
+    } catch (e) {
+      newerDeleteConflict = e && e.message === 'conflict';
+    }
+    assert(newerDeleteConflict, 'recreate intent does not restore a newer peer deletion');
+    const liveAfterNewerDelete = [...(api.state.records.get(reg.accountId)?.values() || [])];
+    assert(
+      !liveAfterNewerDelete.some((row) => row.record_id === recordId),
+      'newer peer deletion stays deleted'
+    );
   }
 
   {

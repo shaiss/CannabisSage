@@ -2021,7 +2021,11 @@
     await saveTombstones(tombstones);
     // Survive the sync that clears the local tombstone so a later recreate can
     // call restore_deleted without treating any missing base as intent.
-    await stateStore.addForgetPendingRecord(meta.account_id || null, recordId);
+    await stateStore.addForgetPendingRecord(
+      meta.account_id || null,
+      recordId,
+      versions[recordId] != null ? versions[recordId] : 0
+    );
     return { ok: true };
   }
 
@@ -2041,6 +2045,13 @@
       return false;
     }
     return true;
+  }
+
+  function forgetPendingMatchesTombstone(forgetPending, recordId, accountId, serverTomb) {
+    if (!forgetPendingHas(forgetPending, recordId, accountId) || !serverTomb) return false;
+    const versions = forgetPending && forgetPending.versions;
+    if (!versions || typeof versions[recordId] !== 'number') return false;
+    return versions[recordId] === serverTomb.version;
   }
 
   async function clearForgetPendingRecord(recordId) {
@@ -2239,7 +2250,11 @@
             delete nonces[recordId];
             // Keep recreate intent so a later local profile can restore_deleted
             // against the server tombstone without an extra forgetRecordType.
-            await stateStore.addForgetPendingRecord(accountId, recordId);
+            await stateStore.addForgetPendingRecord(
+              accountId,
+              recordId,
+              serverTomb ? serverTomb.version : null
+            );
             forgetPending = await stateStore.loadForgetPending();
             await persistStoreProgress();
             continue;
@@ -2248,7 +2263,7 @@
           // matches the current server tombstone version (not a newer peer delete).
           const localTomb = tombstones[recordId];
           const recreateIntent =
-            forgetPendingHas(forgetPending, recordId, accountId) ||
+            forgetPendingMatchesTombstone(forgetPending, recordId, accountId, serverTomb) ||
             (localTomb != null &&
               serverTomb != null &&
               localTomb.version === serverTomb.version);
@@ -2279,7 +2294,7 @@
         const localTomb = tombstones[recordId];
         if (
           serverTomb &&
-          (forgetPendingHas(forgetPending, recordId, accountId) ||
+          (forgetPendingMatchesTombstone(forgetPending, recordId, accountId, serverTomb) ||
             (localTomb != null && localTomb.version === serverTomb.version))
         ) {
           const uploaded = await uploadRecordWithConflictMerge({
@@ -2299,6 +2314,9 @@
           await adoptRestoreUpload(store, recordId, localValue, uploaded);
           continue;
         }
+        // A live tombstone can only be recreated by restore_deleted with the
+        // observed tombstone version. Do not fall through to a fresh create.
+        if (serverTomb) throw SyncClientError('conflict');
         const uploaded = await uploadRecordWithConflictMerge({
           recordId: recordId,
           dekSlot: store.slot,
@@ -2337,6 +2355,14 @@
             (tombstoned && remoteMatchesTombstone(tombstones[remoteRow.record_id], remoteRow));
           if (!remoteUnchanged) throw SyncClientError('conflict');
           await deleteRemoteRecord(session, remoteRow.record_id, remoteRow.record_version);
+          if (forgetPendingHas(forgetPending, remoteRow.record_id, accountId)) {
+            await stateStore.addForgetPendingRecord(
+              accountId,
+              remoteRow.record_id,
+              remoteRow.record_version
+            );
+            forgetPending = await stateStore.loadForgetPending();
+          }
           delete versions[remoteRow.record_id];
           delete bases[remoteRow.record_id];
           delete tombstones[remoteRow.record_id];

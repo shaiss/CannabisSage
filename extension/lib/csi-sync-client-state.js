@@ -449,20 +449,34 @@
     return row && typeof row === 'object' ? cloneJson(row) : null;
   }
 
-  async function saveForgetPending(accountId, recordIds) {
+  function forgetVersionMap(row) {
+    const versions = Object.create(null);
+    if (row && row.versions && typeof row.versions === 'object') {
+      const keys = Object.keys(row.versions);
+      for (let i = 0; i < keys.length; i++) {
+        const id = keys[i];
+        if (typeof row.versions[id] === 'number') versions[id] = row.versions[id];
+      }
+    }
+    return versions;
+  }
+
+  async function saveForgetPending(accountId, recordIds, versions) {
     await updateState(function (state) {
       state.forgetPending = {
         account_id: accountId || null,
-        record_ids: Array.isArray(recordIds) ? recordIds.slice() : []
+        record_ids: Array.isArray(recordIds) ? recordIds.slice() : [],
+        versions: versions && typeof versions === 'object' ? forgetVersionMap({ versions: versions }) : {}
       };
     });
   }
 
   /**
    * Atomically add a record id to recreate intent so popup + syncNow cannot
-   * clobber each other with a stale load/save pair.
+   * clobber each other with a stale load/save pair. The tombstone version
+   * binds that intent to the deletion the device observed.
    */
-  async function addForgetPendingRecord(accountId, recordId) {
+  async function addForgetPendingRecord(accountId, recordId, tombstoneVersion) {
     if (!recordId) return;
     await updateState(function (state) {
       const row =
@@ -472,12 +486,15 @@
           !state.forgetPending.account_id ||
           state.forgetPending.account_id === accountId)
           ? state.forgetPending
-          : { account_id: accountId || null, record_ids: [] };
+          : { account_id: accountId || null, record_ids: [], versions: {} };
       const ids = Array.isArray(row.record_ids) ? row.record_ids.slice() : [];
       if (ids.indexOf(recordId) === -1) ids.push(recordId);
+      const versions = forgetVersionMap(row);
+      if (typeof tombstoneVersion === 'number') versions[recordId] = tombstoneVersion;
       state.forgetPending = {
         account_id: accountId || row.account_id || null,
-        record_ids: ids
+        record_ids: ids,
+        versions: versions
       };
     });
   }
@@ -494,8 +511,10 @@
       const next = row.record_ids.filter(function (id) {
         return id !== recordId;
       });
+      const versions = forgetVersionMap(row);
+      delete versions[recordId];
       state.forgetPending = next.length
-        ? { account_id: row.account_id || null, record_ids: next }
+        ? { account_id: row.account_id || null, record_ids: next, versions: versions }
         : null;
     });
   }

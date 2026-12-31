@@ -398,9 +398,17 @@ export default function PrivacyPage() {
             <li>
               <strong>Synced data:</strong> If you use &quot;Delete synced data&quot;, CannabisSage deletes
               your sync account and its encrypted items and encrypted keys from the live database,
-              and, once the server confirms, clears the whole local sync copy on your device. This asks for your recovery key as
-              confirmation. Data on your device is otherwise separate and stays until you remove it
-              with the extension&apos;s own delete controls, or by uninstalling the extension or clearing
+              and, once the server confirms, clears the whole local sync copy on your device. This
+              asks for your recovery key as confirmation. After a successful delete, CannabisSage
+              keeps a short confirmation marker in the live database: the random account identifier,
+              the recovery-derived sign-in identifier, the salted verifier, and the deletion time
+              (rounded to the minute). That marker is not encrypted ciphertext and cannot decrypt
+              past sync data. It is used only so a lost delete response can be confirmed later. It
+              is kept for delete confirmation for up to 90 days and then removed during routine
+              maintenance, and you can ask for earlier removal by emailing{' '}
+              <a href="mailto:support@cannabissage.app">support@cannabissage.app</a>. Data on your
+              device is otherwise separate and stays until you remove it with the
+              extension&apos;s own delete controls, or by uninstalling the extension or clearing
               its storage. Per-item controls on your device (for example removing a saved product)
               update your local data right away, but while sync is set up those items stay in the
               last synced copy and on the server until the next successful sync or until you delete
@@ -408,11 +416,14 @@ export default function PrivacyPage() {
               part of the local sync copy.
             </li>
             <li>
-              <strong>Backups:</strong> Deleting synced data removes it from the live database.
-              Copies can remain in the database provider&apos;s point-in-time recovery history for up to 6
-              hours after deletion, and are then removed automatically. Those copies of the synced
-              contents stay encrypted and cannot be read without your sync passphrase or recovery
-              key. The limited sync metadata listed under Optional sync is not encrypted.
+              <strong>Backups:</strong> Deleting synced data removes the encrypted sync account
+              contents from the live database. Copies can remain in the database provider&apos;s
+              point-in-time recovery history for up to 6 hours after deletion, and are then removed
+              automatically. Those copies of the synced contents stay encrypted and cannot be read
+              without your sync passphrase or recovery key. The limited sync metadata listed under
+              Optional sync is not encrypted. The delete-confirmation marker described under Synced
+              data is separate from those backups and is kept in the live database under the
+              retention described there.
             </li>
             <li>
               <strong>Server logs:</strong> Server request logs are kept for up to 30 days and never

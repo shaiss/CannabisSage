@@ -1186,6 +1186,9 @@
       }
     }
 
+    // Open the journal before the vault stages a pending rotation, so an
+    // IndexedDB failure cannot leave keys pending with nothing uploaded.
+    await loadRotationRollback();
     const remoteRows = await downloadRecords();
     const plainRows = [];
     for (let i = 0; i < remoteRows.length; i++) {
@@ -1686,7 +1689,7 @@
         mergeBase = bases[opts.recordId];
       }
       const decision = mergePayloads(mergeBase, localPayload, remotePayload);
-      payload = decision.payload;
+      payload = assertSyncedPayload(opts.recordType || decrypted.record_type, decision.payload);
       merged = decision.merged;
       recordType = opts.recordType || decrypted.record_type;
       schemaVersion =
@@ -2014,8 +2017,23 @@
     const versions = await loadVersions();
     const nonces = await loadNonces();
     const tombstones = await loadTombstones();
+    let observedVersion = versions[recordId] != null ? versions[recordId] : null;
+    if (observedVersion == null) {
+      // A completed delete clears the local version but keeps the tombstone
+      // version on recreate intent. A second local delete must not replace it
+      // with 0, or a later recreate can never match the server tombstone.
+      const pending = await stateStore.loadForgetPending();
+      if (
+        pending &&
+        pending.versions &&
+        typeof pending.versions[recordId] === 'number' &&
+        pending.versions[recordId] > 0
+      ) {
+        observedVersion = pending.versions[recordId];
+      }
+    }
     tombstones[recordId] = {
-      version: versions[recordId] != null ? versions[recordId] : 0,
+      version: observedVersion != null ? observedVersion : 0,
       nonce: nonces[recordId] || null
     };
     await saveTombstones(tombstones);
@@ -2024,7 +2042,7 @@
     await stateStore.addForgetPendingRecord(
       meta.account_id || null,
       recordId,
-      versions[recordId] != null ? versions[recordId] : 0
+      observedVersion != null ? observedVersion : 0
     );
     return { ok: true };
   }
@@ -2190,7 +2208,7 @@
           recordType: store.recordType,
           schemaVersion: 1,
           payload: mergedAgain,
-          localPayload: currentAfterUpload,
+          localPayload: mergedAgain,
           expectedRecordVersion: uploadedVersion,
           persistBase: false,
           mergeBase: uploadedPayload
@@ -2442,7 +2460,7 @@
           recordType: store.recordType,
           schemaVersion: remoteRow.schema_version || 1,
           payload: mergedAgain,
-          localPayload: currentAfterUpload,
+          localPayload: mergedAgain,
           expectedRecordVersion: uploadedVersion,
           persistBase: false,
           mergeBase: uploadedPayload
@@ -2503,11 +2521,17 @@
   async function finishConfirmedLocalPurge(note, accountId) {
     await saveDeletePending(accountId, { confirmed: true });
     await clearBearer();
+    let journalError = null;
+    try {
+      await clearRotationRollback();
+    } catch (e) {
+      journalError = e;
+    }
     await clearMeta();
-    await clearRotationRollback();
     if (vault.rollbackRecoveryRotation) {
       await vault.rollbackRecoveryRotation({});
     }
+    if (journalError) throw journalError;
     await clearDeletePending();
     await stateStore.clearDeleteAttempt();
     return {

@@ -118,8 +118,8 @@ export default function PrivacyPage() {
 
           <h2>Optional sync</h2>
           <p>
-            Optional sync is not available yet. Sync is off unless you turn it on. If you turn on
-            optional sync, CannabisSage creates an encryption key on your device. Your taste profile
+            Sync is off unless you turn it on. If you turn on optional sync, CannabisSage creates an
+            encryption key on your device. Your taste profile
             (including bought-before flags), taste-map preferences, listing filters, compare
             selections, and saved products and digest are encrypted on your device before they are
             sent to the CannabisSage server. Those encrypted payloads can include product names and

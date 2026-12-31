@@ -861,7 +861,7 @@
   await loadProfileUi();
   await refreshLicenseUi();
 
-  // Offline vault + sync client UI are gated off by default (SYNC_VAULT_ENABLED === false).
+  // Offline vault + sync client UI mount when SYNC_VAULT_ENABLED is true (still opt-in).
   // When disabled, mountPopupUi performs no DOM changes and makes no network calls.
   if (CSI.syncVault && typeof CSI.syncVault.mountPopupUi === 'function') {
     CSI.syncVault.mountPopupUi(document);

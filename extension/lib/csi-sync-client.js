@@ -1,8 +1,8 @@
 /**
  * Extension sync client: opt-in register/login, encrypt/upload, download/decrypt,
  * conflict merge, client-side export, delete-synced-data.
- * Gated behind CSI.syncVault.ENABLED / SYNC_VAULT_ENABLED (default false).
- * Makes zero network calls when disabled.
+ * Gated behind CSI.syncVault.ENABLED / SYNC_VAULT_ENABLED.
+ * Makes zero network calls when disabled or when the user has not opted in.
  */
 (function (global) {
   'use strict';
@@ -567,7 +567,7 @@
           body = null;
         }
       }
-      if (res.status === 401 && opts.bearer) {
+      if (res.status === 401 && opts.bearer && opts.clearBearerOn401 !== false) {
         const current = await loadBearer();
         if (current && current.token === opts.bearer) await clearBearer();
       }
@@ -2435,55 +2435,105 @@
   }
 
   /**
+   * Clear local sync copy and related sync-only state. Idempotent.
+   * Does not touch taste profile, compare, saved items, or other working data.
+   * Runs even when clearing the session bearer fails.
+   */
+  async function purgeLocalSyncCopy() {
+    const errors = [];
+    try {
+      await clearMeta();
+    } catch (e) {
+      errors.push('meta');
+    }
+    try {
+      await clearRotationRollback();
+    } catch (e) {
+      errors.push('rollback');
+    }
+    try {
+      if (vault.rollbackRecoveryRotation) {
+        await vault.rollbackRecoveryRotation({});
+      }
+    } catch (e) {
+      errors.push('pending_rotation');
+    }
+    try {
+      await clearBearer();
+    } catch (e) {
+      errors.push('bearer');
+    }
+    if (errors.length) throw SyncClientError('delete_failed');
+  }
+
+  /**
    * Delete synced data: bearer + auth_proof confirmation.
+   * Local sync copy is purged even if clearing the session token fails.
+   * When the server account is already gone (401/404), still clears local sync
+   * data so a retry can finish cleanup. Ordinary unauthorized/expired sessions
+   * do not wipe unrelated working data (taste profile, compare, saved items).
    * UI copy must NOT claim server backups/PITR are erased.
    */
   async function deleteSyncedData(opts) {
     assertEnabled();
     opts = opts || {};
     if (!opts.recoveryKey) throw SyncClientError('recovery_required');
-    const session = await requireBearer();
     const meta = await loadMeta();
-    if (!meta || !meta.auth_subject) throw SyncClientError('not_configured');
+    if (!meta || !meta.auth_subject) {
+      // Idempotent local-only cleanup when meta is already gone or incomplete.
+      await purgeLocalSyncCopy();
+      return {
+        ok: true,
+        note: 'Local sync copy cleared. Server backups and point-in-time recovery history are not claimed erased.'
+      };
+    }
+    let session = null;
+    try {
+      session = await requireBearer();
+    } catch (e) {
+      session = null;
+    }
     const authProof = await deriveProofB64(opts.recoveryKey);
     let authSubject = meta.auth_subject;
-    let res = await apiRequest('DELETE', '/api/sync/account', {
-      bearer: session.token,
-      body: {
-        auth_subject: authSubject,
-        auth_proof: authProof
-      }
-    });
-    if (!res.ok && res.status === 401) {
-      const derived = await deriveSubjectFromRecovery(opts.recoveryKey);
-      if (derived && derived !== authSubject) {
-        const retry = await apiRequest('DELETE', '/api/sync/account', {
-          bearer: session.token,
-          body: {
-            auth_subject: derived,
-            auth_proof: authProof
-          }
-        });
-        if (retry.ok) {
+    let res = null;
+    if (session && session.token) {
+      res = await apiRequest('DELETE', '/api/sync/account', {
+        bearer: session.token,
+        body: {
+          auth_subject: authSubject,
+          auth_proof: authProof
+        },
+        // Wrong proof must not drop a still-valid bearer before local purge.
+        clearBearerOn401: false
+      });
+      if (!res.ok && res.status === 401) {
+        const derived = await deriveSubjectFromRecovery(opts.recoveryKey);
+        if (derived && derived !== authSubject) {
+          const retry = await apiRequest('DELETE', '/api/sync/account', {
+            bearer: session.token,
+            body: {
+              auth_subject: derived,
+              auth_proof: authProof
+            },
+            clearBearerOn401: false
+          });
           res = retry;
-          authSubject = derived;
-        } else {
-          res = retry;
+          if (retry.ok) authSubject = derived;
         }
       }
     }
-    if (!res.ok) {
-      throw SyncClientError(res.status === 401 ? 'unauthorized' : 'delete_failed');
+    const serverGone = !res || res.status === 401 || res.status === 404;
+    const serverDeleted = !!(res && res.ok);
+    if (!serverDeleted && !serverGone) {
+      throw SyncClientError(res && res.status === 429 ? 'rate_limited' : 'delete_failed');
     }
-    await clearBearer();
-    await clearMeta();
-    await clearRotationRollback();
-    if (vault.rollbackRecoveryRotation) {
-      await vault.rollbackRecoveryRotation({});
-    }
+    // Local purge first / always: never depends on clearing the session token.
+    await purgeLocalSyncCopy();
     return {
       ok: true,
-      note: 'Live synced ciphertext for this account was deleted. Server backups and point-in-time recovery history are not claimed erased.'
+      note: serverDeleted
+        ? 'Live synced ciphertext for this account was deleted. Server backups and point-in-time recovery history are not claimed erased.'
+        : 'Local sync copy cleared. Server account was already gone or unreachable with this session.'
     };
   }
 

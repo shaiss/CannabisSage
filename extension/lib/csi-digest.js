@@ -17,7 +17,7 @@
     title: 'Restock and deal digest',
     hint: 'Pro. One digest a day for products you save on this device. It uses listed price, sale, and stock from menus you open. Nothing is checked in the background.',
     locked:
-      'Restock and deal alerts are a Pro tool. Saved items stay on this device. You get one digest a day, not separate pings.',
+      'Restock and deal alerts are a Pro tool. Saved items stay on this device unless you turn on optional sync. You get one digest a day, not separate pings.',
     upgrade: 'Pro is coming soon',
     noSaved:
       'Save a product on a supported menu. Later visits you browse can show a restock, a lower listed price, or a new deal.',

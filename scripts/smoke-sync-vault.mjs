@@ -308,7 +308,7 @@ async function main() {
     assert(!src.includes('XMLHttpRequest'), 'vault must not XHR');
 
     const manifest = JSON.parse(fs.readFileSync(path.join(ext, 'manifest.json'), 'utf8'));
-    assert(manifest.version === '1.3.34', 'manifest version unchanged');
+    assert(manifest.version === '1.3.35', 'manifest version unchanged');
     const manifestSrc = fs.readFileSync(path.join(ext, 'manifest.json'), 'utf8');
     assert(!manifestSrc.includes('csi-sync-vault'), 'manifest does not list vault');
     assert(!manifestSrc.includes('csi-sync-crypto'), 'manifest does not list crypto');
@@ -337,7 +337,7 @@ async function main() {
   {
     const chrome = makeChromeMock();
     const vault = loadVault(chrome);
-    assert(vault.ENABLED === false, 'ENABLED constant false');
+    assert(vault.ENABLED === true, 'ENABLED constant true in release build');
     assert(vault.isEnabled() === false, 'isEnabled false');
     const st = await vault.status();
     assert(st.enabled === false, 'status.enabled false');

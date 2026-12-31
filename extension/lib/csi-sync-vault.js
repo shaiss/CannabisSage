@@ -1,7 +1,7 @@
 /**
  * Offline MV3 sync vault lifecycle (local wraps + in-memory key ring).
  * Attaches CSI.syncVault. Requires CSI.syncCrypto. Makes no network calls.
- * Gated behind SYNC_VAULT_ENABLED (default false).
+ * Gated behind SYNC_VAULT_ENABLED (true in this release; sync still opt-in).
  */
 (function (global) {
   'use strict';
@@ -14,7 +14,7 @@
   const sc = CSI.syncCrypto;
 
   // Off by default: zero visible UI or behavior change until explicitly enabled.
-  const SYNC_VAULT_ENABLED = false;
+  const SYNC_VAULT_ENABLED = true;
 
   const STORAGE_KEY = 'csi_sync_vault';
   const SESSION_KEY = 'csi_sync_vault_session';

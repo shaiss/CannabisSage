@@ -327,7 +327,7 @@ async function main() {
   assert(!src.includes('Math.random'), 'client must not Math.random');
 
   const manifest = JSON.parse(fs.readFileSync(path.join(ext, 'manifest.json'), 'utf8'));
-  assert(manifest.version === '1.3.34', 'manifest version unchanged');
+  assert(manifest.version === '1.3.35', 'manifest version unchanged');
   const manifestSrc = fs.readFileSync(path.join(ext, 'manifest.json'), 'utf8');
   assert(!manifestSrc.includes('csi-sync-client'), 'manifest does not list client');
 

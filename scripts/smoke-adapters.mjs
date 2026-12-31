@@ -1680,41 +1680,33 @@ assert(
 
 // Manifest hosts
 const manifest = JSON.parse(fs.readFileSync(path.join(ext, 'manifest.json'), 'utf8'));
-assert(manifest.version === '1.3.34', 'version bump');
+assert(manifest.version === '1.3.35', 'version bump');
 {
   const listingMd = fs.readFileSync(path.join(root, 'STORE_LISTING.md'), 'utf8');
   const notesMatch = listingMd.match(
-    /## Release notes \(v1\.3\.34\)\s*\n\n([\s\S]*?)\n\n## Release notes/
+    /## Release notes \(v1\.3\.35\)\s*\n\n([\s\S]*?)\n\n## Release notes/
   );
-  assert(notesMatch, 'STORE_LISTING has v1.3.34 release notes');
+  assert(notesMatch, 'STORE_LISTING has v1.3.35 release notes');
   const notes = notesMatch[1];
   assert(
     !/sunnyside|zen\s*leaf|zenleaf|terravida|rise|beyond\s*hello|iheartjane|dutchie|liberty|trulieve|shopd|curaleaf/i.test(
       notes
     ),
-    'v1.3.34 public notes have no store names'
+    'v1.3.35 public notes have no store names'
   );
   assert(
     !/\b(medical|effects?|cure|cures|treat|treats|treatment|relief|pain|anxiety|euphoria)\b/i.test(
       notes
     ),
-    'v1.3.34 public notes have no medical claims'
+    'v1.3.35 public notes have no medical claims'
   );
   assert(
-    /collapsed|purchase controls|product-page panel/i.test(notes),
-    'notes mention the collapsed product-page panel'
+    /optional encrypted sync|opt in|opt-in/i.test(notes),
+    'notes mention optional encrypted sync'
   );
   assert(
-    /coming soon/i.test(notes),
-    'notes mention Pro coming soon'
-  );
-  assert(
-    /license|activate/i.test(notes),
-    'notes mention license key entry / Activate'
-  );
-  assert(
-    /no live checkout|checkout prompts/i.test(notes),
-    'notes mention checkout prompts or no live checkout'
+    /export|delete synced data/i.test(notes),
+    'notes mention export and delete synced data'
   );
 }
 
@@ -1965,7 +1957,7 @@ assert(
 
 // What CannabisSage adds chip (v1.3.7) — listing chrome + PDP header, not per-card
 loadScripts(['lib/csi-ui.js'], sandbox);
-assert(CSI.VERSION === '1.3.34', 'core version 1.3.34');
+assert(CSI.VERSION === '1.3.35', 'core version 1.3.35');
 const adds = CSI.ui.WHAT_SAGE_ADDS;
 const addsCopy = `${adds.summary} ${adds.detail}`;
 assert(/chem badges/i.test(addsCopy) && /compare/i.test(addsCopy), 'chip mentions badges and compare');

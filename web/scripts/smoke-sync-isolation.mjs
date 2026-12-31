@@ -16,8 +16,9 @@ import { createLocalSyncDb } from './lib/local-sync-db.mjs';
 
 const url = (process.env.SYNC_DATABASE_URL || '').trim();
 if (!url) {
-  console.error('SYNC_DATABASE_URL is required');
-  process.exit(2);
+  // CI and default smoke runs have no disposable Postgres. Skip cleanly.
+  console.log('smoke-sync-isolation: SKIP (set SYNC_DATABASE_URL to run)');
+  process.exit(0);
 }
 
 const db = createLocalSyncDb(url);

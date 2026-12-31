@@ -64,8 +64,19 @@
     throw SyncClientError('fetch_unavailable');
   }
 
-  function apiBase() {
+  async function apiBase() {
     if (apiBaseOverride) return apiBaseOverride.replace(/\/+$/, '');
+    try {
+      const local = storageArea('local');
+      if (local) {
+        const got = await storageGet(local, ['csi_api_base']);
+        if (got && got.csi_api_base) {
+          return String(got.csi_api_base).replace(/\/+$/, '');
+        }
+      }
+    } catch (e) {
+      /* fall through to default */
+    }
     return DEFAULT_API_BASE;
   }
 
@@ -659,7 +670,8 @@
       let res;
       let text = '';
       try {
-        res = await fetchFn(apiBase() + path, {
+        const base = await apiBase();
+        res = await fetchFn(base + path, {
           method: method,
           headers: headers,
           body: opts.body != null ? JSON.stringify(opts.body) : undefined,
@@ -1091,10 +1103,14 @@
 
   async function logout() {
     assertEnabled();
-    return clearSessionBearer();
+    // Sign-out drops the session and the local sync copy (meta/bases/versions).
+    // Working data (taste profile, compare, saved items) is left untouched.
+    await clearSessionBearer();
+    await purgeLocalSyncCopy();
+    return { ok: true };
   }
 
-  /** Drop the RAM/session bearer on Lock / Logout / Delete. Never touches local. */
+  /** Drop the RAM/session bearer on Lock / Logout / Delete. */
   async function clearSessionBearer() {
     const session = await loadBearer();
     await clearBearer();

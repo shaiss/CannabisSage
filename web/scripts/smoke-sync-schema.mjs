@@ -276,8 +276,14 @@ assert(
 );
 
 assert(
-  /CREATE ROLE cannabissage_sync|cannabissage_sync LOGIN/i.test(migration),
-  '003_sync.sql must document least-privilege sync role creation'
+  /CREATE ROLE sync_app|sync_app LOGIN|CREATE ROLE cannabissage_sync|cannabissage_sync LOGIN/i.test(
+    migration
+  ),
+  '003_sync.sql must document least-privilege sync role creation (sync_app)'
+);
+assert(
+  /Canonical role name is sync_app|cannabissage_sync/i.test(migration),
+  '003_sync.sql must reconcile sync_app with the legacy cannabissage_sync name'
 );
 assert(
   /GRANT SELECT,\s*INSERT,\s*UPDATE,\s*DELETE ON/i.test(migration),

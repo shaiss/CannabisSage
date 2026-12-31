@@ -2354,7 +2354,8 @@
             (base !== undefined && payloadsEqual(remoteRow.payload, base)) ||
             (tombstoned && remoteMatchesTombstone(tombstones[remoteRow.record_id], remoteRow));
           if (!remoteUnchanged) throw SyncClientError('conflict');
-          await deleteRemoteRecord(session, remoteRow.record_id, remoteRow.record_version);
+          // Bind recreate intent to the version this delete will tombstone
+          // before the request, so a crash after the delete still matches.
           if (forgetPendingHas(forgetPending, remoteRow.record_id, accountId)) {
             await stateStore.addForgetPendingRecord(
               accountId,
@@ -2363,6 +2364,7 @@
             );
             forgetPending = await stateStore.loadForgetPending();
           }
+          await deleteRemoteRecord(session, remoteRow.record_id, remoteRow.record_version);
           delete versions[remoteRow.record_id];
           delete bases[remoteRow.record_id];
           delete tombstones[remoteRow.record_id];

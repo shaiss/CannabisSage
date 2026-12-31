@@ -2386,6 +2386,154 @@ async function main() {
     assert(listed.tombstones.length === 2081, 'tombstone download pages past the old 64-page cap');
   }
 
+  {
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const prepared = await vault.prepareSetup();
+    await vault.completeSetup({
+      passphrase: PASSPHRASE,
+      recoveryKeySavedConfirmed: true,
+      recoveryConfirm: prepared.recoveryDisplay
+    });
+    const recovery = await sc.generateRecoveryKey();
+    const reg = await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: prepared.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'v1',
+      updatedAt: 1,
+      rev: 1
+    };
+    await client.syncNow();
+    const live = [...(api.state.records.get(reg.accountId)?.values() || [])][0];
+    assert(live && live.record_version === 1, 'profile exists before the interrupted delete');
+
+    delete chrome.storage.local._store.csi_taste_profile;
+    await client.forgetRecordType('taste_profile');
+    // A stale stored version must be replaced with the live row version before
+    // the delete, because nonce match can still authorize that delete.
+    const pendingState = chrome.storage.local._store.csi_sync_client_state;
+    pendingState.forgetPending.versions[live.record_id] = 0;
+    const realFetch = api.fetchFn;
+    let deletedThenStopped = false;
+    client._testOnly.setFetch(async (url, init) => {
+      const res = await realFetch(url, init);
+      if (
+        !deletedThenStopped &&
+        init &&
+        init.method === 'DELETE' &&
+        new URL(url).pathname === '/api/sync/records' &&
+        res &&
+        res.ok
+      ) {
+        deletedThenStopped = true;
+        throw new Error('stop_after_delete');
+      }
+      return res;
+    });
+    let stopped = false;
+    try {
+      await client.syncNow();
+    } catch (e) {
+      stopped = e && e.message === 'stop_after_delete';
+    }
+    client._testOnly.setFetch(realFetch);
+    assert(stopped && deletedThenStopped, 'sync stopped after the remote delete');
+    const pending = chrome.storage.local._store.csi_sync_client_state.forgetPending;
+    assert(
+      pending && pending.versions && pending.versions[live.record_id] === 1,
+      'interrupted delete stores the tombstone version before the request'
+    );
+    await client.syncNow();
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'recreated-after-interrupt',
+      updatedAt: 3,
+      rev: 3
+    };
+    const restored = await client.syncNow();
+    assert(restored.ok, 'recreate succeeds after an interrupted delete');
+    const remote = (await client.downloadAndDecryptRecords()).find(
+      (row) => row.record_type === 'taste_profile'
+    );
+    assert(
+      remote && remote.payload.note === 'recreated-after-interrupt',
+      'recreate after interrupted delete restores the new profile'
+    );
+  }
+
+  {
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const journal = new Map();
+    globalThis.indexedDB = {
+      open() {
+        const req = {};
+        queueMicrotask(() => {
+          req.result = {
+            objectStoreNames: { contains: () => true },
+            transaction() {
+              const store = {
+                get(key) {
+                  const r = {};
+                  queueMicrotask(() => {
+                    r.result = journal.has(key) ? journal.get(key) : undefined;
+                    if (r.onsuccess) r.onsuccess();
+                  });
+                  return r;
+                },
+                put(val, key) {
+                  journal.set(key, structuredClone(val));
+                  const r = {};
+                  queueMicrotask(() => {
+                    if (r.onsuccess) r.onsuccess();
+                  });
+                  return r;
+                },
+                delete(key) {
+                  journal.delete(key);
+                  const r = {};
+                  queueMicrotask(() => {
+                    if (r.onsuccess) r.onsuccess();
+                  });
+                  return r;
+                }
+              };
+              const tx = { objectStore: () => store, oncomplete: null, onabort: null, onerror: null };
+              queueMicrotask(() => {
+                if (tx.oncomplete) tx.oncomplete();
+              });
+              return tx;
+            },
+            close() {}
+          };
+          if (req.onupgradeneeded) req.onupgradeneeded();
+          if (req.onsuccess) req.onsuccess();
+        });
+        return req;
+      }
+    };
+    const { state: store } = loadClient(chrome, api.fetchFn);
+    await store.saveRotationRollback({ rotationId: 'rot', phase: 'wraps_deleted', records: [] });
+    chrome.storage.local._store.csi_sync_client_rotation_rollback = {
+      rotationId: 'rot',
+      phase: 'started',
+      records: []
+    };
+    const loaded = await store.loadRotationRollback();
+    assert(
+      loaded && loaded.phase === 'wraps_deleted',
+      'leftover local rollback does not replace a newer IndexedDB journal'
+    );
+    delete globalThis.indexedDB;
+  }
+
   console.log(`smoke-sync-client: OK (${checks} checks)`);
 }
 

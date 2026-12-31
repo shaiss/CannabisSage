@@ -659,26 +659,30 @@
   }
 
   async function loadRotationRollback() {
-    // A local snapshot written after an IndexedDB save is the later journal,
-    // because a successful IndexedDB write always removes the local key.
+    // IndexedDB is authoritative once it holds a snapshot. A leftover local
+    // key is only a migration source, never a reason to replace a newer journal.
     const localSnap = await readLocalRollbackSnapshot();
     const db = await openRollbackDb();
     if (db) {
       try {
+        const readTx = db.transaction('journal', 'readonly');
+        const readDone = idbTransactionDone(readTx);
+        const row = await idbRequest(readTx.objectStore('journal').get(ROTATION_ROLLBACK_KEY));
+        await readDone;
+        if (row && typeof row === 'object') {
+          const local = storageArea('local');
+          if (local && localSnap) await storageRemove(local, [LEGACY_ROTATION_ROLLBACK_KEY]);
+          return row;
+        }
         if (localSnap) {
-          const tx = db.transaction('journal', 'readwrite');
-          const done = idbTransactionDone(tx);
-          tx.objectStore('journal').put(localSnap, ROTATION_ROLLBACK_KEY);
-          await done;
+          const writeTx = db.transaction('journal', 'readwrite');
+          const writeDone = idbTransactionDone(writeTx);
+          writeTx.objectStore('journal').put(localSnap, ROTATION_ROLLBACK_KEY);
+          await writeDone;
           const local = storageArea('local');
           if (local) await storageRemove(local, [LEGACY_ROTATION_ROLLBACK_KEY]);
           return localSnap;
         }
-        const tx = db.transaction('journal', 'readonly');
-        const done = idbTransactionDone(tx);
-        const row = await idbRequest(tx.objectStore('journal').get(ROTATION_ROLLBACK_KEY));
-        await done;
-        if (row && typeof row === 'object') return row;
         return null;
       } finally {
         db.close();

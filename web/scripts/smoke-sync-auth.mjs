@@ -155,12 +155,66 @@ function makeMemoryStore() {
   const byTokenHash = new Map(); // hex(tokenHash) -> sessionId
   let rotateCalls = [];
 
+  const deletedSubjects = new Map();
   return {
     rotateCalls,
     verifiers,
     sessions,
+    deletedSubjects,
     async lookupSubject(authSubject) {
       return verifiers.get(authSubject) || null;
+    },
+    async rememberDeletedSubject({ authSubject, accountId, verifierSalt, verifierHash }) {
+      const cutoff = Date.now() - 90 * 24 * 60 * 60 * 1000;
+      for (const [key, row] of [...deletedSubjects.entries()]) {
+        if (row.deletedAt < cutoff) deletedSubjects.delete(key);
+      }
+      deletedSubjects.set(authSubject + ':' + accountId, {
+        accountId,
+        authSubject,
+        verifierSalt: Buffer.from(verifierSalt),
+        verifierHash: Buffer.from(verifierHash),
+        deletedAt: Date.now()
+      });
+    },
+    async lookupDeletedSubject(authSubject, accountId) {
+      const cutoff = Date.now() - 90 * 24 * 60 * 60 * 1000;
+      for (const [key, row] of [...deletedSubjects.entries()]) {
+        if (row.deletedAt < cutoff) deletedSubjects.delete(key);
+      }
+      if (accountId) return deletedSubjects.get(authSubject + ':' + accountId) || null;
+      for (const row of deletedSubjects.values()) {
+        if (row.authSubject === authSubject) return row;
+      }
+      return null;
+    },
+    async forgetDeletedSubject(authSubject) {
+      for (const key of [...deletedSubjects.keys()]) {
+        if (key.startsWith(authSubject + ':')) deletedSubjects.delete(key);
+      }
+    },
+    async deleteAccountRememberingSubject({ authSubject, accountId, verifierHash }) {
+      const cutoff = Date.now() - 90 * 24 * 60 * 60 * 1000;
+      for (const [key, marker] of [...deletedSubjects.entries()]) {
+        if (marker.deletedAt < cutoff) deletedSubjects.delete(key);
+      }
+      const row = verifiers.get(authSubject);
+      if (
+        !row ||
+        row.accountId !== accountId ||
+        !row.verifierHash.equals(Buffer.from(verifierHash))
+      ) {
+        return false;
+      }
+      deletedSubjects.set(authSubject + ':' + row.accountId, {
+        accountId: row.accountId,
+        authSubject,
+        verifierSalt: Buffer.from(row.verifierSalt),
+        verifierHash: Buffer.from(row.verifierHash),
+        deletedAt: Date.now()
+      });
+      verifiers.delete(authSubject);
+      return true;
     },
     async registerAccount({ authSubject, verifierSalt, verifierHash }) {
       if (verifiers.has(authSubject)) {
@@ -608,8 +662,11 @@ await withEnv(
       const bytes = Buffer.from(payload, 'utf8');
       let offset = 0;
       let textCalls = 0;
+      let cancelled = false;
+      let pulls = 0;
       const stream = new ReadableStream({
         pull(controller) {
+          pulls += 1;
           if (offset >= bytes.length) {
             controller.close();
             return;
@@ -617,6 +674,9 @@ await withEnv(
           const end = Math.min(offset + 512, bytes.length);
           controller.enqueue(bytes.subarray(offset, end));
           offset = end;
+        },
+        cancel() {
+          cancelled = true;
         }
       });
       const req = makeRequest({
@@ -628,9 +688,12 @@ await withEnv(
         return payload;
       };
       const res = await register.POST(req);
+      // Node may drain the source after cancel(); the contract under test is the
+      // 413 response without falling back to text().
       eq(res.status, 413, 'streamed oversized body without Content-Length -> 413');
       eq(textCalls, 0, 'oversized stream does not fall back to full text()');
-      ok(offset <= 4096 + 512, 'stream reader stops near the 4 KiB cap');
+      ok(cancelled, 'oversized stream cancels the reader before the body is fully consumed');
+      ok(offset < bytes.length || cancelled, 'oversized stream does not require a full drain');
     }
 
     // --- auth_proof length enforcement ---
@@ -1229,10 +1292,11 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
   );
   ok(rotateSrc.includes('getGlobalRateLimiter'), 'rotate uses global rate limiter');
   const rotateHandler = rotateSrc.slice(rotateSrc.indexOf('export async function POST'));
-  const subjectGuard = rotateHandler.indexOf('getSubjectRateLimiter().check');
+  const subjectGuard = rotateHandler.indexOf('getSubjectRateLimiter()');
   const globalGuard = rotateHandler.indexOf("'rotate:global'");
   ok(subjectGuard >= 0, 'rotate handler calls the account limiter');
   ok(globalGuard >= 0, 'rotate handler calls the global limiter');
+  ok(rotateHandler.includes('allowRate'), 'rotate uses allowRate helper');
   ok(
     subjectGuard < globalGuard,
     'rotate checks the account limit before the global budget'

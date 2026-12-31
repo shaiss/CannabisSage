@@ -2,6 +2,10 @@ import { NextRequest } from 'next/server';
 import {
   SyncAuthErrors,
   clientIp,
+  dummyVerifyAuthProof,
+  getAccountProbeGlobalRateLimiter,
+  getAccountProbeIpRateLimiter,
+  getAccountProbeSubjectRateLimiter,
   getAuthStore,
   getCrudGlobalRateLimiter,
   getCrudIpRateLimiter,
@@ -12,10 +16,10 @@ import {
   parseAuthProof,
   readJsonBody,
   requireActiveSession,
-  syncDisabledResponse,
-  verifyAuthProof
+  verifyAuthProof,
+  allowRate
 } from '@/lib/sync-auth';
-import { getSyncDataStore } from '@/lib/sync-data';
+import { getSyncDataStore, isCanonicalUuid } from '@/lib/sync-data';
 
 export const dynamic = 'force-dynamic';
 
@@ -27,22 +31,111 @@ export const dynamic = 'force-dynamic';
  */
 export async function DELETE(req: NextRequest) {
   if (!isSyncApiEnabled()) {
-    return syncDisabledResponse();
+    // Keep the disabled gate closed, and use a body the delete client can
+    // tell apart from a confirmed missing account.
+    return noStoreJson({ error: 'unavailable' }, 404);
   }
 
   try {
     const ip = clientIp(req);
-    if (!getCrudIpRateLimiter().check(`account:ip:${ip}`)) {
+    if (!(await allowRate(getCrudIpRateLimiter(), `account:ip:${ip}`))) {
       return noStoreJson(SyncAuthErrors.tooMany, 429);
     }
 
     const auth = await requireActiveSession(req);
-    if (!auth.ok) return auth.response;
+    if (!auth.ok) {
+      // A lost delete response can leave the client with a dead session.
+      // Confirm deletion only with the recovery-derived subject and proof so
+      // a bare account UUID is not an unauthenticated existence oracle.
+      // Bound this proof check like login: IP + global + subject limiters, and
+      // dummy-verify unknown subjects so timing matches a real check.
+      if (!(await allowRate(getAccountProbeIpRateLimiter(), `account-probe:ip:${ip}`))) {
+        return noStoreJson(SyncAuthErrors.tooMany, 429);
+      }
+      if (!(await allowRate(getAccountProbeGlobalRateLimiter(), 'account-probe:global'))) {
+        return noStoreJson(SyncAuthErrors.tooMany, 429);
+      }
+      const probe = await readJsonBody(req);
+      if (!probe.ok) return auth.response;
+      const authSubject = probe.value.auth_subject;
+      const authProof = parseAuthProof(probe.value.auth_proof);
+      if (!isValidAuthSubject(authSubject) || !authProof) return auth.response;
+      if (
+        !(await allowRate(
+          getAccountProbeSubjectRateLimiter(),
+          `account-probe:subject:${authSubject}`
+        ))
+      ) {
+        return noStoreJson(SyncAuthErrors.tooMany, 429);
+      }
+      const authStore = getAuthStore();
+      const requestedAccountId = isCanonicalUuid(probe.value.account_id)
+        ? probe.value.account_id
+        : null;
+      const verifier = await authStore.lookupSubject(authSubject);
+      if (!verifier) {
+        const deleted = await authStore.lookupDeletedSubject(
+          authSubject,
+          requestedAccountId
+        );
+        if (!deleted) {
+          await dummyVerifyAuthProof();
+          // Unknown live and deleted subject: do not report 404. A rotated-away
+          // subject must not look like a successful wipe.
+          return noStoreJson(SyncAuthErrors.unauthorized, 401);
+        }
+        const deletedProofOk = await verifyAuthProof(
+          authProof,
+          deleted.verifierSalt,
+          deleted.verifierHash
+        );
+        if (!deletedProofOk) return noStoreJson(SyncAuthErrors.unauthorized, 401);
+        if (requestedAccountId && requestedAccountId !== deleted.accountId) {
+          return noStoreJson(SyncAuthErrors.unauthorized, 401);
+        }
+        // A remembered subject is not proof of wipe if the account is still
+        // live (for example remember succeeded and hard-delete then failed).
+        const stillExists = await getSyncDataStore().accountExists(deleted.accountId);
+        if (stillExists) return noStoreJson(SyncAuthErrors.unauthorized, 401);
+        return noStoreJson(SyncAuthErrors.notFound, 404);
+      }
+      const proofOk = await verifyAuthProof(
+        authProof,
+        verifier.verifierSalt,
+        verifier.verifierHash
+      );
+      if (!proofOk) return noStoreJson(SyncAuthErrors.unauthorized, 401);
+      const accountId = verifier.accountId;
+      if (requestedAccountId && requestedAccountId !== accountId) {
+        // The subject may have been registered again after an earlier delete.
+        // Confirm the earlier account from its retained marker instead of
+        // treating the new live account as proof that the old wipe failed.
+        const deleted = await authStore.lookupDeletedSubject(
+          authSubject,
+          requestedAccountId
+        );
+        if (deleted && deleted.accountId === requestedAccountId) {
+          const deletedProofOk = await verifyAuthProof(
+            authProof,
+            deleted.verifierSalt,
+            deleted.verifierHash
+          );
+          if (!deletedProofOk) return noStoreJson(SyncAuthErrors.unauthorized, 401);
+          const stillExists = await getSyncDataStore().accountExists(deleted.accountId);
+          if (stillExists) return noStoreJson(SyncAuthErrors.unauthorized, 401);
+          return noStoreJson(SyncAuthErrors.notFound, 404);
+        }
+        return noStoreJson(SyncAuthErrors.unauthorized, 401);
+      }
+      const exists = await getSyncDataStore().accountExists(accountId);
+      if (!exists) return noStoreJson(SyncAuthErrors.notFound, 404);
+      return auth.response;
+    }
 
-    if (!getCrudSubjectRateLimiter().check(`account:account:${auth.session.accountId}`)) {
+    if (!(await allowRate(getCrudSubjectRateLimiter(), `account:account:${auth.session.accountId}`))) {
       return noStoreJson(SyncAuthErrors.tooMany, 429);
     }
-    if (!getCrudGlobalRateLimiter().check('account:global')) {
+    if (!(await allowRate(getCrudGlobalRateLimiter(), 'account:global'))) {
       return noStoreJson(SyncAuthErrors.tooMany, 429);
     }
 
@@ -70,11 +163,22 @@ export async function DELETE(req: NextRequest) {
       return noStoreJson(SyncAuthErrors.unauthorized, 401);
     }
 
-    const store = getSyncDataStore();
-    const deleted = await store.hardDeleteAccount(auth.session.accountId);
+    const deleted = await authStore.deleteAccountRememberingSubject({
+      authSubject,
+      accountId: auth.session.accountId,
+      verifierHash: verifier.verifierHash
+    });
     if (!deleted) {
+      // False can mean the verifier changed or the account row was not deleted.
+      // Only a missing account is a confirmed wipe.
+      const stillExists = await getSyncDataStore().accountExists(auth.session.accountId);
+      if (stillExists) return noStoreJson(SyncAuthErrors.unauthorized, 401);
       return noStoreJson(SyncAuthErrors.notFound, 404);
     }
+    // Postgres cascades ciphertext with the account. Memory smoke stores keep
+    // data separate, so always attempt the data wipe after a successful auth
+    // deletion (idempotent when the account is already gone).
+    await getSyncDataStore().hardDeleteAccount(auth.session.accountId);
     return noStoreJson({ ok: true });
   } catch {
     return noStoreJson(SyncAuthErrors.server, 500);

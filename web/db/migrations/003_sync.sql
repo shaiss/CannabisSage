@@ -20,20 +20,23 @@
 -- it any privilege on licenses (or other non-sync tables). Set the password via
 -- the Neon console or a secret store -- never commit credentials.
 --
+-- Canonical role name is sync_app (see also 004_sync_auth.sql and 005_sync_limits.sql).
+-- Earlier drafts used the example name cannabissage_sync; do not create both.
+--
 -- Example (adjust database/schema names to the target Neon project; re-run safe):
 --
 --   DO $$
 --   BEGIN
---     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'cannabissage_sync') THEN
---       CREATE ROLE cannabissage_sync LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+--     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sync_app') THEN
+--       CREATE ROLE sync_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
 --     END IF;
 --   END
 --   $$;
 --
---   GRANT USAGE ON SCHEMA public TO cannabissage_sync;
+--   GRANT USAGE ON SCHEMA public TO sync_app;
 --   GRANT SELECT, INSERT, UPDATE, DELETE ON
 --     sync_accounts, sync_key_wraps, sync_dek_wraps, sync_records
---     TO cannabissage_sync;
+--     TO sync_app;
 --   -- Intentionally omitted: any GRANT on licenses or other tables.
 --   -- Intentionally omitted: CREATE / ALTER / DROP / TRUNCATE.
 --

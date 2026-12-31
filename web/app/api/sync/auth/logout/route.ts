@@ -10,7 +10,8 @@ import {
   isSyncApiEnabled,
   noStoreJson,
   requireActiveSession,
-  syncDisabledResponse
+  syncDisabledResponse,
+  allowRate
 } from '@/lib/sync-auth';
 
 export const dynamic = 'force-dynamic';
@@ -22,7 +23,7 @@ export async function POST(req: NextRequest) {
 
   try {
     const ip = clientIp(req);
-    if (!getIpRateLimiter().check(`logout:ip:${ip}`)) {
+    if (!(await allowRate(getIpRateLimiter(), `logout:ip:${ip}`))) {
       return noStoreJson(SyncAuthErrors.tooMany, 429);
     }
 
@@ -31,7 +32,7 @@ export async function POST(req: NextRequest) {
 
     // Charge the shared logout budget only after a valid session is confirmed,
     // so anonymous traffic cannot exhaust logout for everyone.
-    if (!getGlobalRateLimiter().check('logout:global')) {
+    if (!(await allowRate(getGlobalRateLimiter(), 'logout:global'))) {
       return noStoreJson(SyncAuthErrors.tooMany, 429);
     }
 

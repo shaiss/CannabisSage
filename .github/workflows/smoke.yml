@@ -13,7 +13,25 @@ jobs:
   smoke:
     name: Run smoke scripts
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SYNC_CI_ADMIN_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+      SYNC_DATABASE_URL: postgres://sync_app:sync_app_ci@127.0.0.1:5432/cannabissage_sync_ci
+      SYNC_CURSOR_HMAC_SECRET: ci-sync-cursor-hmac
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -32,6 +50,9 @@ jobs:
       - name: Install web dependencies
         working-directory: web
         run: npm ci
+
+      - name: Apply sync migrations to CI Postgres
+        run: node web/scripts/apply-sync-schema-ci.mjs
 
       - name: Run smoke scripts
         run: |

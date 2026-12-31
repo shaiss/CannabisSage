@@ -173,6 +173,12 @@ assert(
   /FOR UPDATE SKIP LOCKED/.test(limitsMigration),
   '005_sync_limits.sql must skip locked expired rate-limit rows during cleanup'
 );
+assert(
+  /GRANT EXECUTE ON FUNCTION public\.sync_auth_rotate_verifier\(uuid, bytea, bytea, bytea, uuid, text\) TO sync_app;/.test(
+    limitsMigration
+  ),
+  '005_sync_limits.sql manual role setup must grant verifier rotation'
+);
 const deletedSubjectsMigration = readWeb('db/migrations/006_sync_deleted_subjects.sql');
 assertAscii('006_sync_deleted_subjects.sql', deletedSubjectsMigration);
 assert(

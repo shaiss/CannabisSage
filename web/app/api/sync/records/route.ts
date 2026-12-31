@@ -83,25 +83,44 @@ export async function GET(req: NextRequest) {
     }
 
     const store = getSyncDataStore();
-    const page = await store.listRecords(auth.session.accountId, {
-      limit,
-      cursor: parsedCursor.cursor
-    });
-    const fitted = fitRecordPageBytes(
-      page.items.map(encodeRecord),
-      page.nextCursor
-    );
-    const tombstonePage = await store.listRecordTombstones(auth.session.accountId, {
-      limit,
-      cursor: parsedTombstoneCursor.cursor
-    });
-    const fittedTombstones = fitRecordPageBytes(
-      tombstonePage.items.map((row) => ({
-        record_id: row.recordId,
-        record_version: row.recordVersion
-      })),
-      tombstonePage.nextCursor
-    );
+    // A request that continues only one list must not restart the other.
+    // The first page sends neither cursor and returns both first pages.
+    const recordCursor = req.nextUrl.searchParams.get('cursor');
+    const tombstoneCursor = req.nextUrl.searchParams.get('tombstone_cursor');
+    const pageRecords = !tombstoneCursor || Boolean(recordCursor);
+    const pageTombstones = !recordCursor || Boolean(tombstoneCursor);
+
+    let fitted = {
+      records: [] as Array<Record<string, unknown>>,
+      next_cursor: null as string | null
+    };
+    if (pageRecords) {
+      const page = await store.listRecords(auth.session.accountId, {
+        limit,
+        cursor: parsedCursor.cursor
+      });
+      fitted = fitRecordPageBytes(
+        page.items.map(encodeRecord),
+        page.nextCursor
+      );
+    }
+    let fittedTombstones = {
+      records: [] as Array<Record<string, unknown>>,
+      next_cursor: null as string | null
+    };
+    if (pageTombstones) {
+      const tombstonePage = await store.listRecordTombstones(auth.session.accountId, {
+        limit,
+        cursor: parsedTombstoneCursor.cursor
+      });
+      fittedTombstones = fitRecordPageBytes(
+        tombstonePage.items.map((row) => ({
+          record_id: row.recordId,
+          record_version: row.recordVersion
+        })),
+        tombstonePage.nextCursor
+      );
+    }
     return noStoreJson({
       records: fitted.records,
       next_cursor: encodeOpaqueCursor(auth.session.accountId, 'uuid', fitted.next_cursor),

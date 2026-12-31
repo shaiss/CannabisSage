@@ -50,6 +50,7 @@
 --   GRANT EXECUTE ON FUNCTION public.sync_auth_lookup_session(bytea) TO sync_app;
 --   GRANT EXECUTE ON FUNCTION public.sync_auth_register_account(text, bytea, bytea) TO sync_app;
 --   GRANT EXECUTE ON FUNCTION public.sync_rate_limit_hit(text, integer, integer) TO sync_app;
+--   GRANT EXECUTE ON FUNCTION public.sync_auth_rotate_verifier(uuid, bytea, bytea, bytea, uuid, text) TO sync_app;
 --   -- Intentionally omitted: any GRANT on licenses or other tables.
 --   -- Intentionally omitted: CREATE / ALTER / DROP / TRUNCATE.
 

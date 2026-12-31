@@ -201,6 +201,86 @@ async function main() {
   const tombstonesAfter = await store.listRecordTombstones(registeredA.accountId);
   assert(tombstonesAfter.items.length === 0, 'restore clears the tombstone');
 
+  const newerDek = await store.putDekWrap(registeredA.accountId, {
+    dekSlot: 0,
+    umkKeyVersion: 1,
+    dekKeyVersion: 2,
+    formatVersion: 1,
+    kdfParams: {
+      alg: 'PBKDF2-SHA-256',
+      iterations: 600000,
+      salt: b64url(randomBytes(16))
+    },
+    nonce: randomBytes(12),
+    wrappedDek: randomBytes(48)
+  });
+  assert(newerDek.ok, 'newer dek wrap stores after restore');
+  const restoreAfterNewer = await store.putRecord(registeredA.accountId, {
+    recordId,
+    dekSlot: 0,
+    keyVersion: 1,
+    formatVersion: 1,
+    recordVersion: 2,
+    expectedRecordVersion: 1,
+    restoreDeleted: true,
+    nonce: restoreNonce,
+    ciphertext: restoreCiphertext
+  });
+  assert(restoreAfterNewer.ok, 'identical restore retry stays successful after a newer dek wrap');
+
+  const subjectC = randomBytes(16).toString('hex');
+  const registeredC = await auth.registerAccount({
+    authSubject: subjectC,
+    verifierSalt: randomBytes(16),
+    verifierHash: randomBytes(32)
+  });
+  assert(registeredC && registeredC.accountId, 'account C registered');
+  const quotaIds = [];
+  for (let i = 0; i < syncData.MAX_RECORDS_PER_ACCOUNT; i++) {
+    const id = randomUUID();
+    quotaIds.push(id);
+    const put = await store.putRecord(registeredC.accountId, {
+      recordId: id,
+      dekSlot: 0,
+      keyVersion: 1,
+      formatVersion: 1,
+      recordVersion: 1,
+      expectedRecordVersion: 0,
+      nonce: randomBytes(12),
+      ciphertext: randomBytes(1040)
+    });
+    assert(put.ok, 'quota seed record stores');
+  }
+  const quotaDeleteId = quotaIds[0];
+  const quotaDeleted = await store.deleteRecord(registeredC.accountId, quotaDeleteId, 1);
+  assert(quotaDeleted.ok, 'quota seed record deletes');
+  const quotaNonce = randomBytes(12);
+  const quotaCiphertext = randomBytes(1040);
+  const quotaRestore = await store.putRecord(registeredC.accountId, {
+    recordId: quotaDeleteId,
+    dekSlot: 0,
+    keyVersion: 1,
+    formatVersion: 1,
+    recordVersion: 2,
+    expectedRecordVersion: 1,
+    restoreDeleted: true,
+    nonce: quotaNonce,
+    ciphertext: quotaCiphertext
+  });
+  assert(quotaRestore.ok, 'restore fills the live-record quota');
+  const quotaRetry = await store.putRecord(registeredC.accountId, {
+    recordId: quotaDeleteId,
+    dekSlot: 0,
+    keyVersion: 1,
+    formatVersion: 1,
+    recordVersion: 2,
+    expectedRecordVersion: 1,
+    restoreDeleted: true,
+    nonce: quotaNonce,
+    ciphertext: quotaCiphertext
+  });
+  assert(quotaRetry.ok, 'identical restore retry stays successful at the record quota');
+
   const cursor = syncData.encodeOpaqueCursor(registeredA.accountId, 'uuid', wrapId);
   const decodedB = syncData.decodeOpaqueCursor(registeredB.accountId, 'uuid', cursor);
   assert(decodedB.ok === false, 'opaque cursor cannot be reused across accounts');

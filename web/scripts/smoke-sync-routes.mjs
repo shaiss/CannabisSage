@@ -361,14 +361,6 @@ function makeMemoryDataStore() {
     },
     async putRecord(accountId, input) {
       accounts.add(accountId);
-      const wraps = dekWraps.get(accountId);
-      if (wraps) {
-        for (const wrap of wraps.values()) {
-          if (wrap.dekSlot === input.dekSlot && wrap.dekKeyVersion > input.keyVersion) {
-            return { ok: false, conflict: true };
-          }
-        }
-      }
       const m = accountKeyMap(records, accountId);
       const existing = m.get(input.recordId);
       const marked = tombstones.get(accountId)?.get(input.recordId);
@@ -384,6 +376,16 @@ function makeMemoryDataStore() {
         ) {
           return { ok: true, row: { ...existing } };
         }
+      }
+      const wrapsNow = dekWraps.get(accountId);
+      if (wrapsNow) {
+        for (const wrap of wrapsNow.values()) {
+          if (wrap.dekSlot === input.dekSlot && wrap.dekKeyVersion > input.keyVersion) {
+            return { ok: false, conflict: true };
+          }
+        }
+      }
+      if (input.restoreDeleted) {
         if (
           existing ||
           !marked ||
@@ -705,6 +707,11 @@ const routeFiles = [
   ok(/recordLock\(/.test(putFn), 'record create takes a transaction advisory lock');
   ok(/recordLock\(/.test(updateBranch), 'record update takes a transaction advisory lock');
   ok(/recordLock\(/.test(deleteFn), 'record delete takes a transaction advisory lock');
+  const dekDeleteFn = dataSrc.slice(
+    dataSrc.indexOf('async deleteDekWrap'),
+    dataSrc.indexOf('async listRecords')
+  );
+  ok(/dekSlotLock\(/.test(dekDeleteFn), 'dek wrap delete takes the slot lock');
   ok(dataSrc.includes('parsePgInt'), 'INTEGER version columns use a bounded parser');
 
   // Auth helpers used by follow-ups stay ASCII in the three named files.
@@ -1428,6 +1435,8 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
   eq(page2.body.records.length, 2, 'page2 size 2');
   ok(page2.body.next_cursor, 'page2 has next_cursor');
   eq(page2.body.records[0].record_id, ids[2], 'page2 continues after cursor');
+  eq(page2.body.tombstones.length, 0, 'record continuation does not restart tombstones');
+  eq(page2.body.tombstone_next_cursor, null, 'record continuation leaves tombstone cursor idle');
 
   const page3 = await routes.records.GET(
     bearerReq(token, undefined, {
@@ -1463,6 +1472,8 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
   eq(tombPage2.body.tombstones.length, 2, 'tombstone page2 size 2');
   ok(tombPage2.body.tombstone_next_cursor, 'tombstone page2 has next cursor');
   eq(tombPage2.body.tombstones[0].record_id, ids[2], 'tombstone page2 continues after cursor');
+  eq(tombPage2.body.records.length, 0, 'tombstone continuation does not restart records');
+  eq(tombPage2.body.next_cursor, null, 'tombstone continuation leaves record cursor idle');
   const tombPage3 = await routes.records.GET(
     bearerReq(token, undefined, {
       query: { limit: '2', tombstone_cursor: tombPage2.body.tombstone_next_cursor }

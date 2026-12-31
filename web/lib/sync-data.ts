@@ -583,6 +583,37 @@ function mapRecordRow(row: Record<string, unknown>): SyncRecordRow {
 }
 
 function createDbSyncDataStore(): SyncDataStore {
+  async function readMatchingRecord(
+    accountId: string,
+    input: {
+      recordId: string;
+      dekSlot: number;
+      keyVersion: number;
+      recordVersion: number;
+      formatVersion: number;
+      nonce: Buffer;
+      ciphertext: Buffer;
+    }
+  ): Promise<SyncRecordRow | null> {
+    const replay = await tenantTransaction(accountId, (sql) => [
+      sql`
+        SELECT account_id, record_id, dek_slot, key_version, record_version,
+               format_version, nonce, ciphertext, server_written_at
+        FROM sync_records
+        WHERE account_id = ${accountId}::uuid
+          AND record_id = ${input.recordId}::uuid
+          AND record_version = ${input.recordVersion}
+          AND format_version = ${input.formatVersion}
+          AND dek_slot = ${input.dekSlot}
+          AND key_version = ${input.keyVersion}
+          AND nonce = ${input.nonce}
+          AND ciphertext = ${input.ciphertext}
+      `
+    ]);
+    const row = (replay[0] as Array<Record<string, unknown>>)?.[0];
+    return row ? mapRecordRow(row) : null;
+  }
+
   return {
     async listKeyWraps(accountId, opts) {
       const limit = Math.min(
@@ -893,7 +924,10 @@ function createDbSyncDataStore(): SyncDataStore {
     },
 
     async deleteDekWrap(accountId, dekSlot, umkKeyVersion, dekKeyVersion) {
+      // Same slot lock as putDekWrap. An identical retry of an older wrap
+      // must not insert after this delete commits beside a newer generation.
       const results = await tenantTransaction(accountId, (sql) => [
+        dekSlotLock(sql, accountId, dekSlot),
         sql`
           DELETE FROM sync_dek_wraps
           WHERE account_id = ${accountId}::uuid
@@ -903,7 +937,7 @@ function createDbSyncDataStore(): SyncDataStore {
           RETURNING dek_slot
         `
       ]);
-      const rows = results[0] as Array<{ dek_slot: number }>;
+      const rows = results[1] as Array<{ dek_slot: number }>;
       return Boolean(rows?.length);
     },
 
@@ -944,6 +978,18 @@ function createDbSyncDataStore(): SyncDataStore {
     },
 
     async putRecord(accountId, input) {
+      if (input.restoreDeleted) {
+        if (
+          input.expectedRecordVersion < 1 ||
+          input.recordVersion !== input.expectedRecordVersion + 1
+        ) {
+          return { ok: false as const, conflict: true as const };
+        }
+        // An identical restore retry must succeed even when the account is
+        // already at the live-record quota or a newer DEK generation exists.
+        const replayed = await readMatchingRecord(accountId, input);
+        if (replayed) return { ok: true as const, row: replayed };
+      }
       const newer = await tenantTransaction(accountId, (sql) => [
         sql`
           SELECT 1
@@ -965,12 +1011,6 @@ function createDbSyncDataStore(): SyncDataStore {
       const countRows = newer[1] as Array<{ n: number }>;
       const recordCount = Number(countRows?.[0]?.n ?? 0);
       if (input.restoreDeleted) {
-        if (
-          input.expectedRecordVersion < 1 ||
-          input.recordVersion !== input.expectedRecordVersion + 1
-        ) {
-          return { ok: false as const, conflict: true as const };
-        }
         if (recordCount >= MAX_RECORDS_PER_ACCOUNT) {
           return { ok: false as const, conflict: true as const };
         }
@@ -1036,38 +1076,11 @@ function createDbSyncDataStore(): SyncDataStore {
         if (!restoredRow) {
           // A lost success leaves the live row in place and the tombstone gone.
           // Replay the same restore body as success when that row still matches.
-          const replay = await tenantTransaction(accountId, (sql) => [
-            sql`
-              SELECT account_id, record_id, dek_slot, key_version, record_version,
-                     format_version, nonce, ciphertext, server_written_at
-              FROM sync_records
-              WHERE account_id = ${accountId}::uuid
-                AND record_id = ${input.recordId}::uuid
-                AND record_version = ${input.recordVersion}
-                AND format_version = ${input.formatVersion}
-                AND dek_slot = ${input.dekSlot}
-                AND key_version = ${input.keyVersion}
-                AND nonce = ${input.nonce}
-                AND ciphertext = ${input.ciphertext}
-            `
-          ]);
-          restoredRow = (replay[0] as Array<Record<string, unknown>>)?.[0];
+          const replayed = await readMatchingRecord(accountId, input);
+          if (replayed) return { ok: true as const, row: replayed };
+          return { ok: false as const, conflict: true as const };
         }
-        if (!restoredRow) return { ok: false as const, conflict: true as const };
-        return {
-          ok: true as const,
-          row: {
-            accountId: String(restoredRow.account_id),
-            recordId: String(restoredRow.record_id),
-            dekSlot: Number(restoredRow.dek_slot),
-            keyVersion: Number(restoredRow.key_version),
-            recordVersion: Number(restoredRow.record_version),
-            formatVersion: Number(restoredRow.format_version),
-            nonce: asBuffer(restoredRow.nonce),
-            ciphertext: asBuffer(restoredRow.ciphertext),
-            serverWrittenAt: new Date(restoredRow.server_written_at as string | Date)
-          }
-        };
+        return { ok: true as const, row: mapRecordRow(restoredRow) };
       }
 
       if (input.expectedRecordVersion === 0) {

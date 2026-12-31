@@ -6,7 +6,7 @@
  *   SYNC_DATABASE_URL=postgres://sync_app:sync_app_local_test@127.0.0.1:5432/cannabissage_sync_test \
  *     node web/scripts/smoke-sync-isolation.mjs
  *
- * Requires migrations 003, 004, 005, 006, and 007 applied, and the sync_app role granted.
+ * Requires migrations 003, 004, 005, 006, 007, and 008 applied, and the sync_app role granted.
  * Does not touch production Neon.
  */
 import assert from 'assert';

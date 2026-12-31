@@ -93,10 +93,15 @@ function makeMemoryAuthStore() {
         accountId,
         authSubject,
         verifierSalt: Buffer.from(verifierSalt),
-        verifierHash: Buffer.from(verifierHash)
+        verifierHash: Buffer.from(verifierHash),
+        deletedAt: Date.now()
       });
     },
     async lookupDeletedSubject(authSubject, accountId) {
+      const cutoff = Date.now() - 90 * 24 * 60 * 60 * 1000;
+      for (const [key, row] of [...deletedSubjects.entries()]) {
+        if (row.deletedAt < cutoff) deletedSubjects.delete(key);
+      }
       if (accountId) return deletedSubjects.get(authSubject + ':' + accountId) || null;
       for (const row of deletedSubjects.values()) {
         if (row.authSubject === authSubject) return row;
@@ -121,7 +126,8 @@ function makeMemoryAuthStore() {
         accountId: row.accountId,
         authSubject,
         verifierSalt: Buffer.from(row.verifierSalt),
-        verifierHash: Buffer.from(row.verifierHash)
+        verifierHash: Buffer.from(row.verifierHash),
+        deletedAt: Date.now()
       });
       verifiers.delete(authSubject);
       for (const [sessionId, session] of sessions.entries()) {
@@ -1141,6 +1147,38 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
     })
   );
   eq(confirmFirst.status, 404, 'deleting the replacement does not erase the earlier marker');
+});
+
+await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
+  const authStore = makeMemoryAuthStore();
+  const dataStore = makeMemoryDataStore();
+  const routes = loadRoutes(authStore, dataStore);
+  const seeded = await seedSession(authStore, routes.syncAuth);
+  dataStore.ensureAccount(seeded.accountId);
+  const hard = await routes.account.DELETE(
+    bearerReq(seeded.token, {
+      account_id: seeded.accountId,
+      auth_subject: seeded.subject,
+      auth_proof: b64url(seeded.proof)
+    })
+  );
+  eq(hard.status, 200, 'delete succeeds before retention expiry check');
+  const marker = await authStore.lookupDeletedSubject(seeded.subject, seeded.accountId);
+  ok(marker, 'fresh delete marker is retained');
+  marker.deletedAt = Date.now() - 91 * 24 * 60 * 60 * 1000;
+  const expired = await routes.account.DELETE(
+    bearerReq('dead-session', {
+      account_id: seeded.accountId,
+      auth_subject: seeded.subject,
+      auth_proof: b64url(seeded.proof)
+    })
+  );
+  eq(expired.status, 401, 'marker older than 90 days does not confirm delete');
+  eq(
+    await authStore.lookupDeletedSubject(seeded.subject, seeded.accountId),
+    null,
+    'expired delete marker is removed on lookup'
+  );
 });
 
 await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {

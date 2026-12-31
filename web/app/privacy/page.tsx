@@ -404,8 +404,9 @@ export default function PrivacyPage() {
               the recovery-derived sign-in identifier, the salted verifier, and the deletion time
               (rounded to the minute). That marker is not encrypted ciphertext and cannot decrypt
               past sync data. It is used only so a lost delete response can be confirmed later. It
-              is kept for delete confirmation for up to 90 days and then removed during routine
-              maintenance, and you can ask for earlier removal by emailing{' '}
+              is kept for delete confirmation for up to 90 days. Markers older than 90 days are
+              ignored and removed when a delete is confirmed or retried, and you can ask for earlier
+              removal by emailing{' '}
               <a href="mailto:support@cannabissage.app">support@cannabissage.app</a>. Data on your
               device is otherwise separate and stays until you remove it with the
               extension&apos;s own delete controls, or by uninstalling the extension or clearing

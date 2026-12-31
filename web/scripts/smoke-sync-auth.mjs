@@ -168,10 +168,15 @@ function makeMemoryStore() {
         accountId,
         authSubject,
         verifierSalt: Buffer.from(verifierSalt),
-        verifierHash: Buffer.from(verifierHash)
+        verifierHash: Buffer.from(verifierHash),
+        deletedAt: Date.now()
       });
     },
     async lookupDeletedSubject(authSubject, accountId) {
+      const cutoff = Date.now() - 90 * 24 * 60 * 60 * 1000;
+      for (const [key, row] of [...deletedSubjects.entries()]) {
+        if (row.deletedAt < cutoff) deletedSubjects.delete(key);
+      }
       if (accountId) return deletedSubjects.get(authSubject + ':' + accountId) || null;
       for (const row of deletedSubjects.values()) {
         if (row.authSubject === authSubject) return row;
@@ -196,7 +201,8 @@ function makeMemoryStore() {
         accountId: row.accountId,
         authSubject,
         verifierSalt: Buffer.from(row.verifierSalt),
-        verifierHash: Buffer.from(row.verifierHash)
+        verifierHash: Buffer.from(row.verifierHash),
+        deletedAt: Date.now()
       });
       verifiers.delete(authSubject);
       return true;

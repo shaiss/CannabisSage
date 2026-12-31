@@ -584,6 +584,7 @@ function createDbAuthStore(): AuthStore {
       authSubject: string,
       accountId?: string | null
     ): Promise<DeletedVerifierRow | null> {
+      await db.sql`SELECT sync_auth_prune_deleted_subjects()`;
       const rows = (await db.sql`
         SELECT account_id, verifier_salt, verifier_hash
         FROM sync_auth_lookup_deleted_subject(

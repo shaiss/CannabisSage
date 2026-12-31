@@ -191,6 +191,16 @@ assert(
     /NOT APPLIED AUTOMATICALLY/.test(deletedSubjectsReuseMigration),
   '007_sync_deleted_subjects_reuse.sql must key retained markers by subject and account'
 );
+const deletedSubjectsRetentionMigration = readWeb(
+  'db/migrations/008_sync_deleted_subjects_retention.sql'
+);
+assertAscii('008_sync_deleted_subjects_retention.sql', deletedSubjectsRetentionMigration);
+assert(
+  /sync_auth_prune_deleted_subjects/.test(deletedSubjectsRetentionMigration) &&
+    /INTERVAL '90 days'/.test(deletedSubjectsRetentionMigration) &&
+    /NOT APPLIED AUTOMATICALLY/.test(deletedSubjectsRetentionMigration),
+  '008_sync_deleted_subjects_retention.sql must prune markers older than 90 days'
+);
 
 // Manual-apply convention (match 002): marked NOT APPLIED AUTOMATICALLY; db.ts must not auto-run it.
 assert(

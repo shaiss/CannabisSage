@@ -314,8 +314,6 @@ async function main() {
     const afterReload = await getExtensionWorker(browser);
     const worker2 = afterReload.worker;
     console.log('e2e: service worker after relaunch');
-    // Cold SW startup can exceed Puppeteer's default 30s evaluate budget.
-    worker2.setDefaultTimeout(120000);
     await worker2.evaluate(async (apiBase) => {
       await chrome.storage.local.set({ csi_api_base: apiBase });
       if (self.CSI.syncVault && self.CSI.syncVault._testOnly) {

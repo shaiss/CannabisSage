@@ -2212,16 +2212,22 @@
               persistBase: false
             });
             await assertStillUnlocked(startedGen);
+            // Drop recreate intent as soon as the server accepts restore_deleted
+            // so a crash before local adopt cannot resurrect a later peer delete.
+            await clearForgetPendingRecord(recordId);
+            forgetPending = await stateStore.loadForgetPending();
             await adoptRestoreUpload(store, recordId, localValue, uploaded);
             continue;
           }
           throw SyncClientError('conflict');
         }
-        if (serverTomb) {
-          // No local sync progress for this id: treat new local data as an
-          // intentional recreate of the same record identity (restore_deleted).
-          // previouslySynced missing-base without forgetPending still conflicts
-          // above, which is the interrupted-sync footgun Entelligence flagged.
+        // Require explicit recreate intent even when this device has no local
+        // sync progress, so an interrupted restore cannot undo a newer delete.
+        if (
+          serverTomb &&
+          (forgetPendingHas(forgetPending, recordId, accountId) ||
+            tombstones[recordId] != null)
+        ) {
           const uploaded = await uploadRecordWithConflictMerge({
             recordId: recordId,
             dekSlot: store.slot,
@@ -2233,6 +2239,8 @@
             persistBase: false
           });
           await assertStillUnlocked(startedGen);
+          await clearForgetPendingRecord(recordId);
+          forgetPending = await stateStore.loadForgetPending();
           await adoptRestoreUpload(store, recordId, localValue, uploaded);
           continue;
         }

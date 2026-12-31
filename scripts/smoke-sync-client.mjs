@@ -2520,6 +2520,11 @@ async function main() {
       sender
     );
     assert(keptLocal && keptLocal.ok === true, 'keep local resolves the resurrection conflict');
+    const metaAfterResolve = await client._testOnly.loadMeta();
+    assert(
+      metaAfterResolve && metaAfterResolve.reconcile_pending,
+      'resolve leaves reconcile pending until a full Sync now'
+    );
     const restored = (await client.downloadAndDecryptRecords()).find(
       (row) => row.record_type === 'taste_profile'
     );
@@ -2528,9 +2533,119 @@ async function main() {
       'keep local uploads the local profile after reconcile'
     );
     await client.syncNow();
+    const metaAfterSync = await client._testOnly.loadMeta();
+    assert(
+      metaAfterSync && !metaAfterSync.reconcile_pending,
+      'successful Sync now clears reconcile pending'
+    );
     const st = await client.status();
     assert(st.lastSuccessfulSyncAt, 'status reports last successful sync after Sync now');
     assert(st.hasUnsyncedLocalChanges === false, 'status reports no pending local changes');
+  }
+
+  // Opposite one-sided post-login conflicts must be resolved one store at a time.
+  {
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const setup = await unlockVault(vault);
+    const recovery = await sc.generateRecoveryKey();
+    const reg = await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: setup.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    chrome.storage.local._store.csi_compare = [{ id: 'remote-compare', name: 'Remote' }];
+    await client.syncNow();
+    await client.logout();
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['local-only'],
+      note: 'post-logout-local',
+      updatedAt: 2,
+      rev: 2
+    };
+    delete chrome.storage.local._store.csi_compare;
+    await client.login({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: setup.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    const sender = { id: RUNTIME_ID };
+    const firstConflict = await client.handleRuntimeMessage(
+      { type: 'CSI_SYNC_CLIENT', op: 'syncNow', payload: {} },
+      sender
+    );
+    assert(
+      firstConflict && firstConflict.error === 'conflict',
+      'post-login opposite stores conflict instead of silent upload or restore'
+    );
+    const snap1 = chrome.storage.local._store.csi_sync_conflict;
+    assert(
+      snap1 && snap1.versions && Object.keys(snap1.versions).length === 1,
+      'reconcile snapshots one store per round'
+    );
+    assert(
+      Object.prototype.hasOwnProperty.call(snap1.versions, 'taste_profile'),
+      'first round conflicts on the earlier local-only profile store'
+    );
+    const keptLocal = await client.handleRuntimeMessage(
+      { type: 'CSI_SYNC_CLIENT', op: 'resolveSyncConflict', payload: { choice: 'local' } },
+      sender
+    );
+    assert(keptLocal && keptLocal.ok === true, 'first-round keep local succeeds');
+    assert(
+      chrome.storage.local._store.csi_taste_profile &&
+        chrome.storage.local._store.csi_taste_profile.note === 'post-logout-local',
+      'keep local preserves the local-only profile'
+    );
+    assert(
+      chrome.storage.local._store.csi_compare == null,
+      'keep local does not restore remote compare in the same round'
+    );
+    const afterKeepLocal = await client.downloadAndDecryptRecords();
+    assert(
+      afterKeepLocal.some((row) => row.record_type === 'taste_profile'),
+      'keep local uploads the local-only profile'
+    );
+    assert(
+      afterKeepLocal.some((row) => row.record_type === 'compare'),
+      'keep local does not delete the remote-only compare'
+    );
+    const secondConflict = await client.handleRuntimeMessage(
+      { type: 'CSI_SYNC_CLIENT', op: 'syncNow', payload: {} },
+      sender
+    );
+    assert(
+      secondConflict && secondConflict.error === 'conflict',
+      'remaining opposite store still conflicts on the next Sync now'
+    );
+    const snap2 = chrome.storage.local._store.csi_sync_conflict;
+    assert(
+      snap2 &&
+        snap2.versions &&
+        Object.keys(snap2.versions).length === 1 &&
+        Object.prototype.hasOwnProperty.call(snap2.versions, 'compare'),
+      'second round conflicts on the remote-only compare store'
+    );
+    const keptRemote = await client.handleRuntimeMessage(
+      { type: 'CSI_SYNC_CLIENT', op: 'resolveSyncConflict', payload: { choice: 'remote' } },
+      sender
+    );
+    assert(keptRemote && keptRemote.ok === true, 'second-round keep remote succeeds');
+    await client.syncNow();
+    assert(
+      chrome.storage.local._store.csi_taste_profile &&
+        chrome.storage.local._store.csi_taste_profile.note === 'post-logout-local',
+      'final state keeps the local profile after both rounds'
+    );
+    assert(
+      Array.isArray(chrome.storage.local._store.csi_compare) &&
+        chrome.storage.local._store.csi_compare[0].id === 'remote-compare',
+      'final state restores remote compare after keep remote'
+    );
+    void reg;
   }
 
   // Local deletion while signed out must not silently restore remote on login.

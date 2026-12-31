@@ -974,12 +974,13 @@
       await clearBearer();
       // A brand-new register may seed the first upload. Logging into an
       // existing account (HTTP 409) must reconcile before any silent upload.
+      // Preserve an already-pending reconcile across a repeated enable attempt.
       await saveMeta({
         account_id: accountId,
         auth_subject: authSubject,
         enabled_at: existing.enabled_at || Date.now(),
         record_ids: existing.record_ids || null,
-        reconcile_pending: reg.status === 409,
+        reconcile_pending: reg.status === 409 || !!existing.reconcile_pending,
         last_successful_sync_at: existing.last_successful_sync_at || null
       });
       await rebindVaultToAccount(accountId, opts);
@@ -2710,6 +2711,23 @@
       await saveMeta(latest);
     }
     const stores = await syncStores();
+    // Establish bases for already-matching stores first. A later one-sided
+    // conflict must not leave identical stores without a server base, or the
+    // next sync after resolve can recreate a remote deletion.
+    for (let p = 0; p < stores.length; p++) {
+      await assertStillUnlocked(startedGen);
+      const store = stores[p];
+      const localValue = await readLocalStore(store.key);
+      const remoteRow = remoteByType[store.recordType];
+      if (!remoteRow || localValue == null) continue;
+      if (!payloadsEqual(localValue, remoteRow.payload)) continue;
+      versions[remoteRow.record_id] = remoteRow.record_version;
+      bases[remoteRow.record_id] = remoteRow.payload;
+      nonces[remoteRow.record_id] = remoteRow.nonce;
+      recordIds[store.recordType] = remoteRow.record_id;
+      delete tombstones[remoteRow.record_id];
+      await persistStoreProgress();
+    }
     for (let i = 0; i < stores.length; i++) {
       await assertStillUnlocked(startedGen);
       const store = stores[i];
@@ -3301,6 +3319,10 @@
         record_version: remoteRow ? remoteRow.record_version : null,
         nonce: remoteRow ? recordNonce(remoteRow) || null : null
       };
+      // Post-login reconcile can produce opposite one-sided conflicts at once
+      // (local-only vs remote-only). Snapshot one store per round so Keep local
+      // / Keep remote cannot erase the other side in a single choice.
+      if (reconcilePending) break;
     }
     await saveConflictSnapshot({ account_id: accountId, versions: conflicted });
   }
@@ -3386,6 +3408,9 @@
           reconcilePending
         )
       ) {
+        // During post-login reconcile, other one-sided stores are resolved in
+        // later rounds. Outside that mode, a new conflict invalidates this snapshot.
+        if (reconcilePending) continue;
         await rememberConflictSnapshot();
         throw SyncClientError('conflict');
       }
@@ -3497,9 +3522,10 @@
     await saveAccountMap(LOCAL_TOMBSTONES_KEY, tombstones, accountId);
     await saveAccountMap(LOCAL_NONCES_KEY, nonces, accountId);
     latest.record_ids = recordIds;
-    latest.reconcile_pending = false;
-    // Do not stamp last_successful_sync_at here: resolve only handles the
-    // conflict snapshot, and other stores may still need a full Sync now.
+    // Keep reconcile_pending set until a full Sync now succeeds. Resolve only
+    // handles the current snapshot; other stores may still lack bases, and a
+    // concurrent local clear during resolve must stay conflict-checked.
+    // Do not stamp last_successful_sync_at here.
     await saveMeta(latest);
     await clearConflictSnapshot();
     return { ok: true, choice: choice };
@@ -3569,7 +3595,8 @@
       try {
         unsynced = await hasUnsyncedLocalChanges(meta);
       } catch (e) {
-        unsynced = false;
+        // Do not report a clean "no local changes" state when the check fails.
+        unsynced = null;
       }
     }
     return {
@@ -3852,10 +3879,12 @@
             } else {
               line += '. No successful sync yet';
             }
-            if (s.hasUnsyncedLocalChanges) {
+            if (s.hasUnsyncedLocalChanges === true) {
               line += '. Local changes not yet synced; choose Sync now to upload.';
-            } else {
+            } else if (s.hasUnsyncedLocalChanges === false) {
               line += '. No local changes waiting to sync.';
+            } else {
+              line += '. Could not check whether local changes are waiting to sync.';
             }
             statusEl.textContent = line;
           }

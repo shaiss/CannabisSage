@@ -601,31 +601,40 @@
       showStatus(deleted.error || 'Delete failed');
       return;
     }
-    let syncCopyCleared = true;
+    let syncCopyError = '';
     if (CSI.syncClient && CSI.syncClient.isEnabled() && chrome.runtime && chrome.runtime.sendMessage) {
       try {
-        syncCopyCleared = await new Promise((resolve) => {
+        syncCopyError = await new Promise((resolve) => {
           chrome.runtime.sendMessage(
             { type: 'CSI_SYNC_CLIENT', op: 'forgetRecordType', payload: { recordType: 'taste_profile' } },
             (resp) => {
-              void chrome.runtime.lastError;
-              resolve(!!(resp && resp.ok === true));
+              const runtimeError = chrome.runtime.lastError;
+              if (runtimeError) {
+                resolve('unavailable');
+                return;
+              }
+              if (resp && resp.ok === true) {
+                resolve('');
+                return;
+              }
+              resolve(resp && resp.error ? String(resp.error) : 'error');
             }
           );
         });
       } catch (e) {
-        syncCopyCleared = false;
+        syncCopyError = 'error';
       }
     }
     document.getElementById('profile-export-out').hidden = true;
     hideImportPreview();
     await loadProfileUi();
     await loadPicksUi();
-    showStatus(
-      syncCopyCleared
-        ? 'Profile deleted'
-        : 'Profile deleted. Unlock the vault to finish clearing the sync copy.'
-    );
+    if (!syncCopyError) showStatus('Profile deleted');
+    else if (syncCopyError === 'locked') {
+      showStatus('Profile deleted. Unlock the vault to finish clearing the sync copy.');
+    } else {
+      showStatus('Profile deleted. Sync copy cleanup did not finish.');
+    }
   });
 
   function escapeHtml(value) {

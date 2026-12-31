@@ -12,11 +12,10 @@ import {
   parseAuthProof,
   readJsonBody,
   requireActiveSession,
-  syncDisabledResponse,
   verifyAuthProof,
   allowRate
 } from '@/lib/sync-auth';
-import { getSyncDataStore } from '@/lib/sync-data';
+import { getSyncDataStore, isCanonicalUuid } from '@/lib/sync-data';
 
 export const dynamic = 'force-dynamic';
 
@@ -28,7 +27,9 @@ export const dynamic = 'force-dynamic';
  */
 export async function DELETE(req: NextRequest) {
   if (!isSyncApiEnabled()) {
-    return syncDisabledResponse();
+    // Keep the disabled gate closed, and use a body the delete client can
+    // tell apart from a confirmed missing account.
+    return noStoreJson({ error: 'unavailable' }, 404);
   }
 
   try {
@@ -40,15 +41,13 @@ export async function DELETE(req: NextRequest) {
     const auth = await requireActiveSession(req);
     if (!auth.ok) {
       // A lost delete response can leave the client with a dead session.
-      // If the subject is already gone, report 404 so cleanup can finish.
-      // A live subject still returns 401, including when the proof is wrong.
+      // Report 404 only when that account row is already gone. A missing
+      // subject alone is not enough, because rotation can replace the subject
+      // while the account remains.
       const probe = await readJsonBody(req);
-      if (probe.ok) {
-        const authSubject = probe.value.auth_subject;
-        if (typeof authSubject === 'string' && isValidAuthSubject(authSubject)) {
-          const verifier = await getAuthStore().lookupSubject(authSubject);
-          if (!verifier) return noStoreJson(SyncAuthErrors.notFound, 404);
-        }
+      if (probe.ok && isCanonicalUuid(probe.value.account_id)) {
+        const exists = await getSyncDataStore().accountExists(probe.value.account_id);
+        if (!exists) return noStoreJson(SyncAuthErrors.notFound, 404);
       }
       return auth.response;
     }

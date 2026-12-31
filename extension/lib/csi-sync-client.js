@@ -23,6 +23,7 @@
   const BEARER_SESSION_KEY = 'csi_sync_client_bearer';
   const LOCAL_VERSIONS_KEY = 'csi_sync_client_versions';
   const LOCAL_BASES_KEY = 'csi_sync_client_bases';
+  const LOCAL_BASES_PENDING_KEY = 'csi_sync_client_bases_pending';
   const LOCAL_TOMBSTONES_KEY = 'csi_sync_client_tombstones';
   const LOCAL_NONCES_KEY = 'csi_sync_client_nonces';
   const ROTATION_CLEANUP_KEY = 'csi_sync_client_rotation_cleanup';
@@ -208,6 +209,7 @@
       META_KEY,
       LOCAL_VERSIONS_KEY,
       LOCAL_BASES_KEY,
+      LOCAL_BASES_PENDING_KEY,
       LOCAL_TOMBSTONES_KEY,
       LOCAL_NONCES_KEY,
       ROTATION_CLEANUP_KEY
@@ -254,8 +256,8 @@
     return 'cs-sync|local-bases|' + accountId;
   }
 
-  async function sealBasesMap(accountId, map) {
-    const keys = await vault.getUnlockedSyncKeys();
+  async function sealBasesMap(accountId, map, keyOverride) {
+    const keys = keyOverride || (await vault.getUnlockedSyncKeys());
     if (!keys || !keys.accountId || keys.accountId !== accountId) {
       throw SyncClientError('locked');
     }
@@ -292,12 +294,12 @@
     };
   }
 
-  async function openBasesMap(accountId, sealed) {
+  async function openBasesMap(accountId, sealed, keyOverride) {
     if (!sealed || typeof sealed !== 'object') return {};
     // Legacy plaintext map (pre-encryption). Treat as empty for merge safety;
     // the next successful sync rewrites an encrypted envelope.
     if (!sealed.enc) return {};
-    const keys = await vault.getUnlockedSyncKeys();
+    const keys = keyOverride || (await vault.getUnlockedSyncKeys());
     if (!keys || !keys.accountId || keys.accountId !== accountId) {
       throw SyncClientError('locked');
     }
@@ -981,6 +983,7 @@
         session_id: login.body.session_id || null,
         expires_at: login.body.expires_at || null
       });
+      await clearConflictSnapshot();
       await assertStillUnlocked(startedGen);
     } catch (e) {
       await clearBearer();
@@ -1110,6 +1113,7 @@
         record_ids: meta.record_ids || null
       });
       await saveBearer(pendingBearer);
+      await clearConflictSnapshot();
       await assertStillUnlocked(startedGen);
     } catch (e) {
       await clearBearer();
@@ -1163,12 +1167,87 @@
       }
     }
     try {
-      const bases = await loadBases();
-      await saveBases(bases);
+      await restoreBasesAfterRotation();
     } catch (e) {
       // Bases sealed before the commit may need the next sync to rebuild.
     }
     await clearRotationRollback();
+  }
+
+  async function readAccountSeal(storageKey) {
+    const accountId = await currentAccountId();
+    if (!accountId) return null;
+    const local = storageArea('local');
+    if (!local) return null;
+    const got = await storageGet(local, [storageKey]);
+    const root = got[storageKey];
+    if (!root || typeof root !== 'object') return null;
+    return root[accountId] == null ? null : root[accountId];
+  }
+
+  async function loadPendingBases() {
+    const accountId = await currentAccountId();
+    if (!accountId) return null;
+    const sealed = await readAccountSeal(LOCAL_BASES_PENDING_KEY);
+    if (!sealed) return null;
+    const keys = await vault.getUnlockedSyncKeys();
+    const version = keys && typeof keys.dekKeyVersion === 'number' ? keys.dekKeyVersion : 1;
+    if (
+      sealed.enc &&
+      typeof sealed.dek_key_version === 'number' &&
+      sealed.dek_key_version !== version
+    ) {
+      return null;
+    }
+    const opened = await openBasesMap(accountId, sealed);
+    return opened && typeof opened === 'object' ? opened : null;
+  }
+
+  async function savePendingBases(map, keys) {
+    const accountId = await currentAccountId();
+    if (!accountId) throw SyncClientError('not_configured');
+    const local = storageArea('local');
+    if (!local) throw SyncClientError();
+    const sealed = await sealBasesMap(accountId, map || {}, keys);
+    const got = await storageGet(local, [LOCAL_BASES_PENDING_KEY]);
+    const root =
+      got[LOCAL_BASES_PENDING_KEY] && typeof got[LOCAL_BASES_PENDING_KEY] === 'object'
+        ? got[LOCAL_BASES_PENDING_KEY]
+        : {};
+    root[accountId] = sealed;
+    await storageSet(local, { [LOCAL_BASES_PENDING_KEY]: root });
+  }
+
+  async function clearPendingBases() {
+    const local = storageArea('local');
+    if (!local) return;
+    await storageRemove(local, [LOCAL_BASES_PENDING_KEY]);
+  }
+
+  async function restoreBasesAfterRotation() {
+    const pending = await loadPendingBases();
+    if (pending) {
+      await saveBases(pending);
+      await clearPendingBases();
+      return;
+    }
+    const sealed = await readAccountSeal(LOCAL_BASES_KEY);
+    if (!sealed) {
+      await saveBases({});
+      return;
+    }
+    const accountId = await currentAccountId();
+    const opened = await openBasesMap(accountId, sealed);
+    const keys = await vault.getUnlockedSyncKeys();
+    const version = keys && typeof keys.dekKeyVersion === 'number' ? keys.dekKeyVersion : 1;
+    const readable =
+      !sealed.enc ||
+      typeof sealed.dek_key_version !== 'number' ||
+      sealed.dek_key_version === version;
+    // An unreadable seal from the previous key generation must stay in place
+    // until a re-encrypted copy is available.
+    if (!readable) return;
+    await saveBases(opened && typeof opened === 'object' ? opened : {});
   }
 
   async function rotationUnresolved() {
@@ -1658,12 +1737,16 @@
     } catch (e) {
       basesSnapshot = null;
     }
+    if (basesSnapshot && typeof basesSnapshot === 'object' && vault.pendingSyncKeys) {
+      const pendingKeys = await vault.pendingSyncKeys({ passphrase: passphrase });
+      await savePendingBases(basesSnapshot, pendingKeys);
+    }
     await vault.commitRecoveryRotation({
       passphrase: passphrase,
       rotationId: snapshot && snapshot.rotationId
     });
     if (basesSnapshot && typeof basesSnapshot === 'object') {
-      await saveBases(basesSnapshot);
+      await restoreBasesAfterRotation();
     }
     await resumeRotationCleanup(session);
     await clearRotationRollback();
@@ -2504,6 +2587,21 @@
    * Upload local stores, apply remote records, and only then advance versions.
    */
   async function syncNow() {
+    try {
+      return await syncNowUnlocked();
+    } catch (syncErr) {
+      if (syncErr && syncErr.message === 'conflict') {
+        try {
+          await rememberConflictSnapshot();
+        } catch (snapErr) {
+          // The conflict still stands if the snapshot cannot be saved.
+        }
+      }
+      throw syncErr;
+    }
+  }
+
+  async function syncNowUnlocked() {
     assertEnabled();
     const startedGen = await vaultLockGeneration();
     await syncLocalWraps();
@@ -2876,18 +2974,28 @@
     await storageRemove(local, [DELETE_ATTEMPT_KEY]);
   }
 
-  async function confirmDeletedAccount(authSubject, authProof, storedSubject) {
-    if (!authSubject || !authProof || !storedSubject || authSubject !== storedSubject) {
+  async function confirmDeletedAccount(authSubject, authProof, storedSubject, accountId) {
+    if (!authSubject || !authProof || !storedSubject || authSubject !== storedSubject || !accountId) {
       return false;
     }
     const probe = await apiRequest('DELETE', '/api/sync/account', {
       body: {
+        account_id: accountId,
         auth_subject: authSubject,
         auth_proof: authProof
       },
       clearBearerOn401: false
     });
-    return !!(probe && probe.status === 404);
+    return accountConfirmedGone(probe);
+  }
+
+  function accountConfirmedGone(res) {
+    return !!(
+      res &&
+      res.status === 404 &&
+      res.body &&
+      res.body.error === 'not_found'
+    );
   }
 
   /**
@@ -2921,7 +3029,7 @@
       session = null;
     }
     const authProof = await deriveProofB64(opts.recoveryKey);
-    const meta = await loadMeta();
+    let meta = await loadMeta();
     let authSubject =
       meta && meta.auth_subject
         ? meta.auth_subject
@@ -2935,6 +3043,8 @@
           passphrase: opts.passphrase
         });
         session = await requireBearer();
+        meta = await loadMeta();
+        if (meta && meta.auth_subject) authSubject = meta.auth_subject;
       } catch (loginErr) {
         const storedSubject = meta && meta.auth_subject ? meta.auth_subject : null;
         if (
@@ -2945,7 +3055,8 @@
           (await confirmDeletedAccount(
             attempt.auth_subject || storedSubject,
             authProof,
-            storedSubject
+            storedSubject,
+            meta.account_id
           ))
         ) {
           return finishConfirmedLocalPurge(
@@ -2961,6 +3072,7 @@
     let res = await apiRequest('DELETE', '/api/sync/account', {
       bearer: session.token,
       body: {
+        account_id: meta && meta.account_id ? meta.account_id : null,
         auth_subject: authSubject,
         auth_proof: authProof
       },
@@ -2972,17 +3084,18 @@
         const retry = await apiRequest('DELETE', '/api/sync/account', {
           bearer: session.token,
           body: {
+            account_id: meta && meta.account_id ? meta.account_id : null,
             auth_subject: derived,
             auth_proof: authProof
           },
           clearBearerOn401: false
         });
         res = retry;
-        if (retry.ok || retry.status === 404) authSubject = derived;
+        if (retry.ok || accountConfirmedGone(retry)) authSubject = derived;
       }
     }
     const subjectMatchesAccount = !!(storedSubject && authSubject === storedSubject);
-    if (res && (res.ok || (res.status === 404 && subjectMatchesAccount))) {
+    if (res && (res.ok || (accountConfirmedGone(res) && subjectMatchesAccount))) {
       const deletedAccountId = (meta && meta.account_id) || null;
       return finishConfirmedLocalPurge(
         res.ok
@@ -2993,7 +3106,7 @@
     }
     if (res && res.status === 429) throw SyncClientError('rate_limited');
     if (res && res.status === 401) {
-      if (await confirmDeletedAccount(authSubject, authProof, storedSubject)) {
+      if (await confirmDeletedAccount(authSubject, authProof, storedSubject, meta && meta.account_id)) {
         return finishConfirmedLocalPurge(
           'Local sync copy cleared. Server account was already gone.',
           (meta && meta.account_id) || null
@@ -3039,7 +3152,8 @@
       return !remoteMatchesTombstone(tombstones[remoteRow.record_id], remoteRow);
     }
     try {
-      mergePayloads(bases[remoteRow.record_id], localValue, remoteRow.payload);
+      const merged = mergePayloads(bases[remoteRow.record_id], localValue, remoteRow.payload);
+      assertSyncedPayload(store.recordType, merged.payload);
       return false;
     } catch (e) {
       return true;
@@ -3086,9 +3200,25 @@
       if (!storeNeedsChoice(store, localValue, remoteRow, recordIds, versions, bases, tombstones)) {
         continue;
       }
-      conflicted[store.recordType] = remoteRow ? remoteRow.record_version : null;
+      conflicted[store.recordType] = {
+        record_id: remoteRow ? remoteRow.record_id : null,
+        record_version: remoteRow ? remoteRow.record_version : null,
+        nonce: remoteRow ? recordNonce(remoteRow) || null : null
+      };
     }
     await saveConflictSnapshot({ account_id: accountId, versions: conflicted });
+  }
+
+  function snapshotEntryMatches(entry, remoteRow) {
+    if (!entry || typeof entry !== 'object') return false;
+    const recordId = remoteRow ? remoteRow.record_id : null;
+    const version = remoteRow ? remoteRow.record_version : null;
+    const nonce = remoteRow ? recordNonce(remoteRow) || null : null;
+    return (
+      entry.record_id === recordId &&
+      entry.record_version === version &&
+      entry.nonce === nonce
+    );
   }
 
   /**
@@ -3115,24 +3245,41 @@
     const versions = await loadVersions();
     const bases = await loadBases();
     const tombstones = await loadTombstones();
+    const tombstonesAtStart = {};
+    const startTombstoneIds = Object.keys(tombstones);
+    for (let s = 0; s < startTombstoneIds.length; s++) {
+      tombstonesAtStart[startTombstoneIds[s]] = tombstones[startTombstoneIds[s]];
+    }
     const nonces = await loadNonces();
     const stores = await syncStores();
-    const snapshot = await loadConflictSnapshot();
+    let snapshot = await loadConflictSnapshot();
     if (snapshot && snapshot.account_id && snapshot.account_id !== accountId) {
-      throw SyncClientError('conflict');
+      await clearConflictSnapshot();
+      snapshot = null;
     }
     const snapshotVersions =
       snapshot && snapshot.versions && typeof snapshot.versions === 'object' ? snapshot.versions : null;
-    if (snapshotVersions) {
-      const types = Object.keys(snapshotVersions);
-      for (let t = 0; t < types.length; t++) {
-        const recordType = types[t];
-        const remoteRow = remoteByType[recordType];
-        const currentVersion = remoteRow ? remoteRow.record_version : null;
-        if (currentVersion !== snapshotVersions[recordType]) {
-          await rememberConflictSnapshot();
-          throw SyncClientError('conflict');
-        }
+    if (!snapshotVersions) {
+      await rememberConflictSnapshot();
+      throw SyncClientError('conflict');
+    }
+    const types = Object.keys(snapshotVersions);
+    for (let t = 0; t < types.length; t++) {
+      const recordType = types[t];
+      const remoteRow = remoteByType[recordType];
+      if (!snapshotEntryMatches(snapshotVersions[recordType], remoteRow)) {
+        await rememberConflictSnapshot();
+        throw SyncClientError('conflict');
+      }
+    }
+    for (let i = 0; i < stores.length; i++) {
+      const store = stores[i];
+      if (Object.prototype.hasOwnProperty.call(snapshotVersions, store.recordType)) continue;
+      const localValue = await readLocalStore(store.key);
+      const remoteRow = remoteByType[store.recordType];
+      if (storeNeedsChoice(store, localValue, remoteRow, recordIds, versions, bases, tombstones)) {
+        await rememberConflictSnapshot();
+        throw SyncClientError('conflict');
       }
     }
     for (let i = 0; i < stores.length; i++) {
@@ -3140,17 +3287,8 @@
       const store = stores[i];
       const localValue = await readLocalStore(store.key);
       const remoteRow = remoteByType[store.recordType];
-      const inSnapshot = !!(snapshotVersions && Object.prototype.hasOwnProperty.call(snapshotVersions, store.recordType));
-      const needsChoice = storeNeedsChoice(
-        store,
-        localValue,
-        remoteRow,
-        recordIds,
-        versions,
-        bases,
-        tombstones
-      );
-      if (!inSnapshot && !needsChoice) continue;
+      const inSnapshot = Object.prototype.hasOwnProperty.call(snapshotVersions, store.recordType);
+      if (!inSnapshot) continue;
       if (localValue != null && remoteRow && payloadsEqual(localValue, remoteRow.payload)) {
         versions[remoteRow.record_id] = remoteRow.record_version;
         bases[remoteRow.record_id] = remoteRow.payload;
@@ -3235,7 +3373,10 @@
     const liveIds = Object.keys(liveTombstones);
     for (let t = 0; t < liveIds.length; t++) {
       const id = liveIds[t];
-      if (tombstones[id] == null && liveTombstones[id] != null) tombstones[id] = liveTombstones[id];
+      if (tombstones[id] != null) continue;
+      const started = tombstonesAtStart[id];
+      if (started != null && sameTombstone(started, liveTombstones[id])) continue;
+      tombstones[id] = liveTombstones[id];
     }
     await saveAccountMap(LOCAL_VERSIONS_KEY, versions, accountId);
     await saveBases(bases);
@@ -3783,6 +3924,7 @@
       clearBearer: clearBearer,
       clearMeta: clearMeta,
       purgeLocalSyncCopy: purgeLocalSyncCopy,
+      recoverCommittedRotation: recoverCommittedRotation,
       deriveProofB64: deriveProofB64,
       bytesToBase64Url: bytesToBase64Url
     };

@@ -1368,6 +1368,41 @@
     });
   }
 
+  function pendingSyncKeys(opts) {
+    return enqueueOp(async function () {
+      assertEnabled();
+      opts = opts || {};
+      await requireUnlockedRing();
+      if (opts.passphrase == null) throw SyncVaultError('recovery_required');
+      const local = storageArea('local');
+      if (!local) throw SyncVaultError();
+      const got = await storageGet(local, 'csi_sync_vault_pending_rotation');
+      const pending = got.csi_sync_vault_pending_rotation;
+      if (!pending || !pending.account_id) throw SyncVaultError('not_configured');
+      const bound = await ensureMetaLoaded();
+      if (!bound || bound.account_id !== pending.account_id) {
+        throw SyncVaultError('conflict');
+      }
+      const passWraps = (pending.umk_wraps || [])
+        .map(deserializeUmkWrap)
+        .filter(function (w) {
+          return w.wrap_kind === 'passphrase';
+        });
+      if (!passWraps.length) throw SyncVaultError();
+      const umk = await sc.unwrapUmkWithPassphrase(passWraps[0], opts.passphrase);
+      const dekWraps = (pending.dek_wraps || []).map(deserializeDekWrap);
+      const deks = {};
+      for (let i = 0; i < dekWraps.length; i++) {
+        deks[dekWraps[i].dek_slot] = await sc.unwrapDek(dekWraps[i], umk);
+      }
+      return {
+        accountId: pending.account_id,
+        deks: deks,
+        dekKeyVersion: pending.dek_key_version
+      };
+    });
+  }
+
   function reencryptRecordsForPendingRotation(opts) {
     return enqueueOp(async function () {
       assertEnabled();
@@ -2202,6 +2237,7 @@
     pendingRotationMatchesRecovery: pendingRotationMatchesRecovery,
     pendingRotationInfo: pendingRotationInfo,
     reencryptRecordsForPendingRotation: reencryptRecordsForPendingRotation,
+    pendingSyncKeys: pendingSyncKeys,
     getUnlockedSyncKeys: getUnlockedSyncKeys,
     getStoredWraps: getStoredWraps,
     touchUnlocked: touchUnlocked,

@@ -145,6 +145,8 @@ export type SyncDataStore = {
   ): Promise<{ ok: true } | { ok: false; notFound: true } | { ok: false; conflict: true }>;
   /** Hard-delete the account row; child sync_* (and auth) rows cascade. */
   hardDeleteAccount(accountId: string): Promise<boolean>;
+  /** True when the sync account row is still present. */
+  accountExists(accountId: string): Promise<boolean>;
 };
 
 let injectedStore: SyncDataStore | null = null;
@@ -1114,6 +1116,19 @@ function createDbSyncDataStore(): SyncDataStore {
           DELETE FROM sync_accounts
           WHERE account_id = ${accountId}::uuid
           RETURNING account_id
+        `
+      ]);
+      const rows = results[0] as Array<{ account_id: string }>;
+      return Boolean(rows?.length);
+    },
+
+    async accountExists(accountId) {
+      if (!isCanonicalUuid(accountId)) return false;
+      const results = await tenantTransaction(accountId, (sql) => [
+        sql`
+          SELECT account_id
+          FROM sync_accounts
+          WHERE account_id = ${accountId}::uuid
         `
       ]);
       const rows = results[0] as Array<{ account_id: string }>;

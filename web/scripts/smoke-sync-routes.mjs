@@ -366,6 +366,9 @@ function makeMemoryDataStore() {
       dekWraps.delete(accountId);
       records.delete(accountId);
       return had;
+    },
+    async accountExists(accountId) {
+      return accounts.has(accountId);
     }
   };
 }
@@ -620,7 +623,11 @@ await withEnv({ SYNC_API_ENABLED: undefined }, async () => {
     const res = await fn();
     eq(res.status, 404, `${name} disabled -> 404`);
     eq(headerCache(res), 'no-store', `${name} disabled Cache-Control`);
-    eq(res.body, { error: 'not_found' }, `${name} disabled generic body`);
+    if (name === 'account.DELETE') {
+      eq(res.body, { error: 'unavailable' }, 'account delete disabled body');
+    } else {
+      eq(res.body, { error: 'not_found' }, `${name} disabled generic body`);
+    }
   }
   ok(!dbTouched, 'disabled gate does not touch data store');
 });
@@ -946,13 +953,35 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
   eq(dataStore.dekWraps.has(accountId), false, 'dek wraps cleared');
   eq(dataStore.accounts.has(accountId), false, 'account cleared');
 
+  for (const row of authStore._sessions.values()) row.revokedAt = new Date();
+  authStore._verifiers.delete(seeded.subject);
+
   const repeatDelete = await routes.account.DELETE(
     bearerReq(token, {
+      account_id: accountId,
       auth_subject: seeded.subject,
       auth_proof: b64url(seeded.proof)
     })
   );
-  eq(repeatDelete.status, 404, 'repeat delete of a missing subject -> 404');
+  eq(repeatDelete.status, 404, 'repeat delete of a missing account -> 404');
+});
+
+await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
+  const authStore = makeMemoryAuthStore();
+  const dataStore = makeMemoryDataStore();
+  const routes = loadRoutes(authStore, dataStore);
+  const seeded = await seedSession(authStore, routes.syncAuth);
+  dataStore.ensureAccount(seeded.accountId);
+  authStore._verifiers.delete(seeded.subject);
+  const missingSubject = await routes.account.DELETE(
+    bearerReq('dead-session', {
+      account_id: seeded.accountId,
+      auth_subject: seeded.subject,
+      auth_proof: b64url(seeded.proof)
+    })
+  );
+  eq(missingSubject.status, 401, 'missing subject on a live account -> 401');
+  ok(dataStore.accounts.has(seeded.accountId), 'missing subject does not delete the live account');
 });
 
 // ---------------------------------------------------------------------------

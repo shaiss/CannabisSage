@@ -160,10 +160,15 @@ function makeMemoryStore() {
     rotateCalls,
     verifiers,
     sessions,
+    deletedSubjects,
     async lookupSubject(authSubject) {
       return verifiers.get(authSubject) || null;
     },
     async rememberDeletedSubject({ authSubject, accountId, verifierSalt, verifierHash }) {
+      const cutoff = Date.now() - 90 * 24 * 60 * 60 * 1000;
+      for (const [key, row] of [...deletedSubjects.entries()]) {
+        if (row.deletedAt < cutoff) deletedSubjects.delete(key);
+      }
       deletedSubjects.set(authSubject + ':' + accountId, {
         accountId,
         authSubject,
@@ -189,6 +194,10 @@ function makeMemoryStore() {
       }
     },
     async deleteAccountRememberingSubject({ authSubject, accountId, verifierHash }) {
+      const cutoff = Date.now() - 90 * 24 * 60 * 60 * 1000;
+      for (const [key, marker] of [...deletedSubjects.entries()]) {
+        if (marker.deletedAt < cutoff) deletedSubjects.delete(key);
+      }
       const row = verifiers.get(authSubject);
       if (
         !row ||

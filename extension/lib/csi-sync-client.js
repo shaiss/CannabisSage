@@ -884,6 +884,16 @@
       throw SyncClientError('recovery_required');
     }
     if (!vault.adoptRemoteGeneration) throw SyncClientError('conflict');
+    // Open local merge bases with the current DEK before the vault adopts the
+    // newer remote generation. After adoption the old seal cannot be read.
+    let priorBases = null;
+    let priorUnreadable = false;
+    try {
+      priorBases = await loadBases();
+    } catch (e) {
+      priorUnreadable = !!(e && e.message === 'rotation_pending');
+      if (!priorUnreadable) throw e;
+    }
     await vault.adoptRemoteGeneration({
       accountId: accountId,
       umkWraps: remoteKeys,
@@ -891,6 +901,30 @@
       passphrase: opts.passphrase,
       recoveryKey: opts.vaultRecoveryKey || opts.recoveryKey
     });
+    if (priorBases && typeof priorBases === 'object') {
+      await saveBases(priorBases);
+    } else if (priorUnreadable) {
+      await rebaseUnreadableBases();
+    }
+  }
+
+  async function rebaseUnreadableBases() {
+    const liveSeal = await readAccountSeal(LOCAL_BASES_KEY);
+    if (!liveSeal) return;
+    try {
+      await loadBases();
+      return;
+    } catch (e) {
+      if (!e || e.message !== 'rotation_pending') throw e;
+    }
+    // No local rotation can reopen this seal. Drop the unreadable ancestors and
+    // require a conflict choice before any upload or remote restore.
+    const meta = (await loadMeta()) || {};
+    if (meta.account_id) {
+      meta.reconcile_pending = true;
+      await saveMeta(meta);
+    }
+    await saveBases({});
   }
 
   async function ensureVaultMatchesAccount(accountId, opts, bearer) {
@@ -1148,7 +1182,18 @@
   async function recoverCommittedRotation() {
     if (vault.hasPendingRotation && (await vault.hasPendingRotation())) return;
     const journal = await loadRotationRollback();
-    if (!journal || typeof journal !== 'object') return;
+    if (!journal || typeof journal !== 'object') {
+      // A committed rotation can leave a staged seal after the journal is gone.
+      // Promote it when the current key can open it, otherwise leave the live seal.
+      if (await readAccountSeal(LOCAL_BASES_PENDING_KEY)) {
+        try {
+          await restoreBasesAfterRotation();
+        } catch (e) {
+          // Later unlocked syncs can retry the staged seal.
+        }
+      }
+      return;
+    }
     let stored = null;
     try {
       stored = vault.getStoredWraps ? await vault.getStoredWraps() : null;
@@ -1158,6 +1203,7 @@
     const current = wrapSignature(stored && stored.umkWraps);
     const previous = wrapSignature(journal.previousUmkWraps);
     if (current && previous && current === previous) {
+      await clearPendingBases();
       await clearRotationRollback();
       return;
     }
@@ -1270,10 +1316,15 @@
       if (liveReadable) {
         const accountId = await currentAccountId();
         const liveOpened = accountId ? await openBasesMap(accountId, liveSeal) : null;
-        const liveCount =
-          liveOpened && typeof liveOpened === 'object' ? Object.keys(liveOpened).length : -1;
-        const pendingCount = Object.keys(pending).length;
-        if (liveCount >= pendingCount) {
+        const liveKeys =
+          liveOpened && typeof liveOpened === 'object' ? Object.keys(liveOpened) : null;
+        const pendingKeys = Object.keys(pending);
+        const liveCoversPending =
+          !!liveKeys &&
+          pendingKeys.every(function (id) {
+            return Object.prototype.hasOwnProperty.call(liveOpened, id);
+          });
+        if (liveCoversPending) {
           await clearPendingBases();
           return true;
         }
@@ -1310,7 +1361,28 @@
 
   async function pendingBasesUnresolved() {
     const sealed = await readAccountSeal(LOCAL_BASES_PENDING_KEY);
-    return !!sealed;
+    if (!sealed) return false;
+    const journal = await loadRotationRollback();
+    if (journal && typeof journal === 'object') return true;
+    // A leftover staged seal with no rotation journal is abandoned only when
+    // the live bases are already readable under the current key.
+    const liveSeal = await readAccountSeal(LOCAL_BASES_KEY);
+    const keys = await vault.getUnlockedSyncKeys();
+    const version = keys && typeof keys.dekKeyVersion === 'number' ? keys.dekKeyVersion : 1;
+    const liveReadable =
+      liveSeal &&
+      (!liveSeal.enc ||
+        typeof liveSeal.dek_key_version !== 'number' ||
+        liveSeal.dek_key_version === version);
+    if (liveReadable) {
+      const accountId = await currentAccountId();
+      const opened = accountId ? await openBasesMap(accountId, liveSeal) : null;
+      if (opened && typeof opened === 'object') {
+        await clearPendingBases();
+        return false;
+      }
+    }
+    return true;
   }
 
   async function rotationUnresolved() {
@@ -1823,12 +1895,20 @@
       previousDekWraps: snapshot.previousDekWraps || []
     });
     let basesSnapshot = null;
+    let basesLoadFailed = false;
     try {
       basesSnapshot = await loadBases();
     } catch (e) {
-      basesSnapshot = null;
+      basesLoadFailed = true;
+      basesSnapshot = await loadPendingBases();
     }
-    if (basesSnapshot && typeof basesSnapshot === 'object' && vault.pendingSyncKeys) {
+    const pendingAlready = await readAccountSeal(LOCAL_BASES_PENDING_KEY);
+    if (
+      basesSnapshot &&
+      typeof basesSnapshot === 'object' &&
+      vault.pendingSyncKeys &&
+      !pendingAlready
+    ) {
       const pendingKeys = await vault.pendingSyncKeys({ passphrase: passphrase });
       await savePendingBases(basesSnapshot, pendingKeys);
     }
@@ -1837,8 +1917,14 @@
       rotationId: snapshot && snapshot.rotationId
     });
     let basesRestored = true;
-    if (basesSnapshot && typeof basesSnapshot === 'object') {
+    if (
+      (basesSnapshot && typeof basesSnapshot === 'object') ||
+      pendingAlready ||
+      (await readAccountSeal(LOCAL_BASES_PENDING_KEY))
+    ) {
       basesRestored = await restoreBasesAfterRotation();
+    } else if (basesLoadFailed) {
+      basesRestored = false;
     }
     await resumeRotationCleanup(session);
     // Keep the journal until merge-base promotion succeeds so recovery can retry.
@@ -2724,9 +2810,10 @@
     const startedGen = await vaultLockGeneration();
     await syncLocalWraps();
     await assertStillUnlocked(startedGen);
-    await applyForgetPending();
     await recoverCommittedRotation();
     if (await pendingBasesUnresolved()) throw SyncClientError('rotation_pending');
+    await rebaseUnreadableBases();
+    await applyForgetPending();
     await resumeRotationCleanup(await requireBearer());
     const meta = (await loadMeta()) || {};
     const accountId = meta.account_id;
@@ -3696,6 +3783,7 @@
       await clearSessionBearer();
     } else if (meta && meta.account_id) {
       try {
+        await recoverCommittedRotation();
         await applyForgetPending();
       } catch (e) {
         // Status still reports the vault state if cleanup cannot finish.
@@ -4077,7 +4165,14 @@
           clearSensitive();
           if (!resp || resp.ok !== true) {
             if (resp && resp.error === 'conflict') {
-              refresh();
+              showFailure(resp, 'conflict');
+              showConflictActions(true);
+              refresh(function () {
+                if (String(statusEl.textContent || '').indexOf('Conflict waiting') === -1) {
+                  showFailure(resp, 'conflict');
+                }
+                showConflictActions(true);
+              });
               return;
             }
             showFailure(resp, op + ' failed');

@@ -570,6 +570,7 @@ function createDbAuthStore(): AuthStore {
     },
 
     async rememberDeletedSubject(input): Promise<void> {
+      await db.sql`SELECT sync_auth_prune_deleted_subjects()`;
       await db.sql`
         SELECT sync_auth_remember_deleted_subject(
           ${input.authSubject},
@@ -611,6 +612,7 @@ function createDbAuthStore(): AuthStore {
     },
 
     async deleteAccountRememberingSubject(input): Promise<boolean> {
+      await db.sql`SELECT sync_auth_prune_deleted_subjects()`;
       const rows = (await db.sql`
         SELECT sync_auth_delete_account_remembering(
           ${input.authSubject},

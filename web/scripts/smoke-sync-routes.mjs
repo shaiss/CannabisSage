@@ -85,10 +85,15 @@ function makeMemoryAuthStore() {
   const byTokenHash = new Map();
 
   return {
+    deletedSubjects,
     async lookupSubject(authSubject) {
       return verifiers.get(authSubject) || null;
     },
     async rememberDeletedSubject({ authSubject, accountId, verifierSalt, verifierHash }) {
+      const cutoff = Date.now() - 90 * 24 * 60 * 60 * 1000;
+      for (const [key, row] of [...deletedSubjects.entries()]) {
+        if (row.deletedAt < cutoff) deletedSubjects.delete(key);
+      }
       deletedSubjects.set(authSubject + ':' + accountId, {
         accountId,
         authSubject,
@@ -114,6 +119,10 @@ function makeMemoryAuthStore() {
       }
     },
     async deleteAccountRememberingSubject({ authSubject, accountId, verifierHash }) {
+      const cutoff = Date.now() - 90 * 24 * 60 * 60 * 1000;
+      for (const [key, marker] of [...deletedSubjects.entries()]) {
+        if (marker.deletedAt < cutoff) deletedSubjects.delete(key);
+      }
       const row = verifiers.get(authSubject);
       if (
         !row ||
@@ -1178,6 +1187,40 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
     await authStore.lookupDeletedSubject(seeded.subject, seeded.accountId),
     null,
     'expired delete marker is removed on lookup'
+  );
+});
+
+await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
+  const authStore = makeMemoryAuthStore();
+  const dataStore = makeMemoryDataStore();
+  const routes = loadRoutes(authStore, dataStore);
+  const stale = await seedSession(authStore, routes.syncAuth);
+  dataStore.ensureAccount(stale.accountId);
+  const staleDelete = await routes.account.DELETE(
+    bearerReq(stale.token, {
+      account_id: stale.accountId,
+      auth_subject: stale.subject,
+      auth_proof: b64url(stale.proof)
+    })
+  );
+  eq(staleDelete.status, 200, 'first delete retains a confirmation marker');
+  const staleMarker = authStore.deletedSubjects.get(stale.subject + ':' + stale.accountId);
+  ok(staleMarker, 'first delete marker is stored');
+  staleMarker.deletedAt = Date.now() - 91 * 24 * 60 * 60 * 1000;
+  const fresh = await seedSession(authStore, routes.syncAuth);
+  dataStore.ensureAccount(fresh.accountId);
+  const freshDelete = await routes.account.DELETE(
+    bearerReq(fresh.token, {
+      account_id: fresh.accountId,
+      auth_subject: fresh.subject,
+      auth_proof: b64url(fresh.proof)
+    })
+  );
+  eq(freshDelete.status, 200, 'later authenticated delete succeeds');
+  eq(
+    authStore.deletedSubjects.get(stale.subject + ':' + stale.accountId),
+    undefined,
+    'authenticated delete prunes markers older than 90 days'
   );
 });
 

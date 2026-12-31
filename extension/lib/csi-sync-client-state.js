@@ -228,16 +228,57 @@
     await storageSet(local, { [STATE_KEY]: next });
   }
 
+  // Serialize writers in this JS realm; cross-context uses writeGen CAS below.
+  let updateChain = Promise.resolve();
+
   /**
    * Atomic read-modify-write of the single state record.
    * mutator receives a mutable clone and may return a value.
+   * Cross-context writers (popup + service worker) coordinate via writeGen CAS;
+   * same-realm callers are queued. navigator.locks is used when available.
    */
   async function updateState(mutator) {
-    const current = await readRawState();
-    const draft = cloneJson(current);
-    const result = await mutator(draft);
-    await writeRawState(draft);
-    return result;
+    const run = function () {
+      const attempt = async function () {
+        if (
+          global.navigator &&
+          global.navigator.locks &&
+          typeof global.navigator.locks.request === 'function'
+        ) {
+          return global.navigator.locks.request('csi-sync-client-state', function () {
+            return updateStateCas(mutator);
+          });
+        }
+        return updateStateCas(mutator);
+      };
+      return attempt();
+    };
+    const next = updateChain.then(run, run);
+    updateChain = next.then(
+      function () {},
+      function () {}
+    );
+    return next;
+  }
+
+  async function updateStateCas(mutator) {
+    let lastErr = null;
+    for (let i = 0; i < 12; i++) {
+      const current = await readRawState();
+      const gen = typeof current.writeGen === 'number' ? current.writeGen : 0;
+      const draft = cloneJson(current);
+      const result = await mutator(draft);
+      draft.writeGen = gen + 1;
+      const latest = await readRawState();
+      const latestGen = typeof latest.writeGen === 'number' ? latest.writeGen : 0;
+      if (latestGen !== gen) {
+        lastErr = SyncStateError('state_write_conflict');
+        continue;
+      }
+      await writeRawState(draft);
+      return result;
+    }
+    throw lastErr || SyncStateError('state_write_conflict');
   }
 
   async function loadState() {

@@ -1575,15 +1575,53 @@
       }
       if (opts.restoreDeleted === true) {
         if (remote.record_version === recordVersion) {
+          const wantNonce =
+            typeof encrypted.nonce === 'string'
+              ? encrypted.nonce
+              : bytesToBase64Url(encrypted.nonce);
+          const gotNonce =
+            typeof remote.nonce === 'string' ? remote.nonce : bytesToBase64Url(remote.nonce);
+          if (wantNonce === gotNonce) {
+            const saved = await loadVersions();
+            saved[opts.recordId] = recordVersion;
+            await saveVersions(saved);
+            const nonces = await loadNonces();
+            nonces[opts.recordId] = gotNonce;
+            await saveNonces(nonces);
+            return {
+              ok: true,
+              record: remote,
+              recordVersion: recordVersion,
+              merged: false,
+              payload: payload
+            };
+          }
+          // Another device restored a different payload at the same version.
+          // Adopt the remote ciphertext; never keep the local payload as base.
+          const decrypted = await sc.decryptRecord(normalizeRecordRow(remote), dek, {
+            slotToRecordType: slotToRecordType
+          });
+          const remotePayload = assertSyncedPayload(
+            opts.recordType || decrypted.record_type,
+            decrypted.payload
+          );
           const saved = await loadVersions();
-          saved[opts.recordId] = recordVersion;
+          saved[opts.recordId] = remote.record_version;
           await saveVersions(saved);
+          const nonces = await loadNonces();
+          nonces[opts.recordId] = gotNonce;
+          await saveNonces(nonces);
+          if (opts.persistBase !== false) {
+            const bases = await loadBases();
+            bases[opts.recordId] = remotePayload;
+            await saveBases(bases);
+          }
           return {
             ok: true,
             record: remote,
-            recordVersion: recordVersion,
-            merged: false,
-            payload: payload
+            recordVersion: remote.record_version,
+            merged: true,
+            payload: remotePayload
           };
         }
         throw SyncClientError('conflict');
@@ -1924,7 +1962,34 @@
       nonce: nonces[recordId] || null
     };
     await saveTombstones(tombstones);
+    // Survive the sync that clears the local tombstone so a later recreate can
+    // call restore_deleted without treating any missing base as intent.
+    const pending = (await stateStore.loadForgetPending()) || {
+      account_id: meta.account_id || null,
+      record_ids: []
+    };
+    const ids = Array.isArray(pending.record_ids) ? pending.record_ids.slice() : [];
+    if (ids.indexOf(recordId) === -1) ids.push(recordId);
+    await stateStore.saveForgetPending(meta.account_id || null, ids);
     return { ok: true };
+  }
+
+  function forgetPendingHas(forgetPending, recordId) {
+    return !!(
+      forgetPending &&
+      Array.isArray(forgetPending.record_ids) &&
+      forgetPending.record_ids.indexOf(recordId) !== -1
+    );
+  }
+
+  async function clearForgetPendingRecord(recordId) {
+    const pending = await stateStore.loadForgetPending();
+    if (!forgetPendingHas(pending, recordId)) return;
+    const next = pending.record_ids.filter(function (id) {
+      return id !== recordId;
+    });
+    if (!next.length) await stateStore.clearForgetPending();
+    else await stateStore.saveForgetPending(pending.account_id || null, next);
   }
 
   function randomRecordId() {
@@ -1975,6 +2040,7 @@
       tombstonesAtStart[startTombstoneIds[s]] = tombstones[startTombstoneIds[s]];
     }
     const nonces = await loadNonces();
+    let forgetPending = await stateStore.loadForgetPending();
     const session = await requireBearer();
     async function persistStoreProgress() {
       const latest = await loadMeta();
@@ -1999,6 +2065,17 @@
         nonces: nonces,
         metaPatch: { record_ids: recordIds }
       });
+      // Drop recreate intent once a record is live again (base present, no local tomb).
+      if (forgetPending && Array.isArray(forgetPending.record_ids)) {
+        const pendingIds = forgetPending.record_ids.slice();
+        for (let f = 0; f < pendingIds.length; f++) {
+          const id = pendingIds[f];
+          if (bases[id] != null && tombstones[id] == null) {
+            await clearForgetPendingRecord(id);
+          }
+        }
+        forgetPending = await stateStore.loadForgetPending();
+      }
     }
     const stores = await syncStores();
     for (let i = 0; i < stores.length; i++) {
@@ -2038,12 +2115,16 @@
             delete bases[recordId];
             delete tombstones[recordId];
             delete nonces[recordId];
+            await clearForgetPendingRecord(recordId);
+            forgetPending = await stateStore.loadForgetPending();
             await persistStoreProgress();
             continue;
           }
-          // Intentional recreate after a local forget (base cleared) with a
-          // server tombstone: restore_deleted only.
-          if (base === undefined && serverTomb) {
+          // Intentional recreate only after forgetRecordType (local tombstone
+          // and/or forgetPending). A missing base alone is not intent.
+          const recreateIntent =
+            tombstones[recordId] != null || forgetPendingHas(forgetPending, recordId);
+          if (recreateIntent && serverTomb) {
             const uploaded = await uploadRecordWithConflictMerge({
               recordId: recordId,
               dekSlot: store.slot,
@@ -2058,12 +2139,18 @@
             bases[recordId] = uploaded.payload !== undefined ? uploaded.payload : localValue;
             delete tombstones[recordId];
             nonces[recordId] = recordNonce(uploaded.record) || nonces[recordId];
+            await clearForgetPendingRecord(recordId);
+            forgetPending = await stateStore.loadForgetPending();
             await persistStoreProgress();
             continue;
           }
           throw SyncClientError('conflict');
         }
         if (serverTomb) {
+          // No local sync progress for this id: treat new local data as an
+          // intentional recreate of the same record identity (restore_deleted).
+          // previouslySynced missing-base without forgetPending still conflicts
+          // above, which is the interrupted-sync footgun Entelligence flagged.
           const uploaded = await uploadRecordWithConflictMerge({
             recordId: recordId,
             dekSlot: store.slot,
@@ -2078,6 +2165,8 @@
           bases[recordId] = uploaded.payload !== undefined ? uploaded.payload : localValue;
           delete tombstones[recordId];
           nonces[recordId] = recordNonce(uploaded.record) || nonces[recordId];
+          await clearForgetPendingRecord(recordId);
+          forgetPending = await stateStore.loadForgetPending();
           await persistStoreProgress();
           continue;
         }
@@ -2291,6 +2380,49 @@
   }
 
   /**
+   * After a lost DELETE response, confirm wipe with saved account_id + proof
+   * (sessionless probe path). Returns a finished purge result, or null when the
+   * server still has the account and a live session delete is still needed.
+   */
+  async function confirmSavedDeleteAttempt(opts) {
+    const attempt = await stateStore.loadDeleteAttempt();
+    if (!attempt || !attempt.account_id || !attempt.auth_subject) return null;
+    if (!opts || !opts.recoveryKey) throw SyncClientError('recovery_required');
+    const authProof = await deriveProofB64(opts.recoveryKey);
+    let authSubject = attempt.auth_subject;
+    let res = await apiRequest('DELETE', '/api/sync/account', {
+      body: {
+        account_id: attempt.account_id,
+        auth_subject: authSubject,
+        auth_proof: authProof
+      }
+    });
+    if (!res.ok && res.status === 401) {
+      const derived = await deriveSubjectFromRecovery(opts.recoveryKey);
+      if (derived && derived !== authSubject) {
+        res = await apiRequest('DELETE', '/api/sync/account', {
+          body: {
+            account_id: attempt.account_id,
+            auth_subject: derived,
+            auth_proof: authProof
+          }
+        });
+        if (res.ok) authSubject = derived;
+      }
+    }
+    if (res.ok) {
+      return finishConfirmedLocalPurge(
+        'Local sync copy cleared. Server account was already gone.',
+        attempt.account_id
+      );
+    }
+    // Account still live or proof rejected - keep the attempt for a later
+    // authenticated wipe; caller may proceed with requireBearer().
+    if (res.status === 401 || res.status === 400) return null;
+    throw SyncClientError(res.status === 429 ? 'rate_limited' : 'delete_failed');
+  }
+
+  /**
    * Delete synced data: bearer + auth_proof confirmation.
    * UI copy must NOT claim server backups/PITR are erased.
    * After the server wipe succeeds, a confirmed marker covers a crash during
@@ -2302,6 +2434,8 @@
     if (!opts.recoveryKey) throw SyncClientError('recovery_required');
     const settled = await settleInterruptedDeletePending();
     if (settled) return settled;
+    const confirmedAttempt = await confirmSavedDeleteAttempt(opts);
+    if (confirmedAttempt) return confirmedAttempt;
     const session = await requireBearer();
     const meta = await loadMeta();
     if (!meta || !meta.auth_subject) throw SyncClientError('not_configured');
@@ -2313,7 +2447,8 @@
       bearer: session.token,
       body: {
         auth_subject: authSubject,
-        auth_proof: authProof
+        auth_proof: authProof,
+        account_id: accountId
       }
     });
     if (!res.ok && res.status === 401) {
@@ -2323,7 +2458,8 @@
           bearer: session.token,
           body: {
             auth_subject: derived,
-            auth_proof: authProof
+            auth_proof: authProof,
+            account_id: accountId
           }
         });
         if (retry.ok) {
@@ -2335,7 +2471,11 @@
       }
     }
     if (!res.ok) {
-      await stateStore.clearDeleteAttempt();
+      // Keep deleteAttempt when the outcome is ambiguous (network / 5xx). Only
+      // clear on a definitive client error so a lost success can still confirm.
+      if (res.status === 401 || res.status === 400 || res.status === 404) {
+        await stateStore.clearDeleteAttempt();
+      }
       throw SyncClientError(res.status === 401 ? 'unauthorized' : 'delete_failed');
     }
     await saveDeletePending(accountId, { confirmed: true });
@@ -2720,6 +2860,12 @@
       },
       loadDeletePending: loadDeletePending,
       saveDeletePending: saveDeletePending,
+      loadDeleteAttempt: function () {
+        return stateStore.loadDeleteAttempt();
+      },
+      saveDeleteAttempt: function (accountId, authSubject) {
+        return stateStore.saveDeleteAttempt(accountId, authSubject);
+      },
       loadRotationRollback: loadRotationRollback,
       saveRotationRollback: saveRotationRollback,
       patchRotationRollback: patchRotationRollback,

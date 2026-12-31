@@ -145,6 +145,7 @@ function loadClient(chrome, fetchFn) {
     client: sandbox.CSI.syncClient,
     vault: sandbox.CSI.syncVault,
     crypto: sandbox.CSI.syncCrypto,
+    state: sandbox.CSI.syncClientState,
     chrome
   };
 }
@@ -153,6 +154,7 @@ function makeMockApi() {
   const state = {
     subjects: new Map(),
     sessions: new Map(),
+    deletedSubjects: new Map(),
     keyWraps: new Map(),
     dekWraps: new Map(),
     records: new Map(),
@@ -220,6 +222,54 @@ function makeMockApi() {
         state.subjects.set(body.new_auth_subject, row);
       }
       return json(200, { ok: true });
+    }
+
+    // Sessionless account wipe confirmation is handled below without a bearer.
+    if (path === '/api/sync/account' && method === 'DELETE') {
+      const session = token ? state.sessions.get(token) : null;
+      function wipeAccount(id, subject, proof) {
+        state.keyWraps.delete(id);
+        state.dekWraps.delete(id);
+        state.records.delete(id);
+        state.tombstones.delete(id);
+        state.subjects.delete(subject);
+        state.deletedSubjects.set(subject, { accountId: id, proof: proof });
+        if (token) state.sessions.delete(token);
+        return json(200, { ok: true });
+      }
+      if (!session) {
+        const uuidRe =
+          /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+        if (!body || !uuidRe.test(String(body.account_id || ''))) {
+          return json(400, { error: 'bad_request' });
+        }
+        const deleted = state.deletedSubjects.get(body.auth_subject);
+        if (
+          deleted &&
+          deleted.accountId === body.account_id &&
+          deleted.proof === body.auth_proof
+        ) {
+          return json(200, { ok: true });
+        }
+        const live = state.subjects.get(body.auth_subject);
+        if (
+          live &&
+          live.accountId === body.account_id &&
+          live.proof === body.auth_proof
+        ) {
+          return json(401, { error: 'unauthorized' });
+        }
+        return json(401, { error: 'unauthorized' });
+      }
+      const row = state.subjects.get(body.auth_subject);
+      if (
+        !row ||
+        row.accountId !== session.accountId ||
+        row.proof !== body.auth_proof
+      ) {
+        return json(401, { error: 'unauthorized' });
+      }
+      return wipeAccount(session.accountId, body.auth_subject, body.auth_proof);
     }
 
     const sess = token ? state.sessions.get(token) : null;
@@ -360,19 +410,6 @@ function makeMockApi() {
         tombstones: tombPage,
         tombstone_next_cursor: tombNext
       });
-    }
-    if (path === '/api/sync/account' && method === 'DELETE') {
-      const row = state.subjects.get(body.auth_subject);
-      if (!row || row.accountId !== accountId || row.proof !== body.auth_proof) {
-        return json(401, { error: 'unauthorized' });
-      }
-      state.keyWraps.delete(accountId);
-      state.dekWraps.delete(accountId);
-      state.records.delete(accountId);
-      state.tombstones.delete(accountId);
-      state.subjects.delete(body.auth_subject);
-      state.sessions.delete(token);
-      return json(200, { ok: true });
     }
     return json(404, { error: 'not_found' });
   }
@@ -1701,6 +1738,72 @@ async function main() {
     assert(settled.ok, 'confirmed delete marker finishes local purge');
     assert((await client._testOnly.loadDeletePending()) == null, 'delete marker cleared');
     assert((await client._testOnly.loadMeta()) == null, 'meta cleared after confirmed purge');
+  }
+
+  {
+    // Lost wipe response: server deleted, bearer gone, deleteAttempt remains.
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const prepared = await vault.prepareSetup();
+    await vault.completeSetup({
+      passphrase: PASSPHRASE,
+      recoveryKeySavedConfirmed: true,
+      recoveryConfirm: prepared.recoveryDisplay
+    });
+    const recovery = await sc.generateRecoveryKey();
+    const reg = await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: prepared.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    const proof = await client._testOnly.deriveProofB64(recovery.display);
+    const subject = (await client._testOnly.loadMeta()).auth_subject;
+    // Simulate server wipe that the client never saw.
+    await api.fetchFn(client.DEFAULT_API_BASE + '/api/sync/account', {
+      method: 'DELETE',
+      headers: {
+        Authorization:
+          'Bearer ' + (await client._testOnly.loadBearer()).token,
+        'Content-Type': 'application/json',
+        Accept: 'application/json'
+      },
+      body: JSON.stringify({
+        auth_subject: subject,
+        auth_proof: proof,
+        account_id: reg.accountId
+      })
+    });
+    await client._testOnly.clearBearer();
+    await client._testOnly.saveDeleteAttempt(reg.accountId, subject);
+    const retried = await client.deleteSyncedData({ recoveryKey: recovery.display });
+    assert(retried.ok, 'lost wipe confirms via deleteAttempt without a live session');
+    assert((await client._testOnly.loadMeta()) == null, 'lost-wipe retry clears meta');
+    assert(
+      (await client._testOnly.loadDeleteAttempt()) == null,
+      'lost-wipe retry clears deleteAttempt'
+    );
+  }
+
+  {
+    // Concurrent updateState writers must not drop each other's fields.
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, state: store } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    await Promise.all([
+      store.updateState((s) => {
+        s.meta = { account_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', auth_subject: 'a'.repeat(32) };
+      }),
+      store.updateState((s) => {
+        s.deletePending = { account_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', confirmed: true };
+      })
+    ]);
+    const st = await store.loadState();
+    assert(st.meta && st.meta.account_id, 'concurrent writer kept meta');
+    assert(st.deletePending && st.deletePending.confirmed, 'concurrent writer kept deletePending');
   }
 
   {

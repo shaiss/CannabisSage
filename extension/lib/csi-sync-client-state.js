@@ -1,0 +1,648 @@
+/**
+ * Atomic sync-client persistent state.
+ * One versioned chrome.storage.local record plus an IndexedDB write-ahead
+ * journal for key-rotation rollback snapshots. Bearer tokens stay in session.
+ */
+(function (global) {
+  'use strict';
+
+  const CSI = (global.CSI = global.CSI || {});
+
+  const STATE_KEY = 'csi_sync_client_state';
+  const STATE_VERSION = 1;
+  const BEARER_SESSION_KEY = 'csi_sync_client_bearer';
+  const ROTATION_ROLLBACK_KEY = 'csi_sync_client_rotation_rollback';
+  const ROTATION_JOURNAL_DB = 'csi_sync_rotation_journal';
+
+  // Legacy multi-key layout (migrated on first read).
+  const LEGACY_META_KEY = 'csi_sync_client_meta';
+  const LEGACY_VERSIONS_KEY = 'csi_sync_client_versions';
+  const LEGACY_BASES_KEY = 'csi_sync_client_bases';
+  const LEGACY_TOMBSTONES_KEY = 'csi_sync_client_tombstones';
+  const LEGACY_NONCES_KEY = 'csi_sync_client_nonces';
+  const LEGACY_ROTATION_CLEANUP_KEY = 'csi_sync_client_rotation_cleanup';
+  const LEGACY_DELETE_PENDING_KEY = 'csi_sync_delete_pending';
+  const LEGACY_DELETE_ATTEMPT_KEY = 'csi_sync_delete_attempt';
+  const LEGACY_CONFLICT_KEY = 'csi_sync_conflict';
+  const LEGACY_FORGET_PENDING_KEY = 'csi_sync_forget_pending';
+  const LEGACY_ROTATION_ROLLBACK_KEY = 'csi_sync_client_rotation_rollback';
+
+  const LEGACY_KEYS = [
+    LEGACY_META_KEY,
+    LEGACY_VERSIONS_KEY,
+    LEGACY_BASES_KEY,
+    LEGACY_TOMBSTONES_KEY,
+    LEGACY_NONCES_KEY,
+    LEGACY_ROTATION_CLEANUP_KEY,
+    LEGACY_DELETE_PENDING_KEY,
+    LEGACY_DELETE_ATTEMPT_KEY,
+    LEGACY_CONFLICT_KEY,
+    LEGACY_FORGET_PENDING_KEY,
+    LEGACY_ROTATION_ROLLBACK_KEY
+  ];
+
+  function SyncStateError(message) {
+    const err = new Error(message || 'sync state error');
+    err.name = 'SyncClientError';
+    return err;
+  }
+
+  function getChrome() {
+    return global.chrome;
+  }
+
+  function storageArea(name) {
+    const chrome = getChrome();
+    if (!chrome || !chrome.storage || !chrome.storage[name]) return null;
+    return chrome.storage[name];
+  }
+
+  function storageGet(area, keys) {
+    return new Promise(function (resolve, reject) {
+      try {
+        area.get(keys, function (got) {
+          const chrome = getChrome();
+          if (chrome && chrome.runtime && chrome.runtime.lastError) {
+            reject(SyncStateError());
+            return;
+          }
+          resolve(got || {});
+        });
+      } catch (e) {
+        reject(SyncStateError());
+      }
+    });
+  }
+
+  function storageSet(area, obj) {
+    return new Promise(function (resolve, reject) {
+      try {
+        area.set(obj, function () {
+          const chrome = getChrome();
+          if (chrome && chrome.runtime && chrome.runtime.lastError) {
+            reject(SyncStateError());
+            return;
+          }
+          resolve();
+        });
+      } catch (e) {
+        reject(SyncStateError());
+      }
+    });
+  }
+
+  function storageRemove(area, keys) {
+    return new Promise(function (resolve, reject) {
+      try {
+        area.remove(keys, function () {
+          const chrome = getChrome();
+          if (chrome && chrome.runtime && chrome.runtime.lastError) {
+            reject(SyncStateError());
+            return;
+          }
+          resolve();
+        });
+      } catch (e) {
+        reject(SyncStateError());
+      }
+    });
+  }
+
+  function emptyAccountBucket() {
+    return {
+      versions: {},
+      bases: {},
+      localTombstones: {},
+      nonces: {}
+    };
+  }
+
+  function emptyState() {
+    return {
+      v: STATE_VERSION,
+      meta: null,
+      byAccount: {},
+      deletePending: null,
+      deleteAttempt: null,
+      forgetPending: null,
+      conflict: null,
+      rotationCleanup: null
+    };
+  }
+
+  function cloneJson(value) {
+    if (value == null) return value;
+    return JSON.parse(JSON.stringify(value));
+  }
+
+  function ensureAccountBucket(state, accountId) {
+    if (!accountId) throw SyncStateError('not_configured');
+    if (!state.byAccount || typeof state.byAccount !== 'object') state.byAccount = {};
+    if (!state.byAccount[accountId] || typeof state.byAccount[accountId] !== 'object') {
+      state.byAccount[accountId] = emptyAccountBucket();
+    }
+    const bucket = state.byAccount[accountId];
+    if (!bucket.versions || typeof bucket.versions !== 'object') bucket.versions = {};
+    if (!bucket.bases || typeof bucket.bases !== 'object') bucket.bases = {};
+    if (!bucket.localTombstones || typeof bucket.localTombstones !== 'object') {
+      bucket.localTombstones = {};
+    }
+    if (!bucket.nonces || typeof bucket.nonces !== 'object') bucket.nonces = {};
+    return bucket;
+  }
+
+  function normalizeDeletePending(row) {
+    if (row === true) return { account_id: null, confirmed: false };
+    if (!row || typeof row !== 'object') return null;
+    return {
+      account_id: row.account_id || null,
+      confirmed: row.confirmed === true
+    };
+  }
+
+  function migrateLegacyRoot(got) {
+    const next = emptyState();
+    const meta = got[LEGACY_META_KEY];
+    if (meta && typeof meta === 'object') next.meta = cloneJson(meta);
+    next.byAccount = {};
+
+    function absorbMap(legacyKey, field) {
+      const root = got[legacyKey];
+      if (!root || typeof root !== 'object') return;
+      const ids = Object.keys(root);
+      for (let i = 0; i < ids.length; i++) {
+        const accountId = ids[i];
+        const scoped = root[accountId];
+        if (!scoped || typeof scoped !== 'object') continue;
+        const bucket = ensureAccountBucket(next, accountId);
+        bucket[field] = cloneJson(scoped);
+      }
+    }
+
+    absorbMap(LEGACY_VERSIONS_KEY, 'versions');
+    absorbMap(LEGACY_BASES_KEY, 'bases');
+    absorbMap(LEGACY_TOMBSTONES_KEY, 'localTombstones');
+    absorbMap(LEGACY_NONCES_KEY, 'nonces');
+
+    const cleanup = got[LEGACY_ROTATION_CLEANUP_KEY];
+    if (cleanup && typeof cleanup === 'object') next.rotationCleanup = cloneJson(cleanup);
+    next.deletePending = normalizeDeletePending(got[LEGACY_DELETE_PENDING_KEY]);
+    const attempt = got[LEGACY_DELETE_ATTEMPT_KEY];
+    if (attempt && typeof attempt === 'object') next.deleteAttempt = cloneJson(attempt);
+    const conflict = got[LEGACY_CONFLICT_KEY];
+    if (conflict && typeof conflict === 'object') next.conflict = cloneJson(conflict);
+    const forget = got[LEGACY_FORGET_PENDING_KEY];
+    if (forget && typeof forget === 'object') next.forgetPending = cloneJson(forget);
+    return next;
+  }
+
+  async function readRawState() {
+    const local = storageArea('local');
+    if (!local) return emptyState();
+    const got = await storageGet(local, [STATE_KEY].concat(LEGACY_KEYS));
+    const existing = got[STATE_KEY];
+    if (existing && typeof existing === 'object' && existing.v === STATE_VERSION) {
+      const copy = cloneJson(existing);
+      if (!copy.byAccount || typeof copy.byAccount !== 'object') copy.byAccount = {};
+      return copy;
+    }
+    let hasLegacy = false;
+    for (let i = 0; i < LEGACY_KEYS.length; i++) {
+      if (Object.prototype.hasOwnProperty.call(got, LEGACY_KEYS[i]) && got[LEGACY_KEYS[i]] != null) {
+        hasLegacy = true;
+        break;
+      }
+    }
+    if (!hasLegacy) return emptyState();
+    const migrated = migrateLegacyRoot(got);
+    await storageSet(local, { [STATE_KEY]: migrated });
+    await storageRemove(local, LEGACY_KEYS);
+    return migrated;
+  }
+
+  async function writeRawState(state) {
+    const local = storageArea('local');
+    if (!local) throw SyncStateError();
+    const next = cloneJson(state);
+    next.v = STATE_VERSION;
+    await storageSet(local, { [STATE_KEY]: next });
+  }
+
+  /**
+   * Atomic read-modify-write of the single state record.
+   * mutator receives a mutable clone and may return a value.
+   */
+  async function updateState(mutator) {
+    const current = await readRawState();
+    const draft = cloneJson(current);
+    const result = await mutator(draft);
+    await writeRawState(draft);
+    return result;
+  }
+
+  async function loadState() {
+    return readRawState();
+  }
+
+  async function replaceState(next) {
+    await writeRawState(next || emptyState());
+  }
+
+  async function clearSyncState(opts) {
+    opts = opts || {};
+    await updateState(function (state) {
+      state.meta = null;
+      state.byAccount = {};
+      state.rotationCleanup = null;
+      state.conflict = null;
+      state.forgetPending = null;
+      if (opts.keepDeletePending !== true) state.deletePending = null;
+      if (opts.keepDeleteAttempt !== true) state.deleteAttempt = null;
+    });
+    const local = storageArea('local');
+    if (local) await storageRemove(local, LEGACY_KEYS);
+  }
+
+  function currentAccountIdFrom(state) {
+    return state && state.meta && state.meta.account_id ? state.meta.account_id : null;
+  }
+
+  async function loadMeta() {
+    const state = await loadState();
+    return state.meta && typeof state.meta === 'object' ? cloneJson(state.meta) : null;
+  }
+
+  async function saveMeta(meta) {
+    await updateState(function (state) {
+      state.meta = meta && typeof meta === 'object' ? cloneJson(meta) : null;
+    });
+  }
+
+  async function loadAccountMap(field) {
+    const state = await loadState();
+    const accountId = currentAccountIdFrom(state);
+    if (!accountId) return {};
+    const bucket = state.byAccount[accountId];
+    if (!bucket || typeof bucket !== 'object') return {};
+    const map = bucket[field];
+    return map && typeof map === 'object' ? cloneJson(map) : {};
+  }
+
+  async function saveAccountMap(field, map, accountId) {
+    await updateState(function (state) {
+      const scopedId = accountId || currentAccountIdFrom(state);
+      const bucket = ensureAccountBucket(state, scopedId);
+      bucket[field] = map && typeof map === 'object' ? cloneJson(map) : {};
+    });
+  }
+
+  async function loadVersions() {
+    return loadAccountMap('versions');
+  }
+
+  async function saveVersions(map, accountId) {
+    return saveAccountMap('versions', map, accountId);
+  }
+
+  async function loadBases() {
+    return loadAccountMap('bases');
+  }
+
+  async function saveBases(map, accountId) {
+    return saveAccountMap('bases', map, accountId);
+  }
+
+  async function loadLocalTombstones() {
+    return loadAccountMap('localTombstones');
+  }
+
+  async function saveLocalTombstones(map, accountId) {
+    return saveAccountMap('localTombstones', map, accountId);
+  }
+
+  async function loadNonces() {
+    return loadAccountMap('nonces');
+  }
+
+  async function saveNonces(map, accountId) {
+    return saveAccountMap('nonces', map, accountId);
+  }
+
+  /**
+   * Persist several account-scoped maps and optional meta fields in one write.
+   */
+  async function persistAccountProgress(opts) {
+    opts = opts || {};
+    await updateState(function (state) {
+      const accountId = opts.accountId || currentAccountIdFrom(state);
+      if (!accountId) throw SyncStateError('not_configured');
+      const bucket = ensureAccountBucket(state, accountId);
+      if (opts.versions) bucket.versions = cloneJson(opts.versions);
+      if (opts.bases) bucket.bases = cloneJson(opts.bases);
+      if (opts.localTombstones) bucket.localTombstones = cloneJson(opts.localTombstones);
+      if (opts.nonces) bucket.nonces = cloneJson(opts.nonces);
+      if (opts.metaPatch && state.meta && typeof state.meta === 'object') {
+        const keys = Object.keys(opts.metaPatch);
+        for (let i = 0; i < keys.length; i++) {
+          state.meta[keys[i]] = cloneJson(opts.metaPatch[keys[i]]);
+        }
+      }
+    });
+  }
+
+  async function loadDeletePending() {
+    const state = await loadState();
+    return normalizeDeletePending(state.deletePending);
+  }
+
+  async function saveDeletePending(accountId, opts) {
+    await updateState(function (state) {
+      state.deletePending = {
+        account_id: accountId || null,
+        confirmed: !!(opts && opts.confirmed)
+      };
+    });
+  }
+
+  async function clearDeletePending() {
+    await updateState(function (state) {
+      state.deletePending = null;
+    });
+  }
+
+  async function loadDeleteAttempt() {
+    const state = await loadState();
+    const row = state.deleteAttempt;
+    if (!row || typeof row !== 'object') return null;
+    return {
+      account_id: row.account_id || null,
+      auth_subject: row.auth_subject || null
+    };
+  }
+
+  async function saveDeleteAttempt(accountId, authSubject) {
+    await updateState(function (state) {
+      state.deleteAttempt = {
+        account_id: accountId || null,
+        auth_subject: authSubject || null
+      };
+    });
+  }
+
+  async function clearDeleteAttempt() {
+    await updateState(function (state) {
+      state.deleteAttempt = null;
+    });
+  }
+
+  async function loadForgetPending() {
+    const state = await loadState();
+    const row = state.forgetPending;
+    return row && typeof row === 'object' ? cloneJson(row) : null;
+  }
+
+  async function saveForgetPending(accountId, recordIds) {
+    await updateState(function (state) {
+      state.forgetPending = {
+        account_id: accountId || null,
+        record_ids: Array.isArray(recordIds) ? recordIds.slice() : []
+      };
+    });
+  }
+
+  async function clearForgetPending() {
+    await updateState(function (state) {
+      state.forgetPending = null;
+    });
+  }
+
+  async function loadConflict() {
+    const state = await loadState();
+    const row = state.conflict;
+    return row && typeof row === 'object' ? cloneJson(row) : null;
+  }
+
+  async function saveConflict(row) {
+    await updateState(function (state) {
+      state.conflict = row && typeof row === 'object' ? cloneJson(row) : null;
+    });
+  }
+
+  async function clearConflict() {
+    await updateState(function (state) {
+      state.conflict = null;
+    });
+  }
+
+  async function loadRotationCleanup() {
+    const state = await loadState();
+    const row = state.rotationCleanup;
+    return row && typeof row === 'object' ? cloneJson(row) : null;
+  }
+
+  async function saveRotationCleanup(snapshot) {
+    await updateState(function (state) {
+      state.rotationCleanup = snapshot && typeof snapshot === 'object' ? cloneJson(snapshot) : null;
+    });
+  }
+
+  async function clearRotationCleanup() {
+    await updateState(function (state) {
+      state.rotationCleanup = null;
+    });
+  }
+
+  async function loadBearer() {
+    const session = storageArea('session');
+    if (!session) return null;
+    const got = await storageGet(session, [BEARER_SESSION_KEY]);
+    const row = got[BEARER_SESSION_KEY];
+    return row && typeof row === 'object' ? cloneJson(row) : null;
+  }
+
+  async function saveBearer(row) {
+    const session = storageArea('session');
+    if (!session) throw SyncStateError('session_unavailable');
+    await storageSet(session, { [BEARER_SESSION_KEY]: cloneJson(row) });
+  }
+
+  async function clearBearer() {
+    const session = storageArea('session');
+    if (!session) return;
+    await storageRemove(session, [BEARER_SESSION_KEY]);
+  }
+
+  function openRollbackDb() {
+    const idb = global.indexedDB;
+    if (!idb || typeof idb.open !== 'function') return Promise.resolve(null);
+    return new Promise(function (resolve) {
+      let req;
+      try {
+        req = idb.open(ROTATION_JOURNAL_DB, 1);
+      } catch (e) {
+        resolve(null);
+        return;
+      }
+      req.onupgradeneeded = function () {
+        const db = req.result;
+        if (!db.objectStoreNames.contains('journal')) db.createObjectStore('journal');
+      };
+      req.onsuccess = function () {
+        resolve(req.result);
+      };
+      req.onerror = function () {
+        resolve(null);
+      };
+    });
+  }
+
+  function idbRequest(req) {
+    return new Promise(function (resolve, reject) {
+      req.onsuccess = function () {
+        resolve(req.result);
+      };
+      req.onerror = function () {
+        reject(SyncStateError());
+      };
+    });
+  }
+
+  function idbTransactionDone(tx) {
+    return new Promise(function (resolve, reject) {
+      tx.oncomplete = function () {
+        resolve();
+      };
+      tx.onabort = function () {
+        reject(SyncStateError());
+      };
+      tx.onerror = function () {
+        reject(SyncStateError());
+      };
+    });
+  }
+
+  async function loadRotationRollback() {
+    const db = await openRollbackDb();
+    if (db) {
+      try {
+        const tx = db.transaction('journal', 'readonly');
+        const done = idbTransactionDone(tx);
+        const row = await idbRequest(tx.objectStore('journal').get(ROTATION_ROLLBACK_KEY));
+        await done;
+        if (row && typeof row === 'object') return row;
+      } finally {
+        db.close();
+      }
+    }
+    const local = storageArea('local');
+    if (!local) return null;
+    const got = await storageGet(local, [LEGACY_ROTATION_ROLLBACK_KEY, STATE_KEY]);
+    const legacy = got[LEGACY_ROTATION_ROLLBACK_KEY];
+    if (legacy && typeof legacy === 'object') return legacy;
+    return null;
+  }
+
+  async function saveRotationRollback(snapshot) {
+    const db = await openRollbackDb();
+    if (db) {
+      try {
+        const tx = db.transaction('journal', 'readwrite');
+        const done = idbTransactionDone(tx);
+        tx.objectStore('journal').put(snapshot, ROTATION_ROLLBACK_KEY);
+        await done;
+      } finally {
+        db.close();
+      }
+      const local = storageArea('local');
+      if (local) await storageRemove(local, [LEGACY_ROTATION_ROLLBACK_KEY]);
+      return;
+    }
+    const local = storageArea('local');
+    if (!local) throw SyncStateError();
+    await storageSet(local, { [LEGACY_ROTATION_ROLLBACK_KEY]: snapshot });
+  }
+
+  async function clearRotationRollback() {
+    const db = await openRollbackDb();
+    if (db) {
+      try {
+        const tx = db.transaction('journal', 'readwrite');
+        const done = idbTransactionDone(tx);
+        tx.objectStore('journal').delete(ROTATION_ROLLBACK_KEY);
+        await done;
+      } finally {
+        db.close();
+      }
+    }
+    const local = storageArea('local');
+    if (!local) return;
+    await storageRemove(local, [LEGACY_ROTATION_ROLLBACK_KEY]);
+  }
+
+  /**
+   * Update the rotation WAL phase without dropping the snapshot body.
+   * Used so a crash between wrap deletion and record restore leaves a
+   * resumable marker.
+   */
+  async function patchRotationRollback(patch) {
+    const current = await loadRotationRollback();
+    if (!current || typeof current !== 'object') throw SyncStateError('rotate_failed');
+    const next = Object.assign({}, current, patch || {});
+    await saveRotationRollback(next);
+    return next;
+  }
+
+  CSI.syncClientState = {
+    STATE_KEY: STATE_KEY,
+    STATE_VERSION: STATE_VERSION,
+    BEARER_SESSION_KEY: BEARER_SESSION_KEY,
+    ROTATION_ROLLBACK_KEY: ROTATION_ROLLBACK_KEY,
+    LEGACY_META_KEY: LEGACY_META_KEY,
+    LEGACY_VERSIONS_KEY: LEGACY_VERSIONS_KEY,
+    LEGACY_BASES_KEY: LEGACY_BASES_KEY,
+    LEGACY_TOMBSTONES_KEY: LEGACY_TOMBSTONES_KEY,
+    LEGACY_NONCES_KEY: LEGACY_NONCES_KEY,
+    emptyState: emptyState,
+    loadState: loadState,
+    updateState: updateState,
+    replaceState: replaceState,
+    clearSyncState: clearSyncState,
+    loadMeta: loadMeta,
+    saveMeta: saveMeta,
+    loadVersions: loadVersions,
+    saveVersions: saveVersions,
+    loadBases: loadBases,
+    saveBases: saveBases,
+    loadLocalTombstones: loadLocalTombstones,
+    saveLocalTombstones: saveLocalTombstones,
+    loadNonces: loadNonces,
+    saveNonces: saveNonces,
+    persistAccountProgress: persistAccountProgress,
+    loadDeletePending: loadDeletePending,
+    saveDeletePending: saveDeletePending,
+    clearDeletePending: clearDeletePending,
+    loadDeleteAttempt: loadDeleteAttempt,
+    saveDeleteAttempt: saveDeleteAttempt,
+    clearDeleteAttempt: clearDeleteAttempt,
+    loadForgetPending: loadForgetPending,
+    saveForgetPending: saveForgetPending,
+    clearForgetPending: clearForgetPending,
+    loadConflict: loadConflict,
+    saveConflict: saveConflict,
+    clearConflict: clearConflict,
+    loadRotationCleanup: loadRotationCleanup,
+    saveRotationCleanup: saveRotationCleanup,
+    clearRotationCleanup: clearRotationCleanup,
+    loadBearer: loadBearer,
+    saveBearer: saveBearer,
+    clearBearer: clearBearer,
+    loadRotationRollback: loadRotationRollback,
+    saveRotationRollback: saveRotationRollback,
+    clearRotationRollback: clearRotationRollback,
+    patchRotationRollback: patchRotationRollback,
+    storageArea: storageArea,
+    storageGet: storageGet,
+    storageSet: storageSet,
+    storageRemove: storageRemove
+  };
+})(typeof globalThis !== 'undefined' ? globalThis : this);

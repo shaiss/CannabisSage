@@ -16,6 +16,8 @@ const root = path.resolve(__dirname, '..');
 const ext = path.join(root, 'extension');
 const cryptoPath = path.join(ext, 'lib/csi-sync-crypto.js');
 const vaultPath = path.join(ext, 'lib/csi-sync-vault.js');
+const statePath = path.join(ext, 'lib/csi-sync-client-state.js');
+const mergePath = path.join(ext, 'lib/csi-sync-client-merge.js');
 const clientPath = path.join(ext, 'lib/csi-sync-client.js');
 
 const RUNTIME_ID = 'csi-extension-id';
@@ -123,6 +125,9 @@ function loadClient(chrome, fetchFn) {
     Boolean,
     Map,
     Set,
+    indexedDB: globalThis.indexedDB,
+    structuredClone,
+    queueMicrotask,
     atob: (s) => Buffer.from(s, 'base64').toString('binary'),
     btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
     fetch: fetchFn,
@@ -133,6 +138,8 @@ function loadClient(chrome, fetchFn) {
   vm.createContext(sandbox);
   vm.runInContext(fs.readFileSync(cryptoPath, 'utf8'), sandbox, { filename: 'csi-sync-crypto.js' });
   vm.runInContext(fs.readFileSync(vaultPath, 'utf8'), sandbox, { filename: 'csi-sync-vault.js' });
+  vm.runInContext(fs.readFileSync(statePath, 'utf8'), sandbox, { filename: 'csi-sync-client-state.js' });
+  vm.runInContext(fs.readFileSync(mergePath, 'utf8'), sandbox, { filename: 'csi-sync-client-merge.js' });
   vm.runInContext(fs.readFileSync(clientPath, 'utf8'), sandbox, { filename: 'csi-sync-client.js' });
   return {
     client: sandbox.CSI.syncClient,
@@ -149,6 +156,7 @@ function makeMockApi() {
     keyWraps: new Map(),
     dekWraps: new Map(),
     records: new Map(),
+    tombstones: new Map(),
     calls: []
   };
 
@@ -261,7 +269,20 @@ function makeMockApi() {
     }
     if (path === '/api/sync/records' && method === 'DELETE') {
       const m = state.records.get(accountId);
-      if (m) m.delete(body.record_id);
+      const existing = m && m.get(body.record_id);
+      if (!existing) return json(404, { error: 'not_found' });
+      if (
+        body.expected_record_version != null &&
+        existing.record_version !== body.expected_record_version
+      ) {
+        return json(409, { error: 'conflict' });
+      }
+      m.delete(body.record_id);
+      if (!state.tombstones.has(accountId)) state.tombstones.set(accountId, new Map());
+      state.tombstones.get(accountId).set(body.record_id, {
+        record_id: body.record_id,
+        record_version: existing.record_version
+      });
       return json(200, { ok: true });
     }
     if (path === '/api/sync/records' && method === 'PUT') {
@@ -274,8 +295,26 @@ function makeMockApi() {
         }
       }
       if (!state.records.has(accountId)) state.records.set(accountId, new Map());
+      if (!state.tombstones.has(accountId)) state.tombstones.set(accountId, new Map());
       const m = state.records.get(accountId);
+      const tombs = state.tombstones.get(accountId);
       const existing = m.get(body.record_id);
+      const tomb = tombs.get(body.record_id);
+      if (body.restore_deleted === true) {
+        if (!tomb || tomb.record_version !== body.expected_record_version) {
+          return json(409, { error: 'conflict' });
+        }
+        if (existing && existing.record_version === body.record_version) {
+          return json(200, { record: existing });
+        }
+        if (existing) return json(409, { error: 'conflict' });
+        const row = Object.assign({ account_id: accountId }, body);
+        delete row.restore_deleted;
+        m.set(body.record_id, row);
+        tombs.delete(body.record_id);
+        return json(200, { record: row });
+      }
+      if (tomb) return json(409, { error: 'conflict' });
       if (body.expected_record_version === 0) {
         if (existing) return json(409, { error: 'conflict' });
       } else if (
@@ -292,13 +331,35 @@ function makeMockApi() {
     if (path === '/api/sync/records' && method === 'GET') {
       const limit = Math.min(Number(u.searchParams.get('limit') || 50), 100);
       const cursor = u.searchParams.get('cursor');
-      let items = [...(state.records.get(accountId)?.values() || [])].sort((a, b) =>
-        a.record_id < b.record_id ? -1 : 1
-      );
-      if (cursor) items = items.filter((r) => r.record_id > cursor);
-      const page = items.slice(0, limit);
-      const next = items.length > limit ? page[page.length - 1].record_id : null;
-      return json(200, { records: page, next_cursor: next });
+      const tombstoneCursor = u.searchParams.get('tombstone_cursor');
+      const pageRecords = !tombstoneCursor || Boolean(cursor);
+      const pageTombstones = !cursor || Boolean(tombstoneCursor);
+      let recordPage = [];
+      let next = null;
+      if (pageRecords) {
+        let items = [...(state.records.get(accountId)?.values() || [])].sort((a, b) =>
+          a.record_id < b.record_id ? -1 : 1
+        );
+        if (cursor) items = items.filter((r) => r.record_id > cursor);
+        recordPage = items.slice(0, limit);
+        next = items.length > limit ? recordPage[recordPage.length - 1].record_id : null;
+      }
+      let tombPage = [];
+      let tombNext = null;
+      if (pageTombstones) {
+        let items = [...(state.tombstones.get(accountId)?.values() || [])].sort((a, b) =>
+          a.record_id < b.record_id ? -1 : 1
+        );
+        if (tombstoneCursor) items = items.filter((r) => r.record_id > tombstoneCursor);
+        tombPage = items.slice(0, limit);
+        tombNext = items.length > limit ? tombPage[tombPage.length - 1].record_id : null;
+      }
+      return json(200, {
+        records: recordPage,
+        next_cursor: next,
+        tombstones: tombPage,
+        tombstone_next_cursor: tombNext
+      });
     }
     if (path === '/api/sync/account' && method === 'DELETE') {
       const row = state.subjects.get(body.auth_subject);
@@ -308,6 +369,7 @@ function makeMockApi() {
       state.keyWraps.delete(accountId);
       state.dekWraps.delete(accountId);
       state.records.delete(accountId);
+      state.tombstones.delete(accountId);
       state.subjects.delete(body.auth_subject);
       state.sessions.delete(token);
       return json(200, { ok: true });
@@ -320,6 +382,8 @@ function makeMockApi() {
 
 async function main() {
   assertAscii(clientPath);
+  assertAscii(statePath);
+  assertAscii(mergePath);
   assertAscii(path.join(root, 'scripts/smoke-sync-client.mjs'));
 
   const src = fs.readFileSync(clientPath, 'utf8');
@@ -1158,10 +1222,19 @@ async function main() {
       await sc.decodeRecoveryKey(recovery.display)
     );
     const chromeStale = makeChromeMock();
-    chromeStale.storage.local._store.csi_sync_client_meta = {
-      account_id: reg.accountId,
-      auth_subject: staleSubject,
-      enabled_at: Date.now()
+    chromeStale.storage.local._store.csi_sync_client_state = {
+      v: 1,
+      meta: {
+        account_id: reg.accountId,
+        auth_subject: staleSubject,
+        enabled_at: Date.now()
+      },
+      byAccount: {},
+      deletePending: null,
+      deleteAttempt: null,
+      forgetPending: null,
+      conflict: null,
+      rotationCleanup: null
     };
     const stale = loadClient(chromeStale, api.fetchFn);
     stale.client._testOnly.setEnabled(true);
@@ -1172,7 +1245,7 @@ async function main() {
       passphrase: PASSPHRASE
     });
     assert(staleLogin.accountId === reg.accountId, 'login retries the derived subject after a stale subject');
-    chromeStale.storage.local._store.csi_sync_client_meta.auth_subject = staleSubject;
+    chromeStale.storage.local._store.csi_sync_client_state.meta.auth_subject = staleSubject;
     const staleDelete = await stale.client.deleteSyncedData({ recoveryKey: newRecovery.display });
     assert(staleDelete.ok, 'delete retries the derived subject after a stale subject');
   }
@@ -1212,7 +1285,12 @@ async function main() {
 
     delete chrome.storage.local._store.csi_taste_profile;
     await client.forgetRecordType('taste_profile');
-    const basesAfterDelete = chrome.storage.local._store.csi_sync_client_bases;
+    const stateAfterForget = chrome.storage.local._store.csi_sync_client_state || {};
+    const basesAfterDelete =
+      (stateAfterForget.byAccount &&
+        stateAfterForget.byAccount[reg.accountId] &&
+        stateAfterForget.byAccount[reg.accountId].bases) ||
+      {};
     const baseDump = JSON.stringify(basesAfterDelete || {});
     assert(baseDump.indexOf('calm') === -1, 'deleted profile is cleared from merge bases');
     await client.syncNow();
@@ -1225,11 +1303,21 @@ async function main() {
       chrome.storage.local._store.csi_taste_profile == null,
       'sync does not restore a profile the user deleted'
     );
-    const tombstonesAfterDelete = chrome.storage.local._store.csi_sync_client_tombstones || {};
+    const stateAfterDelete = chrome.storage.local._store.csi_sync_client_state || {};
+    const localTombs =
+      (stateAfterDelete.byAccount &&
+        stateAfterDelete.byAccount[reg.accountId] &&
+        stateAfterDelete.byAccount[reg.accountId].localTombstones) ||
+      {};
     assert(
-      !Object.prototype.hasOwnProperty.call(tombstonesAfterDelete, recordId),
-      'sync clears a tombstone after the remote delete finishes'
+      !Object.prototype.hasOwnProperty.call(localTombs, recordId),
+      'sync clears a local tombstone after the remote delete finishes'
     );
+    const restoreCalls = api.state.calls.filter(
+      (c) => c.method === 'PUT' && c.url.includes('/api/sync/records') && c.body && c.body.includes('restore_deleted')
+    );
+    // Recreate below should use restore_deleted once; capture baseline.
+    const restoreBeforeRecreate = restoreCalls.length;
 
     chrome.storage.local._store.csi_taste_profile = {
       goals: ['calm'],
@@ -1238,6 +1326,17 @@ async function main() {
       rev: 2
     };
     await client.syncNow();
+    const restoreCallsAfter = api.state.calls.filter(
+      (c) =>
+        c.method === 'PUT' &&
+        c.url.includes('/api/sync/records') &&
+        c.body &&
+        c.body.includes('"restore_deleted":true')
+    );
+    assert(
+      restoreCallsAfter.length > restoreBeforeRecreate,
+      'recreate after delete uses restore_deleted with the tombstone version'
+    );
     const uploaded = (await client.downloadAndDecryptRecords()).find(
       (row) => row.record_type === 'taste_profile'
     );
@@ -1336,11 +1435,17 @@ async function main() {
       'read-only download does not turn a stale local profile into an overwrite'
     );
 
-    const versionsBeforePeek = JSON.stringify(chrome.storage.local._store.csi_sync_client_versions || {});
+    const versionsBeforePeek = JSON.stringify(
+      (((chrome.storage.local._store.csi_sync_client_state || {}).byAccount || {})[reg.accountId] || {})
+        .versions || {}
+    );
     delete chrome.storage.local._store.csi_taste_profile;
     await client.downloadAndDecryptRecords();
     assert(
-      JSON.stringify(chrome.storage.local._store.csi_sync_client_versions || {}) === versionsBeforePeek,
+      JSON.stringify(
+        (((chrome.storage.local._store.csi_sync_client_state || {}).byAccount || {})[reg.accountId] || {})
+          .versions || {}
+      ) === versionsBeforePeek,
       'read-only download does not record a version for a profile it did not apply'
     );
     chrome.storage.local._store.csi_taste_profile = {
@@ -1429,8 +1534,10 @@ async function main() {
       'conflict keeps the edited local profile'
     );
 
-    const basesNow = chrome.storage.local._store.csi_sync_client_bases || {};
-    const baseProfile = (basesNow[reg.accountId] || {})[remoteRecreated.record_id];
+    const basesNow =
+      (((chrome.storage.local._store.csi_sync_client_state || {}).byAccount || {})[reg.accountId] || {})
+        .bases || {};
+    const baseProfile = basesNow[remoteRecreated.record_id];
     assert(baseProfile, 'deletion conflict leaves the synced profile base');
     chrome.storage.local._store.csi_taste_profile = structuredClone(baseProfile);
     await client.syncNow();
@@ -1553,6 +1660,233 @@ async function main() {
     assert((await client._testOnly.loadBearer()) == null, 'revoked bearer is cleared');
     const st = await client.status();
     assert(st.loggedIn === false, 'revoked bearer reports logged out');
+  }
+
+
+  // -----------------------------------------------------------------------
+  // Consolidated atomic state + delete-confirm + rotation crash + no-resurrect
+  // -----------------------------------------------------------------------
+  {
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const prepared = await vault.prepareSetup();
+    await vault.completeSetup({
+      passphrase: PASSPHRASE,
+      recoveryKeySavedConfirmed: true,
+      recoveryConfirm: prepared.recoveryDisplay
+    });
+    const recovery = await sc.generateRecoveryKey();
+    const reg = await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: prepared.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    const state = await client._testOnly.loadState();
+    assert(state && state.v === 1, 'sync state uses versioned record');
+    assert(state.meta && state.meta.account_id === reg.accountId, 'meta lives in consolidated state');
+    assert(
+      chrome.storage.local._store.csi_sync_client_meta == null,
+      'legacy meta key is not written for new accounts'
+    );
+
+    const accountId = reg.accountId;
+    await client._testOnly.saveDeletePending(accountId, { confirmed: true });
+    const mid = await client._testOnly.loadState();
+    mid.meta = { account_id: accountId, auth_subject: mid.meta.auth_subject, record_ids: {} };
+    chrome.storage.local._store.csi_sync_client_state = mid;
+    const settled = await client.deleteSyncedData({ recoveryKey: recovery.display });
+    assert(settled.ok, 'confirmed delete marker finishes local purge');
+    assert((await client._testOnly.loadDeletePending()) == null, 'delete marker cleared');
+    assert((await client._testOnly.loadMeta()) == null, 'meta cleared after confirmed purge');
+  }
+
+  {
+    const merged = (() => {
+      const api = makeMockApi();
+      const chrome = makeChromeMock();
+      const { client } = loadClient(chrome, api.fetchFn);
+      client._testOnly.setEnabled(true);
+      return client._testOnly.mergePayloads(
+        { goals: ['calm'], note: 'base', updatedAt: 1, rev: 1 },
+        { goals: ['local'], note: 'base', updatedAt: 2, rev: 2 },
+        { goals: ['calm'], note: 'remote', updatedAt: 3, rev: 3 }
+      );
+    })();
+    assert(merged.merged === true, 'field-level merge succeeds with base');
+    assert(merged.payload.goals[0] === 'local', 'local goal kept');
+    assert(merged.payload.note === 'remote', 'remote note kept');
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    let conflicted = false;
+    try {
+      client._testOnly.mergePayloads(undefined, { a: 1 }, { a: 2 });
+    } catch (e) {
+      conflicted = e && e.message === 'conflict';
+    }
+    assert(conflicted, 'merge without base conflicts when payloads differ');
+  }
+
+  {
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const journal = new Map();
+    globalThis.indexedDB = {
+      open() {
+        const req = {};
+        queueMicrotask(() => {
+          const db = {
+            objectStoreNames: { contains: () => true },
+            transaction() {
+              const store = {
+                get(key) {
+                  const r = {};
+                  queueMicrotask(() => {
+                    r.result = journal.has(key) ? journal.get(key) : undefined;
+                    if (r.onsuccess) r.onsuccess();
+                  });
+                  return r;
+                },
+                put(val, key) {
+                  journal.set(key, structuredClone(val));
+                  const r = {};
+                  queueMicrotask(() => {
+                    if (r.onsuccess) r.onsuccess();
+                  });
+                  return r;
+                },
+                delete(key) {
+                  journal.delete(key);
+                  const r = {};
+                  queueMicrotask(() => {
+                    if (r.onsuccess) r.onsuccess();
+                  });
+                  return r;
+                }
+              };
+              const tx = {
+                objectStore: () => store,
+                oncomplete: null,
+                onabort: null,
+                onerror: null
+              };
+              queueMicrotask(() => {
+                if (tx.oncomplete) tx.oncomplete();
+              });
+              return tx;
+            },
+            close() {}
+          };
+          req.result = db;
+          if (req.onupgradeneeded) req.onupgradeneeded();
+          if (req.onsuccess) req.onsuccess();
+        });
+        return req;
+      }
+    };
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const prepared = await vault.prepareSetup();
+    await vault.completeSetup({
+      passphrase: PASSPHRASE,
+      recoveryKeySavedConfirmed: true,
+      recoveryConfirm: prepared.recoveryDisplay
+    });
+    const recovery = await sc.generateRecoveryKey();
+    await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: prepared.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    const session = await client._testOnly.loadBearer();
+    const snapshot = {
+      rotationId: 'rot-test',
+      phase: 'started',
+      uploaded: [],
+      records: [],
+      uploadedUmkWraps: [],
+      uploadedDekWraps: [],
+      newUmkWraps: [],
+      newDekWraps: []
+    };
+    await client._testOnly.saveRotationRollback(snapshot);
+    snapshot.phase = 'wraps_deleted';
+    await client._testOnly.saveRotationRollback(snapshot);
+    const pending = await client._testOnly.loadRotationRollback();
+    assert(pending && pending.phase === 'wraps_deleted', 'crash leaves wraps_deleted rollback marker');
+    await client._testOnly.rollbackFailedRotation(session, pending);
+    const cleared = await client._testOnly.loadRotationRollback();
+    assert(cleared == null, 'retry finishes and clears rollback marker idempotently');
+    delete globalThis.indexedDB;
+  }
+
+  {
+    const api = makeMockApi();
+    const chromeA = makeChromeMock();
+    const a = loadClient(chromeA, api.fetchFn);
+    a.client._testOnly.setEnabled(true);
+    a.vault._testOnly.setEnabled(true);
+    const prepared = await a.vault.prepareSetup();
+    await a.vault.completeSetup({
+      passphrase: PASSPHRASE,
+      recoveryKeySavedConfirmed: true,
+      recoveryConfirm: prepared.recoveryDisplay
+    });
+    const recovery = await a.crypto.generateRecoveryKey();
+    const reg = await a.client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: prepared.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    chromeA.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'base',
+      updatedAt: 1,
+      rev: 1
+    };
+    await a.client.syncNow();
+    const remote = await a.client.downloadRecords();
+    assert(remote.length === 1, 'device A uploaded profile');
+    const recordId = remote[0].record_id;
+
+    // Device B keeps the pre-delete sync client state + local profile, but
+    // restores the vault via login like a second browser profile would.
+    const chromeB = makeChromeMock();
+    const syncState = structuredClone(chromeA.storage.local._store.csi_sync_client_state);
+    const localProfile = structuredClone(chromeA.storage.local._store.csi_taste_profile);
+    const b = loadClient(chromeB, api.fetchFn);
+    b.client._testOnly.setEnabled(true);
+    b.vault._testOnly.setEnabled(true);
+    await b.client.login({
+      authSubject: reg.authSubject,
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: prepared.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    chromeB.storage.local._store.csi_sync_client_state = syncState;
+    chromeB.storage.local._store.csi_taste_profile = localProfile;
+
+    delete chromeA.storage.local._store.csi_taste_profile;
+    await a.client.forgetRecordType('taste_profile');
+    await a.client.syncNow();
+    assert(api.state.tombstones.get(reg.accountId)?.has(recordId), 'server tombstone exists');
+
+    await b.client.syncNow();
+    assert(chromeB.storage.local._store.csi_taste_profile == null, 'device B cleared local profile');
+    const resurrectPuts = api.state.calls.filter(
+      (c) =>
+        c.method === 'PUT' &&
+        c.url.includes('/api/sync/records') &&
+        c.body &&
+        c.body.includes(recordId) &&
+        c.body.includes('restore_deleted')
+    );
+    assert(resurrectPuts.length === 0, 'signed-out stale device does not restore_deleted');
   }
 
   console.log(`smoke-sync-client: OK (${checks} checks)`);

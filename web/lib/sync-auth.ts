@@ -59,8 +59,22 @@ export type SessionRow = {
   lastUsedAt: Date | null;
 };
 
+export type DeletedVerifierRow = {
+  accountId: string;
+  authSubject: string;
+  verifierSalt: Buffer;
+  verifierHash: Buffer;
+};
+
 export type AuthStore = {
   lookupSubject(authSubject: string): Promise<VerifierRow | null>;
+  rememberDeletedSubject(input: {
+    authSubject: string;
+    accountId: string;
+    verifierSalt: Buffer;
+    verifierHash: Buffer;
+  }): Promise<void>;
+  lookupDeletedSubject(authSubject: string): Promise<DeletedVerifierRow | null>;
   registerAccount(input: {
     authSubject: string;
     verifierSalt: Buffer;
@@ -526,6 +540,36 @@ function createDbAuthStore(): AuthStore {
       const rows = (await db.sql`
         SELECT account_id, verifier_salt, verifier_hash
         FROM sync_auth_lookup_subject(${authSubject})
+      `) as Array<{
+        account_id: string;
+        verifier_salt: unknown;
+        verifier_hash: unknown;
+      }>;
+      if (!rows.length) return null;
+      const row = rows[0];
+      return {
+        accountId: String(row.account_id),
+        authSubject,
+        verifierSalt: asBuffer(row.verifier_salt),
+        verifierHash: asBuffer(row.verifier_hash)
+      };
+    },
+
+    async rememberDeletedSubject(input): Promise<void> {
+      await db.sql`
+        SELECT sync_auth_remember_deleted_subject(
+          ${input.authSubject},
+          ${input.accountId}::uuid,
+          ${input.verifierSalt},
+          ${input.verifierHash}
+        )
+      `;
+    },
+
+    async lookupDeletedSubject(authSubject: string): Promise<DeletedVerifierRow | null> {
+      const rows = (await db.sql`
+        SELECT account_id, verifier_salt, verifier_hash
+        FROM sync_auth_lookup_deleted_subject(${authSubject})
       `) as Array<{
         account_id: string;
         verifier_salt: unknown;

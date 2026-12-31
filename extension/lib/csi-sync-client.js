@@ -912,10 +912,10 @@
     opts = opts || {};
     const recoveryKey = opts.recoveryKey;
     if (!recoveryKey) throw SyncClientError('recovery_required');
-    // Delete-pending is not proof the server wiped the account. Clear a stale
-    // marker here; deleteSyncedData re-confirms before any local purge.
-    const pendingBeforeRegister = await loadDeletePending();
-    if (pendingBeforeRegister) await clearDeletePending();
+    // Delete-pending is not proof the server wiped the account unless it was
+    // already confirmed. Finish an interrupted confirmed purge first; otherwise
+    // clear a stale marker. deleteSyncedData re-confirms before any local purge.
+    await settleInterruptedDeletePending();
     const existing = (await loadMeta()) || {};
     const authSubject =
       typeof opts.authSubject === 'string' && opts.authSubject.length === 32
@@ -1025,8 +1025,7 @@
     const bootstrapping = !vaultSnap || vaultSnap.configured !== true;
     if (!bootstrapping) await requireVaultUnlocked();
     const startedGen = await vaultLockGeneration();
-    const pendingBeforeLogin = await loadDeletePending();
-    if (pendingBeforeLogin) await clearDeletePending();
+    await settleInterruptedDeletePending();
     const meta = (await loadMeta()) || {};
     if (!opts.recoveryKey) throw SyncClientError('recovery_required');
     let authSubject =
@@ -1254,6 +1253,20 @@
   async function restoreBasesAfterRotation() {
     const pending = await loadPendingBases();
     if (pending) {
+      const liveSeal = await readAccountSeal(LOCAL_BASES_KEY);
+      const keys = await vault.getUnlockedSyncKeys();
+      const version = keys && typeof keys.dekKeyVersion === 'number' ? keys.dekKeyVersion : 1;
+      const liveReadable =
+        liveSeal &&
+        (!liveSeal.enc ||
+          typeof liveSeal.dek_key_version !== 'number' ||
+          liveSeal.dek_key_version === version);
+      // A later Sync now may already have written newer live bases under the
+      // current key. Promoting a staged snapshot must not overwrite that.
+      if (liveReadable) {
+        await clearPendingBases();
+        return true;
+      }
       await saveBases(pending);
       await clearPendingBases();
       return true;
@@ -1317,10 +1330,16 @@
     }
     // Sign-out drops the session and the local sync copy (meta/bases/versions).
     // Working data (taste profile, compare, saved items) is left untouched.
+    // A confirmed server wipe that still needs local cleanup must survive
+    // sign-out so the next delete/login can finish the purge offline.
     const pendingDelete = await loadDeletePending();
     await clearSessionBearer();
     await purgeLocalSyncCopy();
-    if (pendingDelete) await clearDeletePending();
+    if (pendingDelete && pendingDelete.confirmed) {
+      await saveDeletePending(pendingDelete.account_id, { confirmed: true });
+    } else if (pendingDelete) {
+      await clearDeletePending();
+    }
     await clearDeleteAttempt();
     return { ok: true };
   }
@@ -1678,6 +1697,7 @@
       await vault.rollbackRecoveryRotation({
         rotationId: info && info.rotationId
       });
+      await clearPendingBases();
       await clearRotationRollback();
       return;
     }
@@ -1688,6 +1708,7 @@
     await vault.rollbackRecoveryRotation({
       rotationId: snapshot.rotationId
     });
+    await clearPendingBases();
     await clearRotationRollback();
   }
 
@@ -2489,6 +2510,18 @@
     { recordType: 'saved_watch', slot: 4, key: 'csi_saved_watch' }
   ];
 
+  const STORE_LABELS = {
+    taste_profile: 'taste profile',
+    taste_map: 'taste map',
+    listing_filters: 'listing filters',
+    compare: 'compare selections',
+    saved_watch: 'saved products'
+  };
+
+  function storeLabelForType(recordType) {
+    return STORE_LABELS[recordType] || String(recordType || 'store');
+  }
+
   async function syncStores() {
     const keys = await vault.getUnlockedSyncKeys();
     const slotMap = keys.slotToRecordType || {};
@@ -3007,18 +3040,25 @@
     if (!local) return null;
     const got = await storageGet(local, [DELETE_PENDING_KEY]);
     const row = got[DELETE_PENDING_KEY];
-    if (row === true) return { account_id: null };
+    if (row === true) return { account_id: null, confirmed: false };
     if (row && typeof row === 'object') {
-      return { account_id: row.account_id || null };
+      return {
+        account_id: row.account_id || null,
+        confirmed: row.confirmed === true
+      };
     }
     return null;
   }
 
-  async function saveDeletePending(accountId) {
+  async function saveDeletePending(accountId, opts) {
     const local = storageArea('local');
     if (!local) throw SyncClientError();
+    const confirmed = !!(opts && opts.confirmed);
     await storageSet(local, {
-      [DELETE_PENDING_KEY]: { account_id: accountId || null }
+      [DELETE_PENDING_KEY]: {
+        account_id: accountId || null,
+        confirmed: confirmed
+      }
     });
   }
 
@@ -3029,7 +3069,7 @@
   }
 
   async function finishConfirmedLocalPurge(note, accountId) {
-    await saveDeletePending(accountId);
+    await saveDeletePending(accountId, { confirmed: true });
     await purgeLocalSyncCopy();
     await clearDeletePending();
     await clearDeleteAttempt();
@@ -3042,6 +3082,26 @@
     const current = meta && meta.account_id ? meta.account_id : null;
     if (!current || !pending.account_id) return !current;
     return current === pending.account_id;
+  }
+
+  /**
+   * Finish a confirmed local purge that was interrupted after the server wipe,
+   * or clear an unconfirmed leftover marker before login/enable.
+   */
+  async function settleInterruptedDeletePending() {
+    const pending = await loadDeletePending();
+    if (!pending) return;
+    if (pending.confirmed && (await pendingDeleteApplies(pending))) {
+      const meta = await loadMeta();
+      if (!meta || !meta.account_id) {
+        await finishConfirmedLocalPurge(
+          'Local sync copy cleared. Server account was already gone.',
+          pending.account_id
+        );
+        return;
+      }
+    }
+    await clearDeletePending();
   }
 
   async function loadDeleteAttempt() {
@@ -3110,30 +3170,39 @@
     if (pendingDelete) {
       if (await pendingDeleteApplies(pendingDelete)) {
         const pendingMeta = await loadMeta();
-        // finishConfirmedLocalPurge writes the marker before clearing meta. If
-        // a later step failed, meta may already be gone; finish the purge.
+        // finishConfirmedLocalPurge writes a confirmed marker before clearing
+        // meta. If a later step failed, meta may already be gone; finish the
+        // purge without probing when the marker is already confirmed.
         if (!pendingMeta || !pendingMeta.account_id) {
+          if (pendingDelete.confirmed) {
+            return finishConfirmedLocalPurge(
+              'Local sync copy cleared. Server backups and point-in-time recovery history are not claimed erased.',
+              pendingDelete.account_id
+            );
+          }
+        } else if (pendingDelete.confirmed) {
           return finishConfirmedLocalPurge(
             'Local sync copy cleared. Server backups and point-in-time recovery history are not claimed erased.',
             pendingDelete.account_id
           );
-        }
-        // A leftover marker alone is not proof the server wiped the account.
-        const pendingSubject =
-          pendingMeta.auth_subject || null;
-        const pendingProof = await deriveProofB64(opts.recoveryKey);
-        if (
-          await confirmDeletedAccount(
-            pendingSubject,
-            pendingProof,
-            pendingSubject,
-            pendingMeta.account_id
-          )
-        ) {
-          return finishConfirmedLocalPurge(
-            'Local sync copy cleared. Server account was already gone.',
-            pendingDelete.account_id
-          );
+        } else {
+          // A leftover unconfirmed marker alone is not proof the server wiped
+          // the account; re-confirm with subject+proof first.
+          const pendingSubject = pendingMeta.auth_subject || null;
+          const pendingProof = await deriveProofB64(opts.recoveryKey);
+          if (
+            await confirmDeletedAccount(
+              pendingSubject,
+              pendingProof,
+              pendingSubject,
+              pendingMeta.account_id
+            )
+          ) {
+            return finishConfirmedLocalPurge(
+              'Local sync copy cleared. Server account was already gone.',
+              pendingDelete.account_id
+            );
+          }
         }
       }
       await clearDeletePending();
@@ -3632,6 +3701,25 @@
         unsynced = null;
       }
     }
+    let conflictStoreTypes = [];
+    let conflictStoreLabels = [];
+    if (loggedIn && unlocked && meta && meta.account_id) {
+      try {
+        const snapshot = await loadConflictSnapshot();
+        if (
+          snapshot &&
+          snapshot.account_id === meta.account_id &&
+          snapshot.versions &&
+          typeof snapshot.versions === 'object'
+        ) {
+          conflictStoreTypes = Object.keys(snapshot.versions);
+          conflictStoreLabels = conflictStoreTypes.map(storeLabelForType);
+        }
+      } catch (e) {
+        conflictStoreTypes = [];
+        conflictStoreLabels = [];
+      }
+    }
     return {
       enabled: true,
       configured: !!(meta && meta.auth_subject && meta.account_id),
@@ -3641,7 +3729,9 @@
       lastSuccessfulSyncAt:
         meta && meta.last_successful_sync_at ? meta.last_successful_sync_at : null,
       hasUnsyncedLocalChanges: unsynced,
-      reconcilePending: !!(meta && meta.reconcile_pending)
+      reconcilePending: !!(meta && meta.reconcile_pending),
+      conflictStoreTypes: conflictStoreTypes,
+      conflictStoreLabels: conflictStoreLabels
     };
   }
 
@@ -3849,7 +3939,7 @@
     conflictHint.id = 'csi-sync-conflict-hint';
     conflictHint.className = 'hint';
     conflictHint.textContent =
-      'If Sync now reports a conflict, choose Keep local or Keep remote.';
+      'If Sync now reports a conflict, choose Keep local or Keep remote for the listed store. After each choice, choose Sync now again until every store is settled.';
     section.appendChild(conflictHint);
 
     const keepLocalBtn = doc.createElement('button');
@@ -3918,6 +4008,16 @@
               line += '. No local changes waiting to sync.';
             } else {
               line += '. Could not check whether local changes are waiting to sync.';
+            }
+            if (
+              Array.isArray(s.conflictStoreLabels) &&
+              s.conflictStoreLabels.length
+            ) {
+              line +=
+                '. Conflict waiting for choice on: ' +
+                s.conflictStoreLabels.join(', ') +
+                '.';
+              showConflictActions(true);
             }
             statusEl.textContent = line;
           }
@@ -4015,13 +4115,15 @@
 
     keepLocalBtn.addEventListener('click', function () {
       sendOp('resolveSyncConflict', { choice: 'local' }, function () {
-        statusEl.textContent = 'Sync: kept local data';
+        statusEl.textContent =
+          'Sync: kept local data for this store. Choose Sync now to continue.';
       });
     });
 
     keepRemoteBtn.addEventListener('click', function () {
       sendOp('resolveSyncConflict', { choice: 'remote' }, function () {
-        statusEl.textContent = 'Sync: kept remote data';
+        statusEl.textContent =
+          'Sync: kept remote data for this store. Choose Sync now to continue.';
       });
     });
 
@@ -4184,6 +4286,11 @@
       loadBearer: loadBearer,
       loadMeta: loadMeta,
       loadBases: loadBases,
+      savePendingBases: savePendingBases,
+      clearPendingBases: clearPendingBases,
+      restoreBasesAfterRotation: restoreBasesAfterRotation,
+      loadDeletePending: loadDeletePending,
+      saveDeletePending: saveDeletePending,
       mergePayloads: mergePayloads,
       clearBearer: clearBearer,
       clearMeta: clearMeta,

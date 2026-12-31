@@ -151,6 +151,7 @@ function makeMockApi() {
     keyWraps: new Map(),
     dekWraps: new Map(),
     records: new Map(),
+    deletedSubjects: new Map(),
     calls: []
   };
 
@@ -221,15 +222,20 @@ function makeMockApi() {
       const subject = body && body.auth_subject;
       const proof = body && body.auth_proof;
       const row = subject ? state.subjects.get(subject) : null;
-      if (!row || !proof || row.proof !== proof) return json(401, { error: 'unauthorized' });
-      if (body.account_id && body.account_id !== row.accountId) {
+      if (row && proof && row.proof === proof) {
+        if (body.account_id && body.account_id !== row.accountId) {
+          return json(401, { error: 'unauthorized' });
+        }
         return json(401, { error: 'unauthorized' });
       }
-      const live = [...state.subjects.values()].some(function (entry) {
-        return entry.accountId === row.accountId;
-      });
-      if (!live) return json(404, { error: 'not_found' });
-      return json(401, { error: 'unauthorized' });
+      const deleted = subject ? state.deletedSubjects.get(subject) : null;
+      if (!deleted || !proof || deleted.proof !== proof) {
+        return json(401, { error: 'unauthorized' });
+      }
+      if (body.account_id && body.account_id !== deleted.accountId) {
+        return json(401, { error: 'unauthorized' });
+      }
+      return json(404, { error: 'not_found' });
     }
     if (!sess && path.startsWith('/api/sync/')) {
       return json(401, { error: 'unauthorized' });
@@ -322,6 +328,10 @@ function makeMockApi() {
       if (!accountId || row.accountId !== accountId || row.proof !== body.auth_proof) {
         return json(401, { error: 'unauthorized' });
       }
+      state.deletedSubjects.set(body.auth_subject, {
+        accountId: row.accountId,
+        proof: row.proof
+      });
       state.keyWraps.delete(accountId);
       state.dekWraps.delete(accountId);
       state.records.delete(accountId);
@@ -2712,6 +2722,95 @@ async function main() {
       chrome.storage.local._store.csi_taste_profile &&
         chrome.storage.local._store.csi_taste_profile.note === 'signed-out-delete',
       'keep remote restores the remote profile'
+    );
+  }
+
+  // Confirmed delete pending survives logout and finishes without a live subject.
+  {
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const setup = await unlockVault(vault);
+    const recovery = await sc.generateRecoveryKey();
+    const reg = await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: setup.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'pre-delete',
+      updatedAt: 1,
+      rev: 1
+    };
+    await client.syncNow();
+    const deleted = await client.deleteSyncedData({ recoveryKey: recovery.display });
+    assert(deleted && deleted.ok, 'delete synced data succeeds');
+    const probe = await api.fetchFn('https://cannabissage.app/api/sync/account', {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        account_id: reg.accountId,
+        auth_subject: reg.authSubject,
+        auth_proof: await client._testOnly.deriveProofB64(recovery.display)
+      })
+    });
+    assert(probe.status === 404, 'sessionless delete confirms a wiped account with subject+proof');
+    await client._testOnly.saveDeletePending(reg.accountId, { confirmed: true });
+    await client.logout();
+    const pendingAfterLogout = await client._testOnly.loadDeletePending();
+    assert(
+      pendingAfterLogout &&
+        pendingAfterLogout.confirmed === true &&
+        pendingAfterLogout.account_id === reg.accountId,
+      'confirmed delete pending survives logout'
+    );
+    const finished = await client.deleteSyncedData({ recoveryKey: recovery.display });
+    assert(finished && finished.ok, 'confirmed pending finishes offline after logout');
+    assert(
+      chrome.storage.local._store.csi_sync_delete_pending == null,
+      'finished purge clears the confirmed marker'
+    );
+  }
+
+  // Staged merge bases must not overwrite newer live bases under the current key.
+  {
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const setup = await unlockVault(vault);
+    const recovery = await sc.generateRecoveryKey();
+    const reg = await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: setup.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['live'],
+      note: 'live-base',
+      updatedAt: 2,
+      rev: 2
+    };
+    await client.syncNow();
+    const liveBefore = JSON.stringify(chrome.storage.local._store.csi_sync_client_bases[reg.accountId]);
+    await client._testOnly.savePendingBases({
+      stale: { goals: ['stale'], note: 'staged-older', updatedAt: 1, rev: 1 }
+    });
+    const restored = await client._testOnly.restoreBasesAfterRotation();
+    assert(restored === true, 'restore skips when live bases are already current');
+    const liveAfter = JSON.stringify(chrome.storage.local._store.csi_sync_client_bases[reg.accountId]);
+    assert(liveAfter === liveBefore, 'restore does not overwrite newer live bases');
+    assert(
+      chrome.storage.local._store.csi_sync_client_bases_pending == null ||
+        !Object.prototype.hasOwnProperty.call(
+          chrome.storage.local._store.csi_sync_client_bases_pending || {},
+          reg.accountId
+        ),
+      'restore clears staged pending bases after skipping'
     );
   }
 

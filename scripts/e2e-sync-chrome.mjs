@@ -121,6 +121,11 @@ async function resetE2eDatabase() {
     await db.sql`DELETE FROM sync_rate_limits`;
     await db.sql`DELETE FROM sync_sessions`;
     await db.sql`DELETE FROM sync_auth_verifiers`;
+    try {
+      await db.sql`DELETE FROM sync_deleted_auth_subjects`;
+    } catch (deletedSubjectsErr) {
+      // Migration 006 may not be applied yet in older local DBs.
+    }
     await db.sql`DELETE FROM sync_key_wraps`;
     await db.sql`DELETE FROM sync_dek_wraps`;
     await db.sql`DELETE FROM sync_records`;
@@ -388,6 +393,10 @@ async function main() {
           (afterFirst.csi_sync_delete_pending === true ||
             afterFirst.csi_sync_delete_pending.account_id)
         ),
+        firstPendingConfirmed: !!(
+          afterFirst.csi_sync_delete_pending &&
+          afterFirst.csi_sync_delete_pending.confirmed === true
+        ),
         pendingAfterRetry: !!(
           local.csi_sync_delete_pending &&
           (local.csi_sync_delete_pending === true || local.csi_sync_delete_pending.account_id)
@@ -402,6 +411,7 @@ async function main() {
     assert(deleteRecover.injectionFired, 'injected session failure reaches deleteSyncedData');
     assert(deleteRecover.firstError, 'first delete reports a failure');
     assert(deleteRecover.firstPending, 'confirmed server delete leaves a local purge marker');
+    assert(deleteRecover.firstPendingConfirmed, 'interrupted purge marker is confirmed');
     assert(deleteRecover.retryOk, 'delete retry succeeds after injected failure');
     assert(!deleteRecover.pendingAfterRetry, 'delete retry clears the local purge marker');
     assert(deleteRecover.meta == null, 'Delete synced data clears sync meta');

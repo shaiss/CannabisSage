@@ -68,13 +68,29 @@ export async function DELETE(req: NextRequest) {
       ) {
         return noStoreJson(SyncAuthErrors.tooMany, 429);
       }
-      const verifier = await getAuthStore().lookupSubject(authSubject);
+      const authStore = getAuthStore();
+      const verifier = await authStore.lookupSubject(authSubject);
       if (!verifier) {
-        await dummyVerifyAuthProof();
-        // Unknown subject: do not report 404. Verifiers cascade with the
-        // account, so "gone" and "never existed" / "rotated away" look the
-        // same without becoming an account_id oracle.
-        return noStoreJson(SyncAuthErrors.unauthorized, 401);
+        const deleted = await authStore.lookupDeletedSubject(authSubject);
+        if (!deleted) {
+          await dummyVerifyAuthProof();
+          // Unknown live and deleted subject: do not report 404. A rotated-away
+          // subject must not look like a successful wipe.
+          return noStoreJson(SyncAuthErrors.unauthorized, 401);
+        }
+        const deletedProofOk = await verifyAuthProof(
+          authProof,
+          deleted.verifierSalt,
+          deleted.verifierHash
+        );
+        if (!deletedProofOk) return noStoreJson(SyncAuthErrors.unauthorized, 401);
+        if (
+          isCanonicalUuid(probe.value.account_id) &&
+          probe.value.account_id !== deleted.accountId
+        ) {
+          return noStoreJson(SyncAuthErrors.unauthorized, 401);
+        }
+        return noStoreJson(SyncAuthErrors.notFound, 404);
       }
       const proofOk = await verifyAuthProof(
         authProof,
@@ -125,6 +141,12 @@ export async function DELETE(req: NextRequest) {
       return noStoreJson(SyncAuthErrors.unauthorized, 401);
     }
 
+    await authStore.rememberDeletedSubject({
+      authSubject,
+      accountId: auth.session.accountId,
+      verifierSalt: verifier.verifierSalt,
+      verifierHash: verifier.verifierHash
+    });
     const store = getSyncDataStore();
     const deleted = await store.hardDeleteAccount(auth.session.accountId);
     if (!deleted) {

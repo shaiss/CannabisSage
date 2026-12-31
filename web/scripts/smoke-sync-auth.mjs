@@ -155,12 +155,24 @@ function makeMemoryStore() {
   const byTokenHash = new Map(); // hex(tokenHash) -> sessionId
   let rotateCalls = [];
 
+  const deletedSubjects = new Map();
   return {
     rotateCalls,
     verifiers,
     sessions,
     async lookupSubject(authSubject) {
       return verifiers.get(authSubject) || null;
+    },
+    async rememberDeletedSubject({ authSubject, accountId, verifierSalt, verifierHash }) {
+      deletedSubjects.set(authSubject, {
+        accountId,
+        authSubject,
+        verifierSalt: Buffer.from(verifierSalt),
+        verifierHash: Buffer.from(verifierHash)
+      });
+    },
+    async lookupDeletedSubject(authSubject) {
+      return deletedSubjects.get(authSubject) || null;
     },
     async registerAccount({ authSubject, verifierSalt, verifierHash }) {
       if (verifiers.has(authSubject)) {

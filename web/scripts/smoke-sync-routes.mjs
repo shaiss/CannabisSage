@@ -80,12 +80,24 @@ function validSalt() {
 
 function makeMemoryAuthStore() {
   const verifiers = new Map();
+  const deletedSubjects = new Map();
   const sessions = new Map();
   const byTokenHash = new Map();
 
   return {
     async lookupSubject(authSubject) {
       return verifiers.get(authSubject) || null;
+    },
+    async rememberDeletedSubject({ authSubject, accountId, verifierSalt, verifierHash }) {
+      deletedSubjects.set(authSubject, {
+        accountId,
+        authSubject,
+        verifierSalt: Buffer.from(verifierSalt),
+        verifierHash: Buffer.from(verifierHash)
+      });
+    },
+    async lookupDeletedSubject(authSubject) {
+      return deletedSubjects.get(authSubject) || null;
     },
     async registerAccount({ authSubject, verifierSalt, verifierHash }) {
       const accountId = crypto.randomUUID();
@@ -973,9 +985,19 @@ await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {
       auth_proof: b64url(seeded.proof)
     })
   );
-  // Subject was removed with the account, so an unauthenticated probe cannot
-  // confirm deletion without becoming an existence oracle on account_id.
-  eq(repeatDelete.status, 401, 'repeat delete without a live subject -> 401');
+  // Deleted subjects are retained so a lost success can be confirmed with
+  // subject+proof without probing bare account_id existence.
+  eq(repeatDelete.status, 404, 'repeat delete after cascade confirms not_found');
+  eq(repeatDelete.body, { error: 'not_found' }, 'repeat delete body is not_found');
+
+  const wrongDeletedProof = await routes.account.DELETE(
+    bearerReq(token, {
+      account_id: accountId,
+      auth_subject: seeded.subject,
+      auth_proof: b64url(crypto.randomBytes(32))
+    })
+  );
+  eq(wrongDeletedProof.status, 401, 'deleted subject with wrong proof -> 401');
 });
 
 await withEnv({ SYNC_API_ENABLED: 'true' }, async () => {

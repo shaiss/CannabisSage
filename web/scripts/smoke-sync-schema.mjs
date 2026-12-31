@@ -173,6 +173,14 @@ assert(
   /FOR UPDATE SKIP LOCKED/.test(limitsMigration),
   '005_sync_limits.sql must skip locked expired rate-limit rows during cleanup'
 );
+const deletedSubjectsMigration = readWeb('db/migrations/006_sync_deleted_subjects.sql');
+assertAscii('006_sync_deleted_subjects.sql', deletedSubjectsMigration);
+assert(
+  /sync_deleted_auth_subjects/.test(deletedSubjectsMigration) &&
+    /sync_auth_remember_deleted_subject/.test(deletedSubjectsMigration) &&
+    /sync_auth_lookup_deleted_subject/.test(deletedSubjectsMigration),
+  '006_sync_deleted_subjects.sql must retain deleted subjects for confirmed wipe probes'
+);
 
 // Manual-apply convention (match 002): marked NOT APPLIED AUTOMATICALLY; db.ts must not auto-run it.
 assert(

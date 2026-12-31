@@ -251,6 +251,8 @@
     })[0]);
     const dek = keys.deks[dekSlot];
     if (!dek) throw SyncClientError('missing_dek');
+    const dekKeyVersion =
+      typeof keys.dekKeyVersion === 'number' ? keys.dekKeyVersion : 1;
     const nonce = crypto.getRandomValues(new Uint8Array(12));
     const plaintext = new TextEncoder().encode(JSON.stringify(map || {}));
     const ciphertext = new Uint8Array(
@@ -269,6 +271,7 @@
       enc: 1,
       v: 1,
       dek_slot: dekSlot,
+      dek_key_version: dekKeyVersion,
       nonce: bytesToBase64Url(nonce),
       ciphertext: bytesToBase64Url(ciphertext)
     };
@@ -283,24 +286,37 @@
     if (!keys || !keys.accountId || keys.accountId !== accountId) {
       throw SyncClientError('locked');
     }
+    const dekKeyVersion =
+      typeof keys.dekKeyVersion === 'number' ? keys.dekKeyVersion : 1;
+    if (
+      typeof sealed.dek_key_version === 'number' &&
+      sealed.dek_key_version !== dekKeyVersion
+    ) {
+      // Rotation replaced the DEK; old sealed bases are unreadable by design.
+      return {};
+    }
     const dek = keys.deks[sealed.dek_slot];
-    if (!dek) throw SyncClientError('missing_dek');
-    const nonce = base64UrlToBytes(sealed.nonce);
-    const ciphertext = base64UrlToBytes(sealed.ciphertext);
-    const plaintext = new Uint8Array(
-      await crypto.subtle.decrypt(
-        {
-          name: 'AES-GCM',
-          iv: nonce,
-          additionalData: new TextEncoder().encode(basesAad(accountId)),
-          tagLength: 128
-        },
-        dek,
-        ciphertext
-      )
-    );
-    const parsed = JSON.parse(new TextDecoder().decode(plaintext));
-    return parsed && typeof parsed === 'object' ? parsed : {};
+    if (!dek) return {};
+    try {
+      const nonce = base64UrlToBytes(sealed.nonce);
+      const ciphertext = base64UrlToBytes(sealed.ciphertext);
+      const plaintext = new Uint8Array(
+        await crypto.subtle.decrypt(
+          {
+            name: 'AES-GCM',
+            iv: nonce,
+            additionalData: new TextEncoder().encode(basesAad(accountId)),
+            tagLength: 128
+          },
+          dek,
+          ciphertext
+        )
+      );
+      const parsed = JSON.parse(new TextDecoder().decode(plaintext));
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch (e) {
+      return {};
+    }
   }
 
   async function loadBases() {
@@ -3101,6 +3117,7 @@
       },
       loadBearer: loadBearer,
       loadMeta: loadMeta,
+      loadBases: loadBases,
       mergePayloads: mergePayloads,
       clearBearer: clearBearer,
       clearMeta: clearMeta,

@@ -334,17 +334,24 @@ async function main() {
   assert(!manifestSrc.includes('csi-sync-client'), 'manifest does not list client');
 
   // -----------------------------------------------------------------------
-  // Disabled by default: zero network
+  // Feature on, not yet opted in: zero network until register/login
   // -----------------------------------------------------------------------
   {
     let fetchCalls = 0;
-    const { client, chrome } = loadClient(makeChromeMock(), async () => {
+    const { client, vault, chrome } = loadClient(makeChromeMock(), async () => {
       fetchCalls += 1;
       throw new Error('network should not run');
     });
-    assert(client.isEnabled() === false, 'client disabled by default');
+    assert(client.isEnabled() === true, 'client feature flag on in release');
     const st = await client.status();
-    assert(st.enabled === false, 'status.enabled false');
+    assert(st.enabled === true, 'status.enabled true');
+    assert(st.configured === false, 'not configured until opt-in');
+    assert(st.loggedIn === false, 'not logged in until opt-in');
+    assert(fetchCalls === 0, 'zero network before opt-in');
+
+    client._testOnly.setEnabled(false);
+    vault._testOnly.setEnabled(false);
+    assert(client.isEnabled() === false, 'setEnabled(false) disables client');
     await assertRejects(() => client.login({ recoveryKey: 'x' }), 'login rejected when disabled');
     assert(fetchCalls === 0, 'zero network when disabled');
     assert(
@@ -836,11 +843,9 @@ async function main() {
     );
     assert(uploaded && uploaded.ok, 'runtime upload resolves vault DEK');
 
-    const downloaded = await client.handleRuntimeMessage(
-      { type: 'CSI_SYNC_CLIENT', op: 'downloadAndDecryptRecords', payload: {} },
-      sender
-    );
-    assert(downloaded && downloaded.ok && downloaded.records.length >= 1, 'runtime decrypt uses vault DEKs');
+    // Low-level download/decrypt stays in-process (not a popup runtime op).
+    const downloaded = await client.downloadAndDecryptRecords({});
+    assert(downloaded && downloaded.length >= 1, 'in-process decrypt uses vault DEKs');
 
     const bearer = await client._testOnly.loadBearer();
     bearer.expires_at = new Date(Date.now() - 1000).toISOString();
@@ -1431,9 +1436,16 @@ async function main() {
       'conflict keeps the edited local profile'
     );
 
-    const basesNow = chrome.storage.local._store.csi_sync_client_bases || {};
-    const baseProfile = (basesNow[reg.accountId] || {})[remoteRecreated.record_id];
+    const basesNow = await client._testOnly.loadBases();
+    const baseProfile = basesNow[remoteRecreated.record_id];
     assert(baseProfile, 'deletion conflict leaves the synced profile base');
+    const sealedRoot = chrome.storage.local._store.csi_sync_client_bases || {};
+    const sealed = sealedRoot[reg.accountId];
+    assert(sealed && sealed.enc === 1, 'merge bases are stored encrypted');
+    assert(
+      JSON.stringify(sealed).indexOf('edited-after-sync') === -1,
+      'encrypted bases do not contain plaintext profile fields'
+    );
     chrome.storage.local._store.csi_taste_profile = structuredClone(baseProfile);
     await client.syncNow();
     assert(

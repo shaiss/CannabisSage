@@ -334,29 +334,34 @@ async function main() {
   }
 
   // -----------------------------------------------------------------------
-  // Disabled by default
+  // Feature flag on; users still opt in via setup. Tests can force disable.
   // -----------------------------------------------------------------------
   {
     const chrome = makeChromeMock();
     const vault = loadVault(chrome);
     assert(vault.ENABLED === true, 'ENABLED constant true in release build');
-    assert(vault.isEnabled() === false, 'isEnabled false');
+    assert(vault.isEnabled() === true, 'isEnabled true when flag on');
     const st = await vault.status();
-    assert(st.enabled === false, 'status.enabled false');
-    assert(st.unlocked === false, 'status.unlocked false');
-    assert(st.lockedReason === 'disabled', 'lockedReason disabled');
+    assert(st.enabled === true, 'status.enabled true');
+    assert(st.unlocked === false, 'status.unlocked false before setup');
+    assert(st.lockedReason === 'never_configured', 'lockedReason never_configured');
 
     const resp = await vault.handleRuntimeMessage(
       { type: 'CSI_SYNC_VAULT', op: 'status' },
       { id: RUNTIME_ID }
     );
-    assert(resp && resp.ok === false && resp.error === 'disabled', 'handler disabled');
+    assert(resp && resp.ok === true && resp.status && resp.status.enabled === true, 'handler enabled');
+
+    vault._testOnly.setEnabled(false);
+    assert(vault.isEnabled() === false, 'setEnabled(false) disables');
+    const disabled = await vault.status();
+    assert(disabled.enabled === false, 'status.enabled false when forced off');
+    assert(disabled.lockedReason === 'disabled', 'lockedReason disabled when forced off');
 
     await assertRejects(async () => {
       await vault.prepareSetup();
     }, 'prepareSetup rejected while disabled');
 
-    // Popup mount must not alter DOM when disabled
     const fakeDoc = {
       body: { appendChild: function () { throw new Error('should not append'); } },
       getElementById: function () { return null; },

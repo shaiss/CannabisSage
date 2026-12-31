@@ -521,6 +521,16 @@ const routeFiles = [
     ok(src.includes('getCrudSubjectRateLimiter'), `${rel} uses CRUD account limiter`);
     ok(src.includes('getCrudGlobalRateLimiter'), `${rel} uses CRUD global limiter`);
     ok(!src.includes('getIpRateLimiter('), `${rel} does not reuse login IP limiter`);
+    if (rel.endsWith('account/route.ts')) {
+      ok(
+        src.includes('getAccountProbeIpRateLimiter'),
+        `${rel} uses account-probe IP limiter for sessionless confirm`
+      );
+      ok(
+        src.includes('dummyVerifyAuthProof'),
+        `${rel} dummy-verifies unknown subjects on sessionless confirm`
+      );
+    }
     // Gate must appear before requireActiveSession / store access in each handler.
     const handlers = ['GET', 'PUT', 'DELETE', 'POST']
       .map((m) => {

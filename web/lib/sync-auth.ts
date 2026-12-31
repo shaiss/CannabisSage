@@ -461,6 +461,19 @@ export function getCrudGlobalRateLimiter(): RateLimiter {
   );
 }
 
+/** Sessionless delete-confirmation probes share login budgets (not CRUD). */
+export function getAccountProbeIpRateLimiter(): RateLimiter {
+  return getIpRateLimiter();
+}
+
+export function getAccountProbeSubjectRateLimiter(): RateLimiter {
+  return getSubjectRateLimiter();
+}
+
+export function getAccountProbeGlobalRateLimiter(): RateLimiter {
+  return getGlobalRateLimiter();
+}
+
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 

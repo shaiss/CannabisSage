@@ -912,15 +912,10 @@
     opts = opts || {};
     const recoveryKey = opts.recoveryKey;
     if (!recoveryKey) throw SyncClientError('recovery_required');
+    // Delete-pending is not proof the server wiped the account. Clear a stale
+    // marker here; deleteSyncedData re-confirms before any local purge.
     const pendingBeforeRegister = await loadDeletePending();
-    if (pendingBeforeRegister && (await pendingDeleteApplies(pendingBeforeRegister))) {
-      await finishConfirmedLocalPurge(
-        'Local sync copy cleared. Server backups and point-in-time recovery history are not claimed erased.',
-        pendingBeforeRegister.account_id
-      );
-    } else if (pendingBeforeRegister) {
-      await clearDeletePending();
-    }
+    if (pendingBeforeRegister) await clearDeletePending();
     const existing = (await loadMeta()) || {};
     const authSubject =
       typeof opts.authSubject === 'string' && opts.authSubject.length === 32
@@ -1031,14 +1026,7 @@
     if (!bootstrapping) await requireVaultUnlocked();
     const startedGen = await vaultLockGeneration();
     const pendingBeforeLogin = await loadDeletePending();
-    if (pendingBeforeLogin && (await pendingDeleteApplies(pendingBeforeLogin))) {
-      await finishConfirmedLocalPurge(
-        'Local sync copy cleared. Server backups and point-in-time recovery history are not claimed erased.',
-        pendingBeforeLogin.account_id
-      );
-    } else if (pendingBeforeLogin) {
-      await clearDeletePending();
-    }
+    if (pendingBeforeLogin) await clearDeletePending();
     const meta = (await loadMeta()) || {};
     if (!opts.recoveryKey) throw SyncClientError('recovery_required');
     let authSubject =
@@ -1303,11 +1291,30 @@
     return !!(rollback && typeof rollback === 'object');
   }
 
+  async function clearStuckRotationJournal() {
+    if (vault.hasPendingRotation && (await vault.hasPendingRotation())) return false;
+    const rollback = await loadRotationRollback();
+    if (!rollback || typeof rollback !== 'object') return true;
+    const pendingSeal = await readAccountSeal(LOCAL_BASES_PENDING_KEY);
+    // Staged bases are gone and cannot be restored. Clear the journal so
+    // sign-out and delete are not trapped forever.
+    if (!pendingSeal) {
+      await clearRotationRollback();
+      return true;
+    }
+    return false;
+  }
+
   async function logout() {
     assertEnabled();
     // An unresolved rotation still needs the local journal and pending keys.
     // Clearing them on sign-out can leave server records unreadable.
-    if (await rotationUnresolved()) throw SyncClientError('rotation_pending');
+    if (await rotationUnresolved()) {
+      if (!(await clearStuckRotationJournal())) {
+        throw SyncClientError('rotation_pending');
+      }
+      if (await rotationUnresolved()) throw SyncClientError('rotation_pending');
+    }
     // Sign-out drops the session and the local sync copy (meta/bases/versions).
     // Working data (taste profile, compare, saved items) is left untouched.
     const pendingDelete = await loadDeletePending();
@@ -1791,11 +1798,13 @@
       passphrase: passphrase,
       rotationId: snapshot && snapshot.rotationId
     });
+    let basesRestored = true;
     if (basesSnapshot && typeof basesSnapshot === 'object') {
-      await restoreBasesAfterRotation();
+      basesRestored = await restoreBasesAfterRotation();
     }
     await resumeRotationCleanup(session);
-    await clearRotationRollback();
+    // Keep the journal until merge-base promotion succeeds so recovery can retry.
+    if (basesRestored) await clearRotationRollback();
   }
 
   /**
@@ -3100,14 +3109,41 @@
     const pendingDelete = await loadDeletePending();
     if (pendingDelete) {
       if (await pendingDeleteApplies(pendingDelete)) {
-        return finishConfirmedLocalPurge(
-          'Local sync copy cleared. Server backups and point-in-time recovery history are not claimed erased.',
-          pendingDelete.account_id
-        );
+        const pendingMeta = await loadMeta();
+        // finishConfirmedLocalPurge writes the marker before clearing meta. If
+        // a later step failed, meta may already be gone; finish the purge.
+        if (!pendingMeta || !pendingMeta.account_id) {
+          return finishConfirmedLocalPurge(
+            'Local sync copy cleared. Server backups and point-in-time recovery history are not claimed erased.',
+            pendingDelete.account_id
+          );
+        }
+        // A leftover marker alone is not proof the server wiped the account.
+        const pendingSubject =
+          pendingMeta.auth_subject || null;
+        const pendingProof = await deriveProofB64(opts.recoveryKey);
+        if (
+          await confirmDeletedAccount(
+            pendingSubject,
+            pendingProof,
+            pendingSubject,
+            pendingMeta.account_id
+          )
+        ) {
+          return finishConfirmedLocalPurge(
+            'Local sync copy cleared. Server account was already gone.',
+            pendingDelete.account_id
+          );
+        }
       }
       await clearDeletePending();
     }
-    if (await rotationUnresolved()) throw SyncClientError('rotation_pending');
+    if (await rotationUnresolved()) {
+      if (!(await clearStuckRotationJournal())) {
+        throw SyncClientError('rotation_pending');
+      }
+      if (await rotationUnresolved()) throw SyncClientError('rotation_pending');
+    }
 
     let session = null;
     try {
@@ -3201,12 +3237,9 @@
       }
       throw SyncClientError('unauthorized');
     }
-    // A transport or 5xx failure after the delete request may hide a successful
-    // server delete. Keep a local purge marker so retry can finish without an
-    // unauthenticated account-existence probe.
-    if (res && res.status >= 500) {
-      await saveDeletePending((meta && meta.account_id) || null);
-    }
+    // Do not treat 5xx or transport failures as a confirmed server delete. A
+    // marker here would purge the local sync copy while the account may still
+    // exist. Retry deleteSyncedData after a confirmed 200/404 instead.
     throw SyncClientError('delete_failed');
   }
 

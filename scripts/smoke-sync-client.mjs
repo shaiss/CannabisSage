@@ -2045,7 +2045,7 @@ async function main() {
     assert(await client._testOnly.loadMeta(), 'unavailable delete keeps local sync meta');
   }
 
-  // Delete after a sessionless login records the account id on the attempt marker.
+  // A 5xx before the server deletes must not purge local sync state.
   {
     const api = makeMockApi();
     const chrome = makeChromeMock();
@@ -2054,8 +2054,7 @@ async function main() {
       if (String(url).indexOf('/api/sync/account') !== -1 && init && init.method === 'DELETE') {
         deleteCalls += 1;
         if (deleteCalls === 1) {
-          // Simulate a lost success: the server deletes, but the client sees 500.
-          await api.fetchFn(url, init);
+          // Fail before the mock applies the delete.
           return {
             ok: false,
             status: 500,
@@ -2073,14 +2072,12 @@ async function main() {
     vault._testOnly.setEnabled(true);
     const setup = await unlockVault(vault);
     const recovery = await sc.generateRecoveryKey();
-    await client.enableAndRegister({
+    const reg = await client.enableAndRegister({
       recoveryKey: recovery.display,
       vaultRecoveryKey: setup.recoveryDisplay,
       passphrase: PASSPHRASE
     });
-    await client._testOnly.clearMeta();
-    await client._testOnly.clearBearer();
-    let lostDeleteFailed = false;
+    let firstFailed = false;
     try {
       await client.deleteSyncedData({
         recoveryKey: recovery.display,
@@ -2088,18 +2085,35 @@ async function main() {
         passphrase: PASSPHRASE
       });
     } catch (e) {
-      lostDeleteFailed = true;
+      firstFailed = true;
     }
     const attempt = chrome.storage.local._store.csi_sync_delete_attempt;
-    assert(lostDeleteFailed, 'lost delete response does not report success');
-    assert(attempt && attempt.account_id, 'sessionless delete records the account id');
+    assert(firstFailed, '5xx delete does not report success');
+    assert(attempt && attempt.account_id === reg.accountId, '5xx delete records the account id');
+    assert(await client._testOnly.loadMeta(), '5xx delete keeps local sync meta');
+    assert(
+      chrome.storage.local._store.csi_sync_delete_pending == null,
+      '5xx delete does not mark the account as confirmed deleted'
+    );
+    assert(
+      [...api.state.subjects.values()].some(function (row) {
+        return row.accountId === reg.accountId;
+      }),
+      '5xx delete leaves the server account'
+    );
     const retry = await client.deleteSyncedData({
       recoveryKey: recovery.display,
       vaultRecoveryKey: setup.recoveryDisplay,
       passphrase: PASSPHRASE
     });
-    assert(retry && retry.ok, 'retry finishes local cleanup after a lost delete response');
-    assert(!(await client._testOnly.loadMeta()), 'lost delete retry clears local sync meta');
+    assert(retry && retry.ok, 'retry deletes after a prior 5xx');
+    assert(!(await client._testOnly.loadMeta()), 'successful retry clears local sync meta');
+    assert(
+      ![...api.state.subjects.values()].some(function (row) {
+        return row.accountId === reg.accountId;
+      }),
+      'successful retry removes the server account'
+    );
   }
 
   // Keep local must drop the tombstone it just consumed.

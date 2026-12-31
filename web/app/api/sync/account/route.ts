@@ -2,6 +2,10 @@ import { NextRequest } from 'next/server';
 import {
   SyncAuthErrors,
   clientIp,
+  dummyVerifyAuthProof,
+  getAccountProbeGlobalRateLimiter,
+  getAccountProbeIpRateLimiter,
+  getAccountProbeSubjectRateLimiter,
   getAuthStore,
   getCrudGlobalRateLimiter,
   getCrudIpRateLimiter,
@@ -43,15 +47,35 @@ export async function DELETE(req: NextRequest) {
       // A lost delete response can leave the client with a dead session.
       // Confirm deletion only with the recovery-derived subject and proof so
       // a bare account UUID is not an unauthenticated existence oracle.
-      // A missing subject must not become 404: rotation can replace the subject
-      // while the account remains.
+      // Bound this proof check like login: IP + global + subject limiters, and
+      // dummy-verify unknown subjects so timing matches a real check.
+      if (!(await allowRate(getAccountProbeIpRateLimiter(), `account-probe:ip:${ip}`))) {
+        return noStoreJson(SyncAuthErrors.tooMany, 429);
+      }
+      if (!(await allowRate(getAccountProbeGlobalRateLimiter(), 'account-probe:global'))) {
+        return noStoreJson(SyncAuthErrors.tooMany, 429);
+      }
       const probe = await readJsonBody(req);
       if (!probe.ok) return auth.response;
       const authSubject = probe.value.auth_subject;
       const authProof = parseAuthProof(probe.value.auth_proof);
       if (!isValidAuthSubject(authSubject) || !authProof) return auth.response;
+      if (
+        !(await allowRate(
+          getAccountProbeSubjectRateLimiter(),
+          `account-probe:subject:${authSubject}`
+        ))
+      ) {
+        return noStoreJson(SyncAuthErrors.tooMany, 429);
+      }
       const verifier = await getAuthStore().lookupSubject(authSubject);
-      if (!verifier) return noStoreJson(SyncAuthErrors.unauthorized, 401);
+      if (!verifier) {
+        await dummyVerifyAuthProof();
+        // Unknown subject: do not report 404. Verifiers cascade with the
+        // account, so "gone" and "never existed" / "rotated away" look the
+        // same without becoming an account_id oracle.
+        return noStoreJson(SyncAuthErrors.unauthorized, 401);
+      }
       const proofOk = await verifyAuthProof(
         authProof,
         verifier.verifierSalt,

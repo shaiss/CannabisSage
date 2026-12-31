@@ -2817,6 +2817,51 @@ async function main() {
     assert(await client._testOnly.loadMeta(), 'login recreates meta after settling the purge');
   }
 
+  // A successful Sync now must clear a leftover conflict snapshot.
+  {
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const setup = await unlockVault(vault);
+    const recovery = await sc.generateRecoveryKey();
+    const reg = await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: setup.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'synced',
+      updatedAt: 1,
+      rev: 1
+    };
+    await client.syncNow();
+    chrome.storage.local._store.csi_sync_conflict = {
+      account_id: reg.accountId,
+      versions: {
+        taste_profile: { record_id: 'stale', record_version: 1, nonce: null }
+      }
+    };
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'synced',
+      updatedAt: 1,
+      rev: 1
+    };
+    await client.syncNow();
+    assert(
+      chrome.storage.local._store.csi_sync_conflict == null,
+      'successful Sync now clears a leftover conflict snapshot'
+    );
+    const st = await client.status();
+    assert(
+      !st.conflictStoreTypes || st.conflictStoreTypes.length === 0,
+      'status does not expose a cleared conflict snapshot'
+    );
+  }
+
   // Staged merge bases must not overwrite newer live bases under the current key.
   {
     const api = makeMockApi();

@@ -102,6 +102,30 @@ function makeMemoryAuthStore() {
     async forgetDeletedSubject(authSubject) {
       deletedSubjects.delete(authSubject);
     },
+    async deleteAccountRememberingSubject({ authSubject, accountId, verifierHash }) {
+      const row = verifiers.get(authSubject);
+      if (
+        !row ||
+        row.accountId !== accountId ||
+        !row.verifierHash.equals(Buffer.from(verifierHash))
+      ) {
+        return false;
+      }
+      deletedSubjects.set(authSubject, {
+        accountId: row.accountId,
+        authSubject,
+        verifierSalt: Buffer.from(row.verifierSalt),
+        verifierHash: Buffer.from(row.verifierHash)
+      });
+      verifiers.delete(authSubject);
+      for (const [sessionId, session] of sessions.entries()) {
+        if (session.accountId === accountId) {
+          sessions.delete(sessionId);
+          byTokenHash.delete(Buffer.from(session.tokenHash).toString('hex'));
+        }
+      }
+      return true;
+    },
     async registerAccount({ authSubject, verifierSalt, verifierHash }) {
       const accountId = crypto.randomUUID();
       verifiers.set(authSubject, {

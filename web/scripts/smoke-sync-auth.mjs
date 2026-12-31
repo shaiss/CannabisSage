@@ -177,6 +177,24 @@ function makeMemoryStore() {
     async forgetDeletedSubject(authSubject) {
       deletedSubjects.delete(authSubject);
     },
+    async deleteAccountRememberingSubject({ authSubject, accountId, verifierHash }) {
+      const row = verifiers.get(authSubject);
+      if (
+        !row ||
+        row.accountId !== accountId ||
+        !row.verifierHash.equals(Buffer.from(verifierHash))
+      ) {
+        return false;
+      }
+      deletedSubjects.set(authSubject, {
+        accountId: row.accountId,
+        authSubject,
+        verifierSalt: Buffer.from(row.verifierSalt),
+        verifierHash: Buffer.from(row.verifierHash)
+      });
+      verifiers.delete(authSubject);
+      return true;
+    },
     async registerAccount({ authSubject, verifierSalt, verifierHash }) {
       if (verifiers.has(authSubject)) {
         const err = new Error('duplicate key value violates unique constraint');

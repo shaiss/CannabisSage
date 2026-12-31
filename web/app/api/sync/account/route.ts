@@ -145,24 +145,18 @@ export async function DELETE(req: NextRequest) {
       return noStoreJson(SyncAuthErrors.unauthorized, 401);
     }
 
-    await authStore.rememberDeletedSubject({
+    const deleted = await authStore.deleteAccountRememberingSubject({
       authSubject,
       accountId: auth.session.accountId,
-      verifierSalt: verifier.verifierSalt,
       verifierHash: verifier.verifierHash
     });
-    const store = getSyncDataStore();
-    let deleted = false;
-    try {
-      deleted = await store.hardDeleteAccount(auth.session.accountId);
-    } catch (hardDeleteErr) {
-      await authStore.forgetDeletedSubject(authSubject);
-      throw hardDeleteErr;
-    }
     if (!deleted) {
-      await authStore.forgetDeletedSubject(authSubject);
       return noStoreJson(SyncAuthErrors.notFound, 404);
     }
+    // Postgres cascades ciphertext with the account. Memory smoke stores keep
+    // data separate, so always attempt the data wipe after a successful auth
+    // deletion (idempotent when the account is already gone).
+    await getSyncDataStore().hardDeleteAccount(auth.session.accountId);
     return noStoreJson({ ok: true });
   } catch {
     return noStoreJson(SyncAuthErrors.server, 500);

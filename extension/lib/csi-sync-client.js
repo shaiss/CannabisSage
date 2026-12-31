@@ -2949,6 +2949,7 @@
     done.reconcile_pending = false;
     done.last_successful_sync_at = Date.now();
     await saveMeta(done);
+    await clearConflictSnapshot();
     return { ok: true, records: remote.length };
   }
 

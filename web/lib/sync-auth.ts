@@ -76,6 +76,16 @@ export type AuthStore = {
   }): Promise<void>;
   lookupDeletedSubject(authSubject: string): Promise<DeletedVerifierRow | null>;
   forgetDeletedSubject(authSubject: string): Promise<void>;
+  /**
+   * Atomically remember the subject for post-delete confirmation and hard-delete
+   * the account. Returns false when the subject is no longer current or the
+   * account is already gone.
+   */
+  deleteAccountRememberingSubject(input: {
+    authSubject: string;
+    accountId: string;
+    verifierHash: Buffer;
+  }): Promise<boolean>;
   registerAccount(input: {
     authSubject: string;
     verifierSalt: Buffer;
@@ -588,6 +598,17 @@ function createDbAuthStore(): AuthStore {
 
     async forgetDeletedSubject(authSubject: string): Promise<void> {
       await db.sql`SELECT sync_auth_forget_deleted_subject(${authSubject})`;
+    },
+
+    async deleteAccountRememberingSubject(input): Promise<boolean> {
+      const rows = (await db.sql`
+        SELECT sync_auth_delete_account_remembering(
+          ${input.authSubject},
+          ${input.accountId}::uuid,
+          ${input.verifierHash}
+        ) AS deleted
+      `) as Array<{ deleted: boolean | null }>;
+      return rows[0]?.deleted === true;
     },
 
     async registerAccount(input): Promise<{ accountId: string }> {

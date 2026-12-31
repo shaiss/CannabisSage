@@ -1545,6 +1545,50 @@
       if (opts.restoreDeleted === true) encrypted.restore_deleted = true;
       const res = await putRecordOnce(session, encrypted);
       if (res.ok) {
+        const returned = res.body && res.body.record;
+        // Idempotent restore can return an already-committed peer row at the
+        // same version. Adopt that ciphertext instead of keeping our payload.
+        if (
+          opts.restoreDeleted === true &&
+          returned &&
+          returned.record_version === recordVersion
+        ) {
+          const wantNonce =
+            typeof encrypted.nonce === 'string'
+              ? encrypted.nonce
+              : bytesToBase64Url(encrypted.nonce);
+          const gotNonce =
+            typeof returned.nonce === 'string'
+              ? returned.nonce
+              : bytesToBase64Url(returned.nonce);
+          if (wantNonce !== gotNonce) {
+            const decrypted = await sc.decryptRecord(normalizeRecordRow(returned), dek, {
+              slotToRecordType: slotToRecordType
+            });
+            const remotePayload = assertSyncedPayload(
+              opts.recordType || decrypted.record_type,
+              decrypted.payload
+            );
+            const saved = await loadVersions();
+            saved[opts.recordId] = returned.record_version;
+            await saveVersions(saved);
+            const nonces = await loadNonces();
+            nonces[opts.recordId] = gotNonce;
+            await saveNonces(nonces);
+            if (opts.persistBase !== false) {
+              const bases = await loadBases();
+              bases[opts.recordId] = remotePayload;
+              await saveBases(bases);
+            }
+            return {
+              ok: true,
+              record: returned,
+              recordVersion: returned.record_version,
+              merged: true,
+              payload: remotePayload
+            };
+          }
+        }
         const saved = await loadVersions();
         saved[opts.recordId] = recordVersion;
         await saveVersions(saved);
@@ -1558,7 +1602,7 @@
         }
         return {
           ok: true,
-          record: res.body && res.body.record,
+          record: returned,
           recordVersion: recordVersion,
           merged: merged,
           payload: payload
@@ -1964,32 +2008,30 @@
     await saveTombstones(tombstones);
     // Survive the sync that clears the local tombstone so a later recreate can
     // call restore_deleted without treating any missing base as intent.
-    const pending = (await stateStore.loadForgetPending()) || {
-      account_id: meta.account_id || null,
-      record_ids: []
-    };
-    const ids = Array.isArray(pending.record_ids) ? pending.record_ids.slice() : [];
-    if (ids.indexOf(recordId) === -1) ids.push(recordId);
-    await stateStore.saveForgetPending(meta.account_id || null, ids);
+    await stateStore.addForgetPendingRecord(meta.account_id || null, recordId);
     return { ok: true };
   }
 
-  function forgetPendingHas(forgetPending, recordId) {
-    return !!(
-      forgetPending &&
-      Array.isArray(forgetPending.record_ids) &&
-      forgetPending.record_ids.indexOf(recordId) !== -1
-    );
+  function forgetPendingHas(forgetPending, recordId, accountId) {
+    if (
+      !forgetPending ||
+      !Array.isArray(forgetPending.record_ids) ||
+      forgetPending.record_ids.indexOf(recordId) === -1
+    ) {
+      return false;
+    }
+    if (
+      accountId &&
+      forgetPending.account_id &&
+      forgetPending.account_id !== accountId
+    ) {
+      return false;
+    }
+    return true;
   }
 
   async function clearForgetPendingRecord(recordId) {
-    const pending = await stateStore.loadForgetPending();
-    if (!forgetPendingHas(pending, recordId)) return;
-    const next = pending.record_ids.filter(function (id) {
-      return id !== recordId;
-    });
-    if (!next.length) await stateStore.clearForgetPending();
-    else await stateStore.saveForgetPending(pending.account_id || null, next);
+    await stateStore.removeForgetPendingRecord(recordId);
   }
 
   function randomRecordId() {
@@ -2041,6 +2083,15 @@
     }
     const nonces = await loadNonces();
     let forgetPending = await stateStore.loadForgetPending();
+    if (
+      forgetPending &&
+      forgetPending.account_id &&
+      accountId &&
+      forgetPending.account_id !== accountId
+    ) {
+      await stateStore.clearForgetPending();
+      forgetPending = null;
+    }
     const session = await requireBearer();
     async function persistStoreProgress() {
       const latest = await loadMeta();
@@ -2076,6 +2127,14 @@
         }
         forgetPending = await stateStore.loadForgetPending();
       }
+    }
+    async function adoptUploadedLocalStore(storeKey, expectedLocal, uploaded) {
+      const uploadedPayload =
+        uploaded.payload !== undefined ? uploaded.payload : expectedLocal;
+      // Always commit so a restore race that adopted a peer payload replaces the
+      // losing local value before the merge base advances.
+      await commitLocalStore(storeKey, expectedLocal, uploadedPayload);
+      return uploadedPayload;
     }
     const stores = await syncStores();
     for (let i = 0; i < stores.length; i++) {
@@ -2123,7 +2182,8 @@
           // Intentional recreate only after forgetRecordType (local tombstone
           // and/or forgetPending). A missing base alone is not intent.
           const recreateIntent =
-            tombstones[recordId] != null || forgetPendingHas(forgetPending, recordId);
+            tombstones[recordId] != null ||
+            forgetPendingHas(forgetPending, recordId, accountId);
           if (recreateIntent && serverTomb) {
             const uploaded = await uploadRecordWithConflictMerge({
               recordId: recordId,
@@ -2135,8 +2195,13 @@
               restoreDeleted: true
             });
             await assertStillUnlocked(startedGen);
+            const uploadedPayload = await adoptUploadedLocalStore(
+              store.key,
+              localValue,
+              uploaded
+            );
             versions[recordId] = uploaded.recordVersion;
-            bases[recordId] = uploaded.payload !== undefined ? uploaded.payload : localValue;
+            bases[recordId] = uploadedPayload;
             delete tombstones[recordId];
             nonces[recordId] = recordNonce(uploaded.record) || nonces[recordId];
             await clearForgetPendingRecord(recordId);
@@ -2161,8 +2226,13 @@
             restoreDeleted: true
           });
           await assertStillUnlocked(startedGen);
+          const uploadedPayload = await adoptUploadedLocalStore(
+            store.key,
+            localValue,
+            uploaded
+          );
           versions[recordId] = uploaded.recordVersion;
-          bases[recordId] = uploaded.payload !== undefined ? uploaded.payload : localValue;
+          bases[recordId] = uploadedPayload;
           delete tombstones[recordId];
           nonces[recordId] = recordNonce(uploaded.record) || nonces[recordId];
           await clearForgetPendingRecord(recordId);
@@ -2388,6 +2458,14 @@
     const attempt = await stateStore.loadDeleteAttempt();
     if (!attempt || !attempt.account_id || !attempt.auth_subject) return null;
     if (!opts || !opts.recoveryKey) throw SyncClientError('recovery_required');
+    const meta = await loadMeta();
+    const currentAccountId = meta && meta.account_id ? meta.account_id : null;
+    // A stale attempt for a previous account must not purge a newly registered
+    // account that shares the same recovery key.
+    if (currentAccountId && currentAccountId !== attempt.account_id) {
+      await stateStore.clearDeleteAttempt();
+      return null;
+    }
     const authProof = await deriveProofB64(opts.recoveryKey);
     let authSubject = attempt.auth_subject;
     let res = await apiRequest('DELETE', '/api/sync/account', {

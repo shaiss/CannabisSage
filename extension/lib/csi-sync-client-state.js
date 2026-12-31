@@ -451,6 +451,48 @@
     });
   }
 
+  /**
+   * Atomically add a record id to recreate intent so popup + syncNow cannot
+   * clobber each other with a stale load/save pair.
+   */
+  async function addForgetPendingRecord(accountId, recordId) {
+    if (!recordId) return;
+    await updateState(function (state) {
+      const row =
+        state.forgetPending &&
+        typeof state.forgetPending === 'object' &&
+        (!accountId ||
+          !state.forgetPending.account_id ||
+          state.forgetPending.account_id === accountId)
+          ? state.forgetPending
+          : { account_id: accountId || null, record_ids: [] };
+      const ids = Array.isArray(row.record_ids) ? row.record_ids.slice() : [];
+      if (ids.indexOf(recordId) === -1) ids.push(recordId);
+      state.forgetPending = {
+        account_id: accountId || row.account_id || null,
+        record_ids: ids
+      };
+    });
+  }
+
+  /**
+   * Atomically drop one recreate-intent id (or clear the whole marker).
+   */
+  async function removeForgetPendingRecord(recordId) {
+    if (!recordId) return;
+    await updateState(function (state) {
+      const row = state.forgetPending;
+      if (!row || typeof row !== 'object' || !Array.isArray(row.record_ids)) return;
+      if (row.record_ids.indexOf(recordId) === -1) return;
+      const next = row.record_ids.filter(function (id) {
+        return id !== recordId;
+      });
+      state.forgetPending = next.length
+        ? { account_id: row.account_id || null, record_ids: next }
+        : null;
+    });
+  }
+
   async function clearForgetPending() {
     await updateState(function (state) {
       state.forgetPending = null;
@@ -667,6 +709,8 @@
     clearDeleteAttempt: clearDeleteAttempt,
     loadForgetPending: loadForgetPending,
     saveForgetPending: saveForgetPending,
+    addForgetPendingRecord: addForgetPendingRecord,
+    removeForgetPendingRecord: removeForgetPendingRecord,
     clearForgetPending: clearForgetPending,
     loadConflict: loadConflict,
     saveConflict: saveConflict,

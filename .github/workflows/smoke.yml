@@ -117,7 +117,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb
-          Xvfb :99 -screen 0 1280x800x24 &
+          # Redirect stdio so the background server does not keep this step open.
+          Xvfb :99 -screen 0 1280x800x24 >/tmp/xvfb.log 2>&1 &
           sleep 1
 
       - name: Run Chrome sync e2e

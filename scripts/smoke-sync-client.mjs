@@ -355,7 +355,12 @@ function makeMockApi() {
           return json(409, { error: 'conflict' });
         }
         if (existing && existing.record_version === body.record_version) {
-          return json(200, { record: existing });
+          // Idempotent retry of the winning upload.
+          if (existing.nonce === body.nonce) {
+            return json(200, { record: existing });
+          }
+          // Another device already restored a different payload at this version.
+          return json(409, { error: 'conflict' });
         }
         if (existing) return json(409, { error: 'conflict' });
         const row = Object.assign({ account_id: accountId }, body);
@@ -1990,6 +1995,188 @@ async function main() {
         c.body.includes('restore_deleted')
     );
     assert(resurrectPuts.length === 0, 'signed-out stale device does not restore_deleted');
+  }
+
+  {
+    // Restore race: during restore_deleted the peer already won. The loser must
+    // adopt that payload into the local store, not only the merge base.
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const prepared = await vault.prepareSetup();
+    await vault.completeSetup({
+      passphrase: PASSPHRASE,
+      recoveryKeySavedConfirmed: true,
+      recoveryConfirm: prepared.recoveryDisplay
+    });
+    const recovery = await sc.generateRecoveryKey();
+    const reg = await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: prepared.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'base',
+      updatedAt: 1,
+      rev: 1
+    };
+    await client.syncNow();
+    const recordId = (await client.downloadRecords())[0].record_id;
+    delete chrome.storage.local._store.csi_taste_profile;
+    await client.forgetRecordType('taste_profile');
+    await client.syncNow();
+    assert(api.state.tombstones.get(reg.accountId)?.has(recordId), 'restore-race tombstone exists');
+
+    // Peer wins the restore first.
+    const chromePeer = makeChromeMock();
+    const peerState = structuredClone(chrome.storage.local._store.csi_sync_client_state);
+    const peer = loadClient(chromePeer, api.fetchFn);
+    peer.client._testOnly.setEnabled(true);
+    peer.vault._testOnly.setEnabled(true);
+    await peer.client.login({
+      authSubject: reg.authSubject,
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: prepared.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    chromePeer.storage.local._store.csi_sync_client_state = peerState;
+    chromePeer.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'winner',
+      updatedAt: 2,
+      rev: 2
+    };
+    await peer.client.syncNow();
+    assert(
+      chromePeer.storage.local._store.csi_taste_profile.note === 'winner',
+      'peer restore wins first'
+    );
+
+    // Loser still sees the pre-restore download (tombstone, no live row), then
+    // its restore_deleted PUT races and must adopt the peer ciphertext.
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'loser',
+      updatedAt: 2,
+      rev: 2
+    };
+    const realFetch = api.fetchFn;
+    let hideLiveRecord = true;
+    client._testOnly.setFetch(async (url, init) => {
+      const u = new URL(url);
+      const method = init.method || 'GET';
+      if (
+        hideLiveRecord &&
+        method === 'GET' &&
+        u.pathname === '/api/sync/records' &&
+        !u.searchParams.get('cursor')
+      ) {
+        hideLiveRecord = false;
+        const tombs = [...(api.state.tombstones.get(reg.accountId)?.values() || [])];
+        // After peer restore the tombstone map is empty; synthesize the view
+        // the loser had when it started syncing.
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return JSON.stringify({
+              records: [],
+              next_cursor: null,
+              tombstones: tombs.length
+                ? tombs
+                : [{ record_id: recordId, record_version: 1 }],
+              tombstone_next_cursor: null
+            });
+          }
+        };
+      }
+      return realFetch(url, init);
+    });
+    await client.syncNow();
+    assert(
+      chrome.storage.local._store.csi_taste_profile.note === 'winner',
+      'losing restore adopts the winning payload locally'
+    );
+    const bases =
+      chrome.storage.local._store.csi_sync_client_state.byAccount[reg.accountId].bases;
+    assert(bases[recordId].note === 'winner', 'losing restore advances base to winner');
+  }
+
+  {
+    // Stale deleteAttempt for account A must not short-circuit a live account B
+    // wipe: probe success for A used to purge B locally while leaving B on the
+    // server. After the fix, B's authenticated delete still runs.
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const prepared = await vault.prepareSetup();
+    await vault.completeSetup({
+      passphrase: PASSPHRASE,
+      recoveryKeySavedConfirmed: true,
+      recoveryConfirm: prepared.recoveryDisplay
+    });
+    const recovery = await sc.generateRecoveryKey();
+    const reg = await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: prepared.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    const staleAccountId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const subject = (await client._testOnly.loadMeta()).auth_subject;
+    const proof = await client._testOnly.deriveProofB64(recovery.display);
+    api.state.deletedSubjects.set(subject, {
+      accountId: staleAccountId,
+      proof: proof
+    });
+    await client._testOnly.saveDeleteAttempt(staleAccountId, subject);
+    const wiped = await client.deleteSyncedData({ recoveryKey: recovery.display });
+    assert(wiped.ok, 'delete finishes for the live account');
+    assert(
+      !api.state.subjects.has(subject),
+      'stale deleteAttempt does not skip deleting the live server account'
+    );
+    assert((await client._testOnly.loadMeta()) == null, 'live account local meta cleared');
+    assert(
+      (await client._testOnly.loadDeleteAttempt()) == null,
+      'deleteAttempt cleared after the live account wipe'
+    );
+    assert(reg.accountId !== staleAccountId, 'fixture uses a distinct stale account id');
+  }
+
+  {
+    // Concurrent forgetPending writers must not drop each other's record ids.
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { state: store } = loadClient(chrome, api.fetchFn);
+    const accountId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    await Promise.all([
+      store.addForgetPendingRecord(accountId, '11111111-1111-4111-8111-111111111111'),
+      store.addForgetPendingRecord(accountId, '22222222-2222-4222-8222-222222222222')
+    ]);
+    const pending = await store.loadForgetPending();
+    assert(
+      pending &&
+        pending.record_ids.indexOf('11111111-1111-4111-8111-111111111111') !== -1 &&
+        pending.record_ids.indexOf('22222222-2222-4222-8222-222222222222') !== -1,
+      'concurrent forgetPending adds keep both record ids'
+    );
+    await Promise.all([
+      store.removeForgetPendingRecord('11111111-1111-4111-8111-111111111111'),
+      store.addForgetPendingRecord(accountId, '33333333-3333-4333-8333-333333333333')
+    ]);
+    const after = await store.loadForgetPending();
+    assert(
+      after &&
+        after.record_ids.indexOf('11111111-1111-4111-8111-111111111111') === -1 &&
+        after.record_ids.indexOf('22222222-2222-4222-8222-222222222222') !== -1 &&
+        after.record_ids.indexOf('33333333-3333-4333-8333-333333333333') !== -1,
+      'concurrent forgetPending remove+add keeps the live ids'
+    );
   }
 
   console.log(`smoke-sync-client: OK (${checks} checks)`);

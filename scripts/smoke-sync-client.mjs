@@ -3378,6 +3378,375 @@ async function main() {
     );
   }
 
+  // Readable live bases must not be blocked by an unreadable leftover staged seal.
+  {
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const setup = await unlockVault(vault);
+    const recovery = await sc.generateRecoveryKey();
+    const reg = await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: setup.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'unreadable-pending',
+      updatedAt: 1,
+      rev: 1
+    };
+    await client.syncNow();
+    const liveBases = await client._testOnly.loadBases();
+    await client._testOnly.savePendingBases(liveBases);
+    const pendingSeal = chrome.storage.local._store.csi_sync_client_bases_pending[reg.accountId];
+    pendingSeal.dek_key_version = (pendingSeal.dek_key_version || 1) + 3;
+    delete chrome.storage.local._store.csi_sync_client_rotation_rollback;
+    const synced = await client.syncNow();
+    assert(synced && synced.ok === true, 'Sync now proceeds when a leftover staged seal cannot be opened');
+    const loggedOut = await client.logout();
+    assert(loggedOut && loggedOut.ok === true, 'sign-out proceeds when a leftover staged seal cannot be opened');
+  }
+
+  // A live seal with the current key version still needs a staged restore if it cannot decrypt.
+  {
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const setup = await unlockVault(vault);
+    const recovery = await sc.generateRecoveryKey();
+    const reg = await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: setup.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'corrupt-live',
+      updatedAt: 1,
+      rev: 1
+    };
+    await client.syncNow();
+    const liveBases = await client._testOnly.loadBases();
+    const ids = Object.keys(liveBases);
+    assert(ids.length >= 1, 'corrupt live fixture stored a merge base');
+    await client._testOnly.savePendingBases(liveBases);
+    const liveSeal = chrome.storage.local._store.csi_sync_client_bases[reg.accountId];
+    liveSeal.ciphertext = 'AAAA';
+    delete chrome.storage.local._store.csi_sync_client_rotation_rollback;
+    await client._testOnly.recoverCommittedRotation();
+    const restored = await client._testOnly.loadBases();
+    assert(
+      Object.prototype.hasOwnProperty.call(restored, ids[0]),
+      'recovery restores staged bases when the live seal cannot be decrypted'
+    );
+    const synced = await client.syncNow();
+    assert(synced && synced.ok === true, 'Sync now proceeds after restoring staged bases over an unreadable live seal');
+  }
+
+  // Sign-out waits for a login that was queued behind Sync now.
+  {
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    let release;
+    let holdRecords = false;
+    let entered;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    const recordsHeld = new Promise((resolve) => {
+      entered = resolve;
+    });
+    const { client, vault, crypto: sc } = loadClient(chrome, async (url, init) => {
+      if (holdRecords && String(url).includes('/api/sync/records')) {
+        entered();
+        await gate;
+      }
+      return api.fetchFn(url, init);
+    });
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const setup = await unlockVault(vault);
+    const recovery = await sc.generateRecoveryKey();
+    const reg = await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: setup.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'logout-queue',
+      updatedAt: 1,
+      rev: 1
+    };
+    await client.syncNow();
+    holdRecords = true;
+    const syncing = client.syncNow();
+    await recordsHeld;
+    const loggingIn = client.login({
+      authSubject: reg.authSubject,
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: setup.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    const loggingOut = client.logout();
+    release();
+    await syncing;
+    await loggingIn;
+    await loggingOut;
+    assert((await client._testOnly.loadBearer()) == null, 'sign-out after a queued login leaves no session');
+    assert(!(await client._testOnly.loadMeta()), 'sign-out after a queued login clears the local sync copy');
+  }
+
+  // A queued conflict choice must not apply after Sync now replaces the snapshot.
+  {
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    let release;
+    let holdRecords = false;
+    let entered;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    const recordsHeld = new Promise((resolve) => {
+      entered = resolve;
+    });
+    const { client, vault, crypto: sc } = loadClient(chrome, async (url, init) => {
+      if (holdRecords && String(url).includes('/api/sync/records') && (init.method || 'GET') === 'GET') {
+        entered();
+        await gate;
+      }
+      return api.fetchFn(url, init);
+    });
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const setup = await unlockVault(vault);
+    const recovery = await sc.generateRecoveryKey();
+    await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: setup.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'base-profile',
+      updatedAt: 1,
+      rev: 1
+    };
+    chrome.storage.local._store.csi_compare = ['base-item'];
+    await client.syncNow();
+    const bearer = await client._testOnly.loadBearer();
+    const rows = await client.downloadAndDecryptRecords();
+    const profileRow = rows.find((row) => row.record_type === 'taste_profile');
+    const compareRow = rows.find((row) => row.record_type === 'compare');
+    assert(profileRow && compareRow, 'queued choice fixture has both remote stores');
+    async function putRemote(row, recordType, payload) {
+      const keys = await vault.getUnlockedSyncKeys();
+      const encrypted = await sc.encryptRecord({
+        dek: keys.deks[row.dek_slot],
+        accountId: (await client._testOnly.loadMeta()).account_id,
+        recordId: row.record_id,
+        dekSlot: row.dek_slot,
+        keyVersion: keys.dekKeyVersion,
+        recordVersion: row.record_version + 1,
+        recordType: recordType,
+        schemaVersion: 1,
+        payload: payload
+      });
+      return api.fetchFn('https://cannabissage.app/api/sync/records', {
+        method: 'PUT',
+        headers: {
+          Authorization: 'Bearer ' + bearer.token,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          record_id: encrypted.record_id,
+          dek_slot: encrypted.dek_slot,
+          key_version: encrypted.key_version,
+          format_version: encrypted.format_version,
+          record_version: encrypted.record_version,
+          expected_record_version: row.record_version,
+          nonce: b64url(encrypted.nonce),
+          ciphertext: b64url(encrypted.ciphertext)
+        })
+      });
+    }
+    const remoteProfile = await putRemote(profileRow, 'taste_profile', {
+      goals: ['calm'],
+      note: 'remote-profile',
+      updatedAt: 2,
+      rev: 2
+    });
+    assert(remoteProfile.ok, 'queued choice fixture stores the remote profile edit');
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['fresh'],
+      note: 'local-profile',
+      updatedAt: 2,
+      rev: 2
+    };
+    await assertRejects(() => client.syncNow(), 'profile edit conflicts before the queued choice');
+    const shown = await client.status();
+    assert(shown.conflictVersions && shown.conflictVersions.taste_profile, 'status names the profile conflict the user saw');
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'remote-profile',
+      updatedAt: 2,
+      rev: 2
+    };
+    const remoteCompare = await putRemote(compareRow, 'compare', ['remote-item']);
+    assert(remoteCompare.ok, 'queued choice fixture stores the later remote compare edit');
+    chrome.storage.local._store.csi_compare = ['local-item'];
+    holdRecords = true;
+    const syncing = client.syncNow();
+    await recordsHeld;
+    const resolving = client.resolveSyncConflict({
+      choice: 'remote',
+      conflictVersions: shown.conflictVersions
+    });
+    release();
+    await assertRejects(() => syncing, 'Sync now replaces the profile conflict with a compare conflict');
+    await assertRejects(() => resolving, 'queued keep remote does not apply to the replacement conflict');
+    assert(
+      chrome.storage.local._store.csi_compare[0] === 'local-item',
+      'queued keep remote leaves the local compare list the user did not choose'
+    );
+  }
+
+  // Rotation must keep staged ancestors when the live map is readable but partial.
+  {
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const setup = await unlockVault(vault);
+    const recovery = await sc.generateRecoveryKey();
+    await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: setup.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'rotate-partial',
+      updatedAt: 1,
+      rev: 1
+    };
+    chrome.storage.local._store.csi_compare = ['sku-a'];
+    await client.syncNow();
+    const fullBases = await client._testOnly.loadBases();
+    const ids = Object.keys(fullBases);
+    assert(ids.length >= 2, 'rotation fixture stored bases for more than one store');
+    await client._testOnly.savePendingBases(fullBases);
+    const partial = {};
+    partial[ids[0]] = fullBases[ids[0]];
+    await client._testOnly.saveBases(partial);
+    delete chrome.storage.local._store.csi_sync_client_rotation_rollback;
+    const nextRecovery = await sc.generateRecoveryKey();
+    const rotated = await client.rotateAuthProof({
+      currentRecoveryKey: recovery.display,
+      vaultRecoveryKey: setup.recoveryDisplay,
+      newRecoveryKey: nextRecovery.display,
+      passphrase: PASSPHRASE
+    });
+    assert(rotated && rotated.ok, 'rotation succeeds while a complete staged map is still pending');
+    const after = await client._testOnly.loadBases();
+    assert(
+      ids.every((id) => Object.prototype.hasOwnProperty.call(after, id)),
+      'rotation keeps staged ancestors that the partial live map did not cover'
+    );
+  }
+
+  // Login that adopts a newer remote generation reseals a leftover staged map.
+  {
+    const api = makeMockApi();
+    const chromeA = makeChromeMock();
+    const deviceA = loadClient(chromeA, api.fetchFn);
+    deviceA.client._testOnly.setEnabled(true);
+    deviceA.vault._testOnly.setEnabled(true);
+    const setupA = await unlockVault(deviceA.vault);
+    const recovery = await deviceA.crypto.generateRecoveryKey();
+    const reg = await deviceA.client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: setupA.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    chromeA.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'device-a-pending',
+      updatedAt: 1,
+      rev: 1
+    };
+    chromeA.storage.local._store.csi_compare = ['sku-a'];
+    await deviceA.client.syncNow();
+
+    const chromeB = makeChromeMock();
+    chromeB.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'device-a-pending',
+      updatedAt: 1,
+      rev: 1
+    };
+    chromeB.storage.local._store.csi_compare = ['sku-a'];
+    const deviceB = loadClient(chromeB, api.fetchFn);
+    deviceB.client._testOnly.setEnabled(true);
+    deviceB.vault._testOnly.setEnabled(true);
+    await deviceB.client.login({
+      authSubject: reg.authSubject,
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: setupA.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    await deviceB.client.syncNow();
+    const fullB = await deviceB.client._testOnly.loadBases();
+    const idsB = Object.keys(fullB);
+    assert(idsB.length >= 2, 'device B stored bases for more than one store');
+    await deviceB.client._testOnly.savePendingBases(fullB);
+    const partialB = {};
+    partialB[idsB[0]] = fullB[idsB[0]];
+    await deviceB.client._testOnly.saveBases(partialB);
+    delete chromeB.storage.local._store.csi_sync_client_rotation_rollback;
+    await deviceB.client._testOnly.clearBearer();
+    deviceB.vault.lock && (await deviceB.vault.lock());
+    await deviceB.vault.unlockWithPassphrase(PASSPHRASE);
+
+    const newRecovery = await deviceA.crypto.generateRecoveryKey();
+    const rotated = await deviceA.client.rotateAuthProof({
+      currentRecoveryKey: recovery.display,
+      vaultRecoveryKey: setupA.recoveryDisplay,
+      newRecoveryKey: newRecovery.display,
+      passphrase: PASSPHRASE
+    });
+    assert(rotated && rotated.ok, 'device A rotates while device B still holds a staged map');
+    await deviceB.client.login({
+      recoveryKey: newRecovery.display,
+      vaultRecoveryKey: newRecovery.display,
+      passphrase: PASSPHRASE
+    });
+    const pendingSeal = chromeB.storage.local._store.csi_sync_client_bases_pending[reg.accountId];
+    const vaultB = deviceB.vault._testOnly.getMeta();
+    assert(
+      pendingSeal && pendingSeal.dek_key_version === vaultB.dek_key_version,
+      'login reseals the leftover staged map under the adopted key generation'
+    );
+    const openedPending = await deviceB.client._testOnly.loadPendingBases(reg.accountId);
+    assert(
+      openedPending && idsB.every((id) => Object.prototype.hasOwnProperty.call(openedPending, id)),
+      'resealed staged map still contains the ancestors the partial live map missed'
+    );
+    let syncError = null;
+    try {
+      await deviceB.client.syncNow();
+    } catch (e) {
+      syncError = e && e.message ? e.message : 'error';
+    }
+    assert(syncError !== 'rotation_pending', 'Sync now is not blocked after login reseals the leftover staged map');
+  }
+
   console.log(`smoke-sync-client: OK (${checks} checks)`);
 }
 

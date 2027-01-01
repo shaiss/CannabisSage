@@ -131,13 +131,28 @@
     return CSI.parsePercent?.(cannabinoids?.CBG ?? cannabinoids?.cbg ?? cannabinoids?.totalCBG);
   }
 
+  function rawIsPercentRange(raw) {
+    const pot = CSI.parsePotency?.(raw);
+    return !!(pot && pot.unit === 'percent' && pot.rangeText);
+  }
+
   function productRatioKey(product) {
-    const thc = CSI.readListedThcPercent?.(product && product.cannabinoids);
-    const cbd = readCbdPercent(product && product.cannabinoids);
-    const cbg = readCbgPercent(product && product.cannabinoids);
+    const cann = product && product.cannabinoids;
+    const listed = CSI.readListedThcDisplay?.(cann);
+    const thc = CSI.readListedThcPercent?.(cann);
+    const cbd = readCbdPercent(cann);
+    const cbg = readCbgPercent(cann);
     const thcN = thc != null && thc > 0 ? thc : 0;
     const cbdN = cbd != null && cbd > 0 ? cbd : 0;
     const cbgN = cbg != null && cbg > 0 ? cbg : 0;
+    // Labeled percent ranges: keep display elsewhere; matching treats magnitude as unknown.
+    if (listed && listed.rangeText && !(thcN > 0)) return null;
+    if (
+      rawIsPercentRange(cann?.CBD ?? cann?.cbd ?? cann?.totalCBD ?? cann?.total_cbd) ||
+      rawIsPercentRange(cann?.CBG ?? cann?.cbg ?? cann?.totalCBG ?? cann?.total_cbg)
+    ) {
+      return null;
+    }
     if (!(thcN > 0 || cbdN > 0 || cbgN > 0)) return null;
     if (cbgN >= 5 && cbgN >= Math.max(thcN, cbdN) * 0.5) return 'cbg-forward';
     if (cbdN >= 1 && thcN > 0) {

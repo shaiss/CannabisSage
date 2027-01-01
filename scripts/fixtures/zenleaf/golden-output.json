@@ -1,0 +1,29 @@
+{
+  "baselineCommit": "c5493ef91266f22c6940cb1f4ec2a3f932a27701",
+  "note": "Frozen Zen Leaf parseProductHtml output from main; #115 must not change Zen Leaf.",
+  "flower": {
+    "htmlKey": "flower-range",
+    "cannabinoids": {
+      "THC": 21.25
+    },
+    "price": 32.5,
+    "onSale": true,
+    "name": "Test Flower"
+  },
+  "mg": {
+    "htmlKey": "troche-mg",
+    "cannabinoids": {
+      "THC": "100mg",
+      "CBD": "200mg"
+    },
+    "price": 26,
+    "onSale": true,
+    "name": "Concord Grape RSO Troches"
+  },
+  "inputs": {
+    "flowerHtml": "<script>self.__next_f.push([1,\"labTests\\\":{\\\"thc\\\":{\\\"value\\\":[20.1,22.4],\\\"unitAbbr\\\":\\\"%\\\"},\\\"cbd\\\":null,\\\"displayThc\\\":{\\\"value\\\":[20.1,22.4],\\\"unitAbbr\\\":\\\"%\\\",\\\"label\\\":\\\"THC\\\"},\\\"terpenes\\\":{\\\"value\\\":[1.2,1.8],\\\"unitAbbr\\\":\\\"%\\\"},\\\"tac\\\":null},\\\"saleType\\\":\\\"Both\\\",\\\"price\\\":45,\\\"promoPrice\\\":32.5\"])</script>\n<h1>Test Flower</h1>\n<p>THC : 20.1 - 22.4% TERP: 1.2 - 1.8%</p>\n<p>Limonene 0.4% Myrcene 0.3%</p>",
+    "mgHtml": "<script>self.__next_f.push([1,\"labTests\\\":{\\\"thc\\\":{\\\"value\\\":[100],\\\"unitAbbr\\\":\\\"MG\\\",\\\"text\\\":null},\\\"cbd\\\":{\\\"value\\\":[200],\\\"unitAbbr\\\":\\\"MG\\\",\\\"text\\\":null},\\\"displayThc\\\":null,\\\"terpenes\\\":{\\\"value\\\":[0.009],\\\"unitAbbr\\\":\\\"%\\\"},\\\"tac\\\":null},\\\"saleType\\\":\\\"Both\\\",\\\"price\\\":26,\\\"unitSize\\\":{\\\"value\\\":10,\\\"unitAbbr\\\":\\\"MG\\\"}\"])</script>\n<h1>Concord Grape RSO Troches</h1>\n<p>THC: 100.00MG</p>",
+    "flowerUrl": "https://zenleafdispensaries.com/locations/malvern/recreational-menu/menu/flower-709/x-1",
+    "mgUrl": "https://zenleafdispensaries.com/locations/abington/medical-menu/menu/troches-3291/x-1"
+  }
+}

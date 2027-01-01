@@ -460,18 +460,58 @@
     return saveAccountMap('nonces', map, accountId);
   }
 
+  function tombstoneEntryVersion(entry) {
+    if (entry && typeof entry === 'object') {
+      return typeof entry.version === 'number' ? entry.version : null;
+    }
+    return typeof entry === 'number' ? entry : null;
+  }
+
+  function tombstoneEntryNonce(entry) {
+    if (entry && typeof entry === 'object' && typeof entry.nonce === 'string' && entry.nonce) {
+      return entry.nonce;
+    }
+    return null;
+  }
+
+  function sameTombstoneEntry(left, right) {
+    return (
+      tombstoneEntryVersion(left) === tombstoneEntryVersion(right) &&
+      tombstoneEntryNonce(left) === tombstoneEntryNonce(right)
+    );
+  }
+
   /**
    * Persist several account-scoped maps and optional meta fields in one write.
+   * Tombstones are merged from the live bucket inside this write so a local
+   * delete that commits after the caller last read state is not overwritten.
    */
   async function persistAccountProgress(opts) {
     opts = opts || {};
+    let saved = null;
     await updateState(function (state) {
       const accountId = opts.accountId || currentAccountIdFrom(state);
       if (!accountId) throw SyncStateError('not_configured');
       const bucket = ensureAccountBucket(state, accountId);
       if (opts.versions) bucket.versions = cloneJson(opts.versions);
       if (opts.bases) bucket.bases = cloneJson(opts.bases);
-      if (opts.localTombstones) bucket.localTombstones = cloneJson(opts.localTombstones);
+      if (opts.localTombstones) {
+        const incoming = cloneJson(opts.localTombstones) || {};
+        const live = bucket.localTombstones || {};
+        const started = opts.tombstonesAtStart || {};
+        const liveIds = Object.keys(live);
+        for (let i = 0; i < liveIds.length; i++) {
+          const id = liveIds[i];
+          if (incoming[id] != null) continue;
+          const startEntry = started[id];
+          if (startEntry != null && sameTombstoneEntry(startEntry, live[id])) continue;
+          incoming[id] = cloneJson(live[id]);
+          if (bucket.bases && Object.prototype.hasOwnProperty.call(bucket.bases, id)) {
+            delete bucket.bases[id];
+          }
+        }
+        bucket.localTombstones = incoming;
+      }
       if (opts.nonces) bucket.nonces = cloneJson(opts.nonces);
       if (opts.metaPatch && state.meta && typeof state.meta === 'object') {
         const keys = Object.keys(opts.metaPatch);
@@ -479,7 +519,12 @@
           state.meta[keys[i]] = cloneJson(opts.metaPatch[keys[i]]);
         }
       }
+      saved = {
+        bases: cloneJson(bucket.bases),
+        localTombstones: cloneJson(bucket.localTombstones)
+      };
     });
+    return saved;
   }
 
   async function loadDeletePending() {

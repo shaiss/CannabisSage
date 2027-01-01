@@ -3560,6 +3560,62 @@ async function main() {
     );
   }
 
+  {
+    // A progress write must not drop a local delete that committed after the
+    // sync snapshot was taken.
+    const chrome = makeChromeMock();
+    const api = makeMockApi();
+    const { state: store } = loadClient(chrome, api.fetchFn);
+    const accountId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const recordId = '11111111-1111-4111-8111-111111111111';
+    await store.updateState((s) => {
+      s.meta = {
+        account_id: accountId,
+        auth_subject: 'a'.repeat(32),
+        record_ids: { taste_profile: recordId }
+      };
+      s.byAccount[accountId] = {
+        versions: { [recordId]: 1 },
+        bases: { [recordId]: { note: 'synced' } },
+        localTombstones: {},
+        nonces: { [recordId]: 'nonce-1' }
+      };
+    });
+    await store.forgetLocalRecord(accountId, recordId);
+    await store.persistAccountProgress({
+      accountId: accountId,
+      versions: { [recordId]: 1 },
+      bases: { [recordId]: { note: 'synced' } },
+      localTombstones: {},
+      tombstonesAtStart: {},
+      nonces: { [recordId]: 'nonce-1' }
+    });
+    const after = await store.loadState();
+    const bucket = after.byAccount[accountId];
+    assert(
+      bucket.localTombstones[recordId] && bucket.localTombstones[recordId].version === 1,
+      'progress write keeps a local delete that landed after the sync snapshot'
+    );
+    assert(
+      bucket.bases[recordId] == null,
+      'progress write does not restore the merge base of a concurrent local delete'
+    );
+
+    await store.persistAccountProgress({
+      accountId: accountId,
+      versions: {},
+      bases: {},
+      localTombstones: {},
+      tombstonesAtStart: { [recordId]: bucket.localTombstones[recordId] },
+      nonces: {}
+    });
+    const cleared = await store.loadState();
+    assert(
+      cleared.byAccount[accountId].localTombstones[recordId] == null,
+      'progress write still clears a tombstone the sync itself finished'
+    );
+  }
+
   console.log(`smoke-sync-client: OK (${checks} checks)`);
 }
 

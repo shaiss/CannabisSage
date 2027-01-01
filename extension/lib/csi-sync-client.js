@@ -2116,24 +2116,24 @@
       if (!latest || !accountId || latest.account_id !== accountId) {
         throw SyncClientError('not_configured');
       }
-      const liveTombstones = await loadTombstones();
-      const liveIds = Object.keys(liveTombstones);
-      for (let t = 0; t < liveIds.length; t++) {
-        const id = liveIds[t];
-        if (tombstones[id] != null) continue;
-        const started = tombstonesAtStart[id];
-        if (started != null && sameTombstone(started, liveTombstones[id])) continue;
-        tombstones[id] = liveTombstones[id];
-        delete bases[id];
-      }
-      await stateStore.persistAccountProgress({
+      const saved = await stateStore.persistAccountProgress({
         accountId: accountId,
         versions: versions,
         bases: bases,
         localTombstones: tombstones,
+        tombstonesAtStart: tombstonesAtStart,
         nonces: nonces,
         metaPatch: { record_ids: recordIds }
       });
+      if (saved && saved.localTombstones) {
+        const savedIds = Object.keys(saved.localTombstones);
+        for (let t = 0; t < savedIds.length; t++) {
+          const id = savedIds[t];
+          if (tombstones[id] != null) continue;
+          tombstones[id] = saved.localTombstones[id];
+          delete bases[id];
+        }
+      }
       // Drop recreate intent once a record is live again (base present, no local tomb).
       if (forgetPending && Array.isArray(forgetPending.record_ids)) {
         const pendingIds = forgetPending.record_ids.slice();

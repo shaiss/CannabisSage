@@ -553,7 +553,7 @@ async function main() {
         client._testOnly.setApiBase(payload.apiBase);
       }
       if (vault._testOnly) vault._testOnly.setEnabled(true);
-      // Same account as the signed-out session — do not mint a new auth subject.
+      // Same account as the signed-out session -- do not mint a new auth subject.
       await client.login({
         authSubject: payload.authSubject,
         recoveryKey: payload.syncRecovery,

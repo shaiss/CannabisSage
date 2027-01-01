@@ -2418,6 +2418,20 @@
         continue;
       }
       const tombstoned = tombstones[remoteRow.record_id] != null;
+      // Peer restore_deleted while this device still holds a local tombstone:
+      // adopt the recreated row instead of treating the version bump as conflict.
+      if (tombstoned && remoteRecreatedAfterDelete(tombstones[remoteRow.record_id], remoteRow)) {
+        const restored = assertSyncedPayload(store.recordType, remoteRow.payload);
+        await commitLocalStore(store.key, localValue, restored);
+        versions[remoteRow.record_id] = remoteRow.record_version;
+        bases[remoteRow.record_id] = restored;
+        nonces[remoteRow.record_id] = remoteRow.nonce;
+        delete tombstones[remoteRow.record_id];
+        await clearForgetPendingRecord(remoteRow.record_id);
+        forgetPending = await stateStore.loadForgetPending();
+        await persistStoreProgress();
+        continue;
+      }
       let nextPayload;
       if (tombstoned && bases[remoteRow.record_id] === undefined) {
         if (!remoteMatchesTombstone(tombstones[remoteRow.record_id], remoteRow)) {

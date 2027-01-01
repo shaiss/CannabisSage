@@ -196,6 +196,9 @@
     const version = tombstoneVersion(entry);
     if (version == null || !remoteRow) return false;
     if (remoteRow.record_version < version) return true;
+    // restore_deleted recreates at the deleted tombstone version + 1.
+    if (remoteRow.record_version === version + 1) return true;
+    // Legacy recreate-at-version-1 protocol: same version, different nonce.
     if (remoteRow.record_version !== 1 || version !== 1) return false;
     const nonce = tombstoneNonce(entry);
     return !!(nonce && recordNonce(remoteRow, bytesToBase64Url) !== nonce);

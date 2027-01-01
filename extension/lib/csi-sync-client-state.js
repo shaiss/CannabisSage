@@ -196,15 +196,12 @@
     return next;
   }
 
-  async function readRawState() {
-    const local = storageArea('local');
-    if (!local) return emptyState();
-    const got = await storageGet(local, [STATE_KEY].concat(LEGACY_KEYS));
+  function loadStateRecord(got) {
     const existing = got[STATE_KEY];
     if (existing && typeof existing === 'object' && existing.v === STATE_VERSION) {
       const copy = cloneJson(existing);
       if (!copy.byAccount || typeof copy.byAccount !== 'object') copy.byAccount = {};
-      return copy;
+      return { kind: 'ready', state: copy };
     }
     let hasLegacy = false;
     for (let i = 0; i < LEGACY_KEYS.length; i++) {
@@ -213,9 +210,20 @@
         break;
       }
     }
-    if (!hasLegacy) return emptyState();
-    const migrated = migrateLegacyRoot(got);
-    await storageSet(local, { [STATE_KEY]: migrated });
+    if (!hasLegacy) return { kind: 'ready', state: emptyState() };
+    return { kind: 'legacy', got: got };
+  }
+
+  async function readStorageStateRecord() {
+    const local = storageArea('local');
+    if (!local) return { kind: 'ready', state: emptyState() };
+    const got = await storageGet(local, [STATE_KEY].concat(LEGACY_KEYS));
+    return loadStateRecord(got);
+  }
+
+  async function removeMigratedLegacyKeys() {
+    const local = storageArea('local');
+    if (!local) return;
     // Keep the legacy rotation snapshot until the journal load/save path
     // consumes it. Deleting it here loses an in-flight rollback after upgrade.
     await storageRemove(
@@ -224,7 +232,19 @@
         return key !== LEGACY_ROTATION_ROLLBACK_KEY;
       })
     );
-    return migrated;
+  }
+
+  /**
+   * Read the versioned state record. Legacy multi-key layouts migrate through
+   * updateState so concurrent writers share the same lock and writeGen CAS.
+   */
+  async function readRawState() {
+    const loaded = await readStorageStateRecord();
+    if (loaded.kind === 'ready') return loaded.state;
+    await updateState(function () {});
+    const again = await readStorageStateRecord();
+    if (again.kind === 'ready') return again.state;
+    return emptyState();
   }
 
   async function writeRawState(state) {
@@ -243,6 +263,7 @@
    * mutator receives a mutable clone and may return a value.
    * Cross-context writers (popup + service worker) coordinate via writeGen CAS;
    * same-realm callers are queued. navigator.locks is used when available.
+   * Legacy-key migration also runs here so it cannot clobber a concurrent write.
    */
   async function updateState(mutator) {
     const run = function () {
@@ -271,18 +292,31 @@
   async function updateStateCas(mutator) {
     let lastErr = null;
     for (let i = 0; i < 12; i++) {
-      const current = await readRawState();
+      const loaded = await readStorageStateRecord();
+      const hadLegacy = loaded.kind === 'legacy';
+      const current = hadLegacy ? migrateLegacyRoot(loaded.got) : loaded.state;
       const gen = typeof current.writeGen === 'number' ? current.writeGen : 0;
       const draft = cloneJson(current);
       const result = await mutator(draft);
+      draft.v = STATE_VERSION;
       draft.writeGen = gen + 1;
-      const latest = await readRawState();
-      const latestGen = typeof latest.writeGen === 'number' ? latest.writeGen : 0;
-      if (latestGen !== gen) {
-        lastErr = SyncStateError('state_write_conflict');
-        continue;
+      const latest = await readStorageStateRecord();
+      if (latest.kind === 'legacy') {
+        // No versioned row yet. Another migrator may still be in flight; only
+        // proceed when we also started from legacy at writeGen 0.
+        if (!hadLegacy || gen !== 0) {
+          lastErr = SyncStateError('state_write_conflict');
+          continue;
+        }
+      } else {
+        const latestGen = typeof latest.state.writeGen === 'number' ? latest.state.writeGen : 0;
+        if (latestGen !== gen) {
+          lastErr = SyncStateError('state_write_conflict');
+          continue;
+        }
       }
       await writeRawState(draft);
+      if (hadLegacy) await removeMigratedLegacyKeys();
       return result;
     }
     throw lastErr || SyncStateError('state_write_conflict');

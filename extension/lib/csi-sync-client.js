@@ -14,23 +14,37 @@
   if (!CSI.syncVault) {
     throw new Error('CSI syncVault missing');
   }
+  if (!CSI.syncClientState) {
+    throw new Error('CSI syncClientState missing');
+  }
+  if (!CSI.syncClientMerge) {
+    throw new Error('CSI syncClientMerge missing');
+  }
 
   const sc = CSI.syncCrypto;
   const vault = CSI.syncVault;
+  const stateStore = CSI.syncClientState;
+  const merge = CSI.syncClientMerge;
 
   const DEFAULT_API_BASE = 'https://cannabissage.app';
-  const META_KEY = 'csi_sync_client_meta';
-  const BEARER_SESSION_KEY = 'csi_sync_client_bearer';
-  const LOCAL_VERSIONS_KEY = 'csi_sync_client_versions';
-  const LOCAL_BASES_KEY = 'csi_sync_client_bases';
-  const LOCAL_TOMBSTONES_KEY = 'csi_sync_client_tombstones';
-  const LOCAL_NONCES_KEY = 'csi_sync_client_nonces';
+  const META_KEY = stateStore.LEGACY_META_KEY;
+  const STATE_KEY = stateStore.STATE_KEY;
+  const BEARER_SESSION_KEY = stateStore.BEARER_SESSION_KEY;
+  const LOCAL_VERSIONS_KEY = stateStore.LEGACY_VERSIONS_KEY;
+  const LOCAL_BASES_KEY = stateStore.LEGACY_BASES_KEY;
+  const LOCAL_TOMBSTONES_KEY = stateStore.LEGACY_TOMBSTONES_KEY;
+  const LOCAL_NONCES_KEY = stateStore.LEGACY_NONCES_KEY;
   const ROTATION_CLEANUP_KEY = 'csi_sync_client_rotation_cleanup';
-  const ROTATION_ROLLBACK_KEY = 'csi_sync_client_rotation_rollback';
+  const ROTATION_ROLLBACK_KEY = stateStore.ROTATION_ROLLBACK_KEY;
   const LOGOUT_TIMEOUT_MS = 4000;
   const DEFAULT_PAGE_LIMIT = 50;
   const RECORD_PAGE_LIMIT = 32;
   const MAX_CONFLICT_RETRIES = 3;
+  // List paging continues until the server omits next_cursor. A repeated cursor
+  // is treated as a failed download so a buggy page cannot loop forever.
+  function assertCursorAdvanced(previous, next) {
+    if (next && previous && next === previous) throw SyncClientError('download_failed');
+  }
   const HEX = '0123456789abcdef';
 
   let apiBaseOverride = null;
@@ -113,88 +127,31 @@
   }
 
   function storageArea(name) {
-    const chrome = getChrome();
-    if (!chrome || !chrome.storage || !chrome.storage[name]) return null;
-    return chrome.storage[name];
+    return stateStore.storageArea(name);
   }
 
   function storageGet(area, keys) {
-    return new Promise(function (resolve, reject) {
-      try {
-        area.get(keys, function (result) {
-          const chrome = getChrome();
-          if (chrome && chrome.runtime && chrome.runtime.lastError) {
-            reject(SyncClientError());
-            return;
-          }
-          resolve(result || {});
-        });
-      } catch (e) {
-        reject(SyncClientError());
-      }
-    });
+    return stateStore.storageGet(area, keys);
   }
 
   function storageSet(area, obj) {
-    return new Promise(function (resolve, reject) {
-      try {
-        area.set(obj, function () {
-          const chrome = getChrome();
-          if (chrome && chrome.runtime && chrome.runtime.lastError) {
-            reject(SyncClientError());
-            return;
-          }
-          resolve();
-        });
-      } catch (e) {
-        reject(SyncClientError());
-      }
-    });
+    return stateStore.storageSet(area, obj);
   }
 
   function storageRemove(area, keys) {
-    return new Promise(function (resolve, reject) {
-      try {
-        area.remove(keys, function () {
-          const chrome = getChrome();
-          if (chrome && chrome.runtime && chrome.runtime.lastError) {
-            reject(SyncClientError());
-            return;
-          }
-          resolve();
-        });
-      } catch (e) {
-        reject(SyncClientError());
-      }
-    });
+    return stateStore.storageRemove(area, keys);
   }
 
   async function loadMeta() {
-    const local = storageArea('local');
-    if (!local) return null;
-    const got = await storageGet(local, [META_KEY]);
-    const meta = got[META_KEY];
-    if (!meta || typeof meta !== 'object') return null;
-    return meta;
+    return stateStore.loadMeta();
   }
 
   async function saveMeta(meta) {
-    const local = storageArea('local');
-    if (!local) throw SyncClientError();
-    await storageSet(local, { [META_KEY]: meta });
+    await stateStore.saveMeta(meta);
   }
 
   async function clearMeta() {
-    const local = storageArea('local');
-    if (!local) return;
-    await storageRemove(local, [
-      META_KEY,
-      LOCAL_VERSIONS_KEY,
-      LOCAL_BASES_KEY,
-      LOCAL_TOMBSTONES_KEY,
-      LOCAL_NONCES_KEY,
-      ROTATION_CLEANUP_KEY
-    ]);
+    await stateStore.clearSyncState({ keepDeletePending: true, keepDeleteAttempt: true });
   }
 
   async function currentAccountId() {
@@ -202,262 +159,83 @@
     return meta && meta.account_id ? meta.account_id : null;
   }
 
-  async function loadAccountMap(key) {
-    const local = storageArea('local');
-    if (!local) return {};
-    const accountId = await currentAccountId();
-    if (!accountId) return {};
-    const got = await storageGet(local, [key]);
-    const root = got[key];
-    if (!root || typeof root !== 'object') return {};
-    const scoped = root[accountId];
-    return scoped && typeof scoped === 'object' ? scoped : {};
-  }
-
-  async function saveAccountMap(key, map, accountId) {
-    const local = storageArea('local');
-    if (!local) throw SyncClientError();
-    const scopedId = accountId || (await currentAccountId());
-    if (!scopedId) throw SyncClientError('not_configured');
-    const got = await storageGet(local, [key]);
-    const root = got[key] && typeof got[key] === 'object' ? got[key] : {};
-    root[scopedId] = map;
-    await storageSet(local, { [key]: root });
-  }
-
   async function loadVersions() {
-    return loadAccountMap(LOCAL_VERSIONS_KEY);
+    return stateStore.loadVersions();
   }
 
   async function saveVersions(map) {
-    await saveAccountMap(LOCAL_VERSIONS_KEY, map);
+    await stateStore.saveVersions(map);
   }
 
   async function loadBases() {
-    return loadAccountMap(LOCAL_BASES_KEY);
+    return stateStore.loadBases();
   }
 
   async function saveBases(map) {
-    await saveAccountMap(LOCAL_BASES_KEY, map);
+    await stateStore.saveBases(map);
   }
 
-  async function loadTombstones() {
-    return loadAccountMap(LOCAL_TOMBSTONES_KEY);
+  async function loadTombstones(accountId) {
+    return stateStore.loadLocalTombstones(accountId);
   }
 
   async function saveTombstones(map) {
-    await saveAccountMap(LOCAL_TOMBSTONES_KEY, map);
+    await stateStore.saveLocalTombstones(map);
   }
 
   async function loadNonces() {
-    return loadAccountMap(LOCAL_NONCES_KEY);
+    return stateStore.loadNonces();
   }
 
   async function saveNonces(map) {
-    await saveAccountMap(LOCAL_NONCES_KEY, map);
+    await stateStore.saveNonces(map);
   }
 
+  async function saveAccountMap(key, map, accountId) {
+    if (key === LOCAL_VERSIONS_KEY) return stateStore.saveVersions(map, accountId);
+    if (key === LOCAL_BASES_KEY) return stateStore.saveBases(map, accountId);
+    if (key === LOCAL_TOMBSTONES_KEY) return stateStore.saveLocalTombstones(map, accountId);
+    if (key === LOCAL_NONCES_KEY) return stateStore.saveNonces(map, accountId);
+    throw SyncClientError();
+  }
   function tombstoneVersion(entry) {
-    if (entry && typeof entry === 'object') {
-      return typeof entry.version === 'number' ? entry.version : null;
-    }
-    return typeof entry === 'number' ? entry : null;
+    return merge.tombstoneVersion(entry);
   }
 
   function tombstoneNonce(entry) {
-    if (entry && typeof entry === 'object' && typeof entry.nonce === 'string' && entry.nonce) {
-      return entry.nonce;
-    }
-    return null;
+    return merge.tombstoneNonce(entry);
   }
 
   function recordNonce(row) {
-    if (!row || row.nonce == null) return '';
-    return typeof row.nonce === 'string' ? row.nonce : bytesToBase64Url(row.nonce);
+    return merge.recordNonce(row, bytesToBase64Url);
   }
 
   function remoteMatchesTombstone(entry, remoteRow) {
-    const nonce = tombstoneNonce(entry);
-    if (nonce) return recordNonce(remoteRow) === nonce;
-    const version = tombstoneVersion(entry);
-    return version != null && remoteRow && remoteRow.record_version === version;
-  }
-
-  function remoteRecreatedAfterDelete(entry, remoteRow) {
-    const version = tombstoneVersion(entry);
-    if (version == null || !remoteRow) return false;
-    if (remoteRow.record_version < version) return true;
-    if (remoteRow.record_version !== 1 || version !== 1) return false;
-    const nonce = tombstoneNonce(entry);
-    return !!(nonce && recordNonce(remoteRow) !== nonce);
+    return merge.remoteMatchesTombstone(entry, remoteRow, bytesToBase64Url);
   }
 
   function sameTombstone(left, right) {
-    return (
-      tombstoneVersion(left) === tombstoneVersion(right) &&
-      tombstoneNonce(left) === tombstoneNonce(right)
-    );
+    return merge.sameTombstone(left, right);
   }
 
   function assertSyncedPayload(recordType, payload) {
-    if (recordType === 'taste_profile') {
-      const bought = payload && payload.boughtBefore;
-      if (bought && typeof bought === 'object' && Object.keys(bought).length > 200) {
-        throw SyncClientError('conflict');
-      }
-      if (CSI.profile && typeof CSI.profile.normalize === 'function') {
-        const normalized = CSI.profile.normalize(payload);
-        if (!normalized || normalized.ok !== true) throw SyncClientError('conflict');
-        return normalized.value;
-      }
-    }
-    if (recordType === 'compare') {
-      const max = CSI.MAX_COMPARE || 3;
-      if (!Array.isArray(payload) || payload.length > max) throw SyncClientError('conflict');
-    }
-    return payload;
+    return merge.assertSyncedPayload(recordType, payload);
   }
 
   function payloadCanonical(value) {
-    if (value === null) return 'null';
-    const t = typeof value;
-    if (t === 'boolean') return value ? 'true' : 'false';
-    if (t === 'string') return JSON.stringify(value);
-    if (t === 'number') {
-      if (!Number.isFinite(value)) throw SyncClientError('conflict');
-      return JSON.stringify(value);
-    }
-    if (Array.isArray(value)) {
-      return '[' + value.map(payloadCanonical).join(',') + ']';
-    }
-    if (value && typeof value === 'object') {
-      const keys = Object.keys(value).sort();
-      return (
-        '{' +
-        keys
-          .map(function (k) {
-            return JSON.stringify(k) + ':' + payloadCanonical(value[k]);
-          })
-          .join(',') +
-        '}'
-      );
-    }
-    throw SyncClientError('conflict');
+    return merge.payloadCanonical(value);
   }
 
   function payloadsEqual(a, b) {
-    return payloadCanonical(a) === payloadCanonical(b);
+    return merge.payloadsEqual(a, b);
   }
 
-  function fieldPresent(obj, key) {
-    return !!(obj && Object.prototype.hasOwnProperty.call(obj, key));
-  }
-
-  function fieldsEqual(left, leftKey, right, rightKey) {
-    const leftHas = fieldPresent(left, leftKey);
-    const rightHas = fieldPresent(right, rightKey);
-    if (leftHas !== rightHas) return false;
-    if (!leftHas) return true;
-    return payloadsEqual(left[leftKey], right[rightKey]);
-  }
-
-  function isPlainPayload(value) {
-    return !!(value && typeof value === 'object' && !Array.isArray(value));
-  }
-
-  function assignField(out, key, value) {
-    Object.defineProperty(out, key, {
-      value: value,
-      enumerable: true,
-      writable: true,
-      configurable: true
-    });
-  }
-
-  /**
-   * Three-way merge when a base snapshot exists. Without a base, differing
-   * payloads surface a conflict instead of letting stale local fields win.
-   */
   function mergePayloads(base, localPayload, remotePayload) {
-    if (payloadsEqual(localPayload, remotePayload)) {
-      return { payload: localPayload, merged: false };
-    }
-    if (base === undefined) throw SyncClientError('conflict');
-    if (payloadsEqual(localPayload, base)) {
-      return { payload: remotePayload, merged: true };
-    }
-    if (payloadsEqual(remotePayload, base)) {
-      return { payload: localPayload, merged: true };
-    }
-    if (!isPlainPayload(base) || !isPlainPayload(localPayload) || !isPlainPayload(remotePayload)) {
-      throw SyncClientError('conflict');
-    }
-    const keys = Object.create(null);
-    Object.keys(base).forEach(function (k) {
-      keys[k] = 1;
-    });
-    Object.keys(localPayload).forEach(function (k) {
-      keys[k] = 1;
-    });
-    Object.keys(remotePayload).forEach(function (k) {
-      keys[k] = 1;
-    });
-    const out = Object.create(null);
-    const names = Object.keys(keys);
-    for (let i = 0; i < names.length; i++) {
-      const k = names[i];
-      const localHas = fieldPresent(localPayload, k);
-      const remoteHas = fieldPresent(remotePayload, k);
-      if (!localHas && !remoteHas) continue;
-      if (fieldsEqual(localPayload, k, remotePayload, k)) {
-        if (localHas) assignField(out, k, localPayload[k]);
-      } else if (fieldsEqual(localPayload, k, base, k)) {
-        if (remoteHas) assignField(out, k, remotePayload[k]);
-      } else if (fieldsEqual(remotePayload, k, base, k)) {
-        if (localHas) assignField(out, k, localPayload[k]);
-      } else if (
-        (k === 'updatedAt' || k === 'rev') &&
-        localHas &&
-        remoteHas &&
-        typeof localPayload[k] === 'number' &&
-        typeof remotePayload[k] === 'number'
-      ) {
-        assignField(
-          out,
-          k,
-          localPayload[k] > remotePayload[k] ? localPayload[k] : remotePayload[k]
-        );
-      } else if (
-        localHas &&
-        remoteHas &&
-        isPlainPayload(localPayload[k]) &&
-        isPlainPayload(remotePayload[k]) &&
-        (!fieldPresent(base, k) || isPlainPayload(base[k]))
-      ) {
-        const childBase = fieldPresent(base, k) ? base[k] : {};
-        assignField(out, k, mergePayloads(childBase, localPayload[k], remotePayload[k]).payload);
-      } else {
-        throw SyncClientError('conflict');
-      }
-    }
-    if (out.rev != null || fieldPresent(localPayload, 'rev') || fieldPresent(remotePayload, 'rev')) {
-      const localRev = typeof localPayload.rev === 'number' ? localPayload.rev : 0;
-      const remoteRev = typeof remotePayload.rev === 'number' ? remotePayload.rev : 0;
-      const baseRev = typeof base.rev === 'number' ? base.rev : 0;
-      const floor = Math.max(localRev, remoteRev, baseRev);
-      if (typeof out.rev !== 'number' || out.rev <= floor) out.rev = floor + 1;
-    }
-    return { payload: out, merged: true };
+    return merge.mergePayloads(base, localPayload, remotePayload);
   }
 
-  /**
-   * Bearer token lives only in RAM / chrome.storage.session.
-   * Never chrome.storage.local or chrome.storage.sync.
-   */
   async function saveBearer(session) {
-    const sess = storageArea('session');
-    if (!sess) throw SyncClientError('session_unavailable');
-    await storageSet(sess, { [BEARER_SESSION_KEY]: session });
+    await stateStore.saveBearer(session);
   }
 
   function bearerExpired(row) {
@@ -468,10 +246,7 @@
   }
 
   async function loadBearer() {
-    const sess = storageArea('session');
-    if (!sess) return null;
-    const got = await storageGet(sess, [BEARER_SESSION_KEY]);
-    const row = got[BEARER_SESSION_KEY];
+    const row = await stateStore.loadBearer();
     if (!row || typeof row !== 'object' || typeof row.token !== 'string') return null;
     if (bearerExpired(row)) {
       await clearBearer();
@@ -481,9 +256,7 @@
   }
 
   async function clearBearer() {
-    const sess = storageArea('session');
-    if (!sess) return;
-    await storageRemove(sess, [BEARER_SESSION_KEY]);
+    await stateStore.clearBearer();
   }
 
   async function vaultLockGeneration() {
@@ -753,6 +526,7 @@
    */
   async function enableAndRegister(opts) {
     assertEnabled();
+    await settleInterruptedDeletePending();
     await requireVaultUnlocked();
     const startedGen = await vaultLockGeneration();
     opts = opts || {};
@@ -850,6 +624,7 @@
   async function login(opts) {
     assertEnabled();
     opts = opts || {};
+    await settleInterruptedDeletePending();
     let vaultSnap = null;
     try {
       vaultSnap = await vault.status();
@@ -979,110 +754,20 @@
     return { ok: true };
   }
 
-  function openRollbackDb() {
-    const idb = global.indexedDB;
-    if (!idb || typeof idb.open !== 'function') return Promise.resolve(null);
-    return new Promise(function (resolve, reject) {
-      let req;
-      try {
-        req = idb.open('csi_sync_rotation_journal', 1);
-      } catch (e) {
-        resolve(null);
-        return;
-      }
-      req.onupgradeneeded = function () {
-        const db = req.result;
-        if (!db.objectStoreNames.contains('journal')) db.createObjectStore('journal');
-      };
-      req.onsuccess = function () {
-        resolve(req.result);
-      };
-      req.onerror = function () {
-        reject(SyncClientError());
-      };
-    });
-  }
-
-  function idbRequest(req) {
-    return new Promise(function (resolve, reject) {
-      req.onsuccess = function () {
-        resolve(req.result);
-      };
-      req.onerror = function () {
-        reject(SyncClientError());
-      };
-    });
-  }
-
-  function idbTransactionDone(tx) {
-    return new Promise(function (resolve, reject) {
-      tx.oncomplete = function () {
-        resolve();
-      };
-      tx.onabort = function () {
-        reject(SyncClientError());
-      };
-      tx.onerror = function () {
-        reject(SyncClientError());
-      };
-    });
-  }
-
   async function loadRotationRollback() {
-    const db = await openRollbackDb();
-    if (db) {
-      try {
-        const tx = db.transaction('journal', 'readonly');
-        const done = idbTransactionDone(tx);
-        const row = await idbRequest(tx.objectStore('journal').get(ROTATION_ROLLBACK_KEY));
-        await done;
-        if (row && typeof row === 'object') return row;
-      } finally {
-        db.close();
-      }
-    }
-    const local = storageArea('local');
-    if (!local) return null;
-    const got = await storageGet(local, [ROTATION_ROLLBACK_KEY]);
-    const row = got[ROTATION_ROLLBACK_KEY];
-    return row && typeof row === 'object' ? row : null;
+    return stateStore.loadRotationRollback();
   }
 
   async function saveRotationRollback(snapshot) {
-    const db = await openRollbackDb();
-    if (db) {
-      try {
-        const tx = db.transaction('journal', 'readwrite');
-        const done = idbTransactionDone(tx);
-        tx.objectStore('journal').put(snapshot, ROTATION_ROLLBACK_KEY);
-        await done;
-      } finally {
-        db.close();
-      }
-      const local = storageArea('local');
-      if (local) await storageRemove(local, [ROTATION_ROLLBACK_KEY]);
-      return;
-    }
-    const local = storageArea('local');
-    if (!local) throw SyncClientError();
-    await storageSet(local, { [ROTATION_ROLLBACK_KEY]: snapshot });
+    await stateStore.saveRotationRollback(snapshot);
   }
 
   async function clearRotationRollback() {
-    const db = await openRollbackDb();
-    if (db) {
-      try {
-        const tx = db.transaction('journal', 'readwrite');
-        const done = idbTransactionDone(tx);
-        tx.objectStore('journal').delete(ROTATION_ROLLBACK_KEY);
-        await done;
-      } finally {
-        db.close();
-      }
-    }
-    const local = storageArea('local');
-    if (!local) return;
-    await storageRemove(local, [ROTATION_ROLLBACK_KEY]);
+    await stateStore.clearRotationRollback();
+  }
+
+  async function patchRotationRollback(patch) {
+    return stateStore.patchRotationRollback(patch);
   }
 
   async function probeAuthProof(authSubject, proofB64) {
@@ -1317,8 +1002,18 @@
     }
     // New DEK wraps make the server reject writes at the previous key version.
     // Remove this rotation's wraps before restoring the old-key records.
-    await deleteUploadedRotationWraps(session, snapshot);
-    await restorePreRotationRecords(session, snapshot);
+    // Persist a wraps_deleted phase so a crash between those steps leaves a
+    // resumable rollback marker; retry finishes restore idempotently.
+    if (snapshot.phase !== 'wraps_deleted' && snapshot.phase !== 'records_restored') {
+      await deleteUploadedRotationWraps(session, snapshot);
+      snapshot.phase = 'wraps_deleted';
+      await saveRotationRollback(snapshot);
+    }
+    if (snapshot.phase !== 'records_restored') {
+      await restorePreRotationRecords(session, snapshot);
+      snapshot.phase = 'records_restored';
+      await saveRotationRollback(snapshot);
+    }
     await vault.rollbackRecoveryRotation({
       rotationId: snapshot.rotationId
     });
@@ -1357,23 +1052,15 @@
   }
 
   async function saveRotationCleanup(snapshot) {
-    const local = storageArea('local');
-    if (!local) throw SyncClientError();
-    await storageSet(local, { [ROTATION_CLEANUP_KEY]: snapshot });
+    await stateStore.saveRotationCleanup(snapshot);
   }
 
   async function loadRotationCleanup() {
-    const local = storageArea('local');
-    if (!local) return null;
-    const got = await storageGet(local, [ROTATION_CLEANUP_KEY]);
-    const row = got[ROTATION_CLEANUP_KEY];
-    return row && typeof row === 'object' ? row : null;
+    return stateStore.loadRotationCleanup();
   }
 
   async function clearRotationCleanup() {
-    const local = storageArea('local');
-    if (!local) return;
-    await storageRemove(local, [ROTATION_CLEANUP_KEY]);
+    await stateStore.clearRotationCleanup();
   }
 
   async function resumeRotationCleanup(session) {
@@ -1495,6 +1182,9 @@
       }
     }
 
+    // Open the journal before the vault stages a pending rotation, so an
+    // IndexedDB failure cannot leave keys pending with nothing uploaded.
+    await loadRotationRollback();
     const remoteRows = await downloadRecords();
     const plainRows = [];
     for (let i = 0; i < remoteRows.length; i++) {
@@ -1782,21 +1472,23 @@
   }
 
   async function putRecordOnce(session, row) {
+    const body = {
+      record_id: row.record_id,
+      dek_slot: row.dek_slot,
+      key_version: row.key_version,
+      format_version: row.format_version,
+      record_version: row.record_version,
+      expected_record_version: row.expected_record_version,
+      nonce: typeof row.nonce === 'string' ? row.nonce : bytesToBase64Url(row.nonce),
+      ciphertext:
+        typeof row.ciphertext === 'string'
+          ? row.ciphertext
+          : bytesToBase64Url(row.ciphertext)
+    };
+    if (row.restore_deleted === true) body.restore_deleted = true;
     return apiRequest('PUT', '/api/sync/records', {
       bearer: session.token,
-      body: {
-        record_id: row.record_id,
-        dek_slot: row.dek_slot,
-        key_version: row.key_version,
-        format_version: row.format_version,
-        record_version: row.record_version,
-        expected_record_version: row.expected_record_version,
-        nonce: typeof row.nonce === 'string' ? row.nonce : bytesToBase64Url(row.nonce),
-        ciphertext:
-          typeof row.ciphertext === 'string'
-            ? row.ciphertext
-            : bytesToBase64Url(row.ciphertext)
-      }
+      body: body
     });
   }
 
@@ -1837,6 +1529,25 @@
     let dekSlot = dekSlotFixed;
     let attempt = 0;
     let merged = false;
+    // When persistBase is false, the caller applies the local store then writes
+    // versions/bases/nonces together. Do not advance durable sync metadata here
+    // or an interrupted restore can leave versions ahead of bases/tombstones.
+    async function persistUploadMetadata(recordId, nextVersion, nextNonce, nextBase) {
+      if (opts.persistBase === false) return;
+      const saved = await loadVersions();
+      saved[recordId] = nextVersion;
+      await saveVersions(saved);
+      if (nextNonce != null) {
+        const nonces = await loadNonces();
+        nonces[recordId] = nextNonce;
+        await saveNonces(nonces);
+      }
+      if (nextBase !== undefined) {
+        const bases = await loadBases();
+        bases[recordId] = nextBase;
+        await saveBases(bases);
+      }
+    }
 
     while (attempt < MAX_CONFLICT_RETRIES) {
       attempt += 1;
@@ -1853,22 +1564,57 @@
         payload: payload
       });
       encrypted.expected_record_version = expected;
+      if (opts.restoreDeleted === true) encrypted.restore_deleted = true;
       const res = await putRecordOnce(session, encrypted);
       if (res.ok) {
-        const saved = await loadVersions();
-        saved[opts.recordId] = recordVersion;
-        await saveVersions(saved);
-        const nonces = await loadNonces();
-        nonces[opts.recordId] = recordNonce(encrypted);
-        await saveNonces(nonces);
-        if (opts.persistBase !== false) {
-          const bases = await loadBases();
-          bases[opts.recordId] = payload;
-          await saveBases(bases);
+        const returned = res.body && res.body.record;
+        // Idempotent restore can return an already-committed peer row at the
+        // same version. Adopt that ciphertext instead of keeping our payload.
+        if (
+          opts.restoreDeleted === true &&
+          returned &&
+          returned.record_version === recordVersion
+        ) {
+          const wantNonce =
+            typeof encrypted.nonce === 'string'
+              ? encrypted.nonce
+              : bytesToBase64Url(encrypted.nonce);
+          const gotNonce =
+            typeof returned.nonce === 'string'
+              ? returned.nonce
+              : bytesToBase64Url(returned.nonce);
+          if (wantNonce !== gotNonce) {
+            const decrypted = await sc.decryptRecord(normalizeRecordRow(returned), dek, {
+              slotToRecordType: slotToRecordType
+            });
+            const remotePayload = assertSyncedPayload(
+              opts.recordType || decrypted.record_type,
+              decrypted.payload
+            );
+            await persistUploadMetadata(
+              opts.recordId,
+              returned.record_version,
+              gotNonce,
+              remotePayload
+            );
+            return {
+              ok: true,
+              record: returned,
+              recordVersion: returned.record_version,
+              merged: true,
+              payload: remotePayload
+            };
+          }
         }
+        await persistUploadMetadata(
+          opts.recordId,
+          recordVersion,
+          recordNonce(encrypted),
+          payload
+        );
         return {
           ok: true,
-          record: res.body && res.body.record,
+          record: returned,
           recordVersion: recordVersion,
           merged: merged,
           payload: payload
@@ -1879,16 +1625,67 @@
       }
       const remote = await findRemoteRecord(session, opts.recordId);
       if (!remote) {
+        if (opts.restoreDeleted === true) throw SyncClientError('deleted_conflict');
         if (expected !== 0) throw SyncClientError('deleted_conflict');
         continue;
+      }
+      if (opts.restoreDeleted === true) {
+        if (remote.record_version === recordVersion) {
+          const wantNonce =
+            typeof encrypted.nonce === 'string'
+              ? encrypted.nonce
+              : bytesToBase64Url(encrypted.nonce);
+          const gotNonce =
+            typeof remote.nonce === 'string' ? remote.nonce : bytesToBase64Url(remote.nonce);
+          if (wantNonce === gotNonce) {
+            await persistUploadMetadata(opts.recordId, recordVersion, gotNonce, payload);
+            return {
+              ok: true,
+              record: remote,
+              recordVersion: recordVersion,
+              merged: false,
+              payload: payload
+            };
+          }
+          // Another device restored a different payload at the same version.
+          // Adopt the remote ciphertext; never keep the local payload as base.
+          const decrypted = await sc.decryptRecord(normalizeRecordRow(remote), dek, {
+            slotToRecordType: slotToRecordType
+          });
+          const remotePayload = assertSyncedPayload(
+            opts.recordType || decrypted.record_type,
+            decrypted.payload
+          );
+          await persistUploadMetadata(
+            opts.recordId,
+            remote.record_version,
+            gotNonce,
+            remotePayload
+          );
+          return {
+            ok: true,
+            record: remote,
+            recordVersion: remote.record_version,
+            merged: true,
+            payload: remotePayload
+          };
+        }
+        throw SyncClientError('conflict');
       }
       const decrypted = await sc.decryptRecord(normalizeRecordRow(remote), dek, {
         slotToRecordType: slotToRecordType
       });
       const remotePayload = decrypted.payload;
-      const bases = await loadBases();
-      const decision = mergePayloads(bases[opts.recordId], localPayload, remotePayload);
-      payload = decision.payload;
+      // Restore rewrite uploads run before the accepted restore payload is
+      // written as the durable merge base. Callers pass that payload here so a
+      // 409 still three-way merges instead of treating a missing base as conflict.
+      let mergeBase = opts.mergeBase;
+      if (!Object.prototype.hasOwnProperty.call(opts, 'mergeBase')) {
+        const bases = await loadBases();
+        mergeBase = bases[opts.recordId];
+      }
+      const decision = mergePayloads(mergeBase, localPayload, remotePayload);
+      payload = assertSyncedPayload(opts.recordType || decrypted.record_type, decision.payload);
       merged = decision.merged;
       recordType = opts.recordType || decrypted.record_type;
       schemaVersion =
@@ -1986,9 +1783,54 @@
         out.push(res.body[collectionKey][i]);
       }
       if (!res.body.next_cursor) break;
+      assertCursorAdvanced(cursor, res.body.next_cursor);
       cursor = res.body.next_cursor;
     }
     return out;
+  }
+
+  /**
+   * Page live records and server tombstones independently.
+   * Continuing only one list must not restart the other.
+   */
+  async function listRecordsAndTombstones(sessionOverride) {
+    const session = sessionOverride || (await requireBearer());
+    const records = [];
+    const tombstones = [];
+    let recordCursor = null;
+    let tombstoneCursor = null;
+    let needRecords = true;
+    let needTombstones = true;
+    while (needRecords || needTombstones) {
+      const params = ['limit=' + RECORD_PAGE_LIMIT];
+      if (needRecords && recordCursor) {
+        params.push('cursor=' + encodeURIComponent(recordCursor));
+      }
+      if (needTombstones && tombstoneCursor) {
+        params.push('tombstone_cursor=' + encodeURIComponent(tombstoneCursor));
+      }
+      const res = await apiRequest('GET', '/api/sync/records?' + params.join('&'), {
+        bearer: session.token
+      });
+      if (!res.ok || !res.body) throw SyncClientError('download_failed');
+      if (needRecords) {
+        if (!Array.isArray(res.body.records)) throw SyncClientError('download_failed');
+        for (let i = 0; i < res.body.records.length; i++) records.push(res.body.records[i]);
+        if (res.body.next_cursor) {
+          assertCursorAdvanced(recordCursor, res.body.next_cursor);
+          recordCursor = res.body.next_cursor;
+        } else needRecords = false;
+      }
+      if (needTombstones) {
+        const page = Array.isArray(res.body.tombstones) ? res.body.tombstones : [];
+        for (let i = 0; i < page.length; i++) tombstones.push(page[i]);
+        if (res.body.tombstone_next_cursor) {
+          assertCursorAdvanced(tombstoneCursor, res.body.tombstone_next_cursor);
+          tombstoneCursor = res.body.tombstone_next_cursor;
+        } else needTombstones = false;
+      }
+    }
+    return { records: records, tombstones: tombstones };
   }
 
   async function downloadKeyWraps() {
@@ -2014,7 +1856,12 @@
   }
 
   async function downloadRecords() {
-    return listAllPages('/api/sync/records', 'records', RECORD_PAGE_LIMIT);
+    const page = await listRecordsAndTombstones();
+    return page.records;
+  }
+
+  async function downloadRecordsAndServerTombstones() {
+    return listRecordsAndTombstones();
   }
 
   async function downloadAndDecryptRecords(opts) {
@@ -2029,7 +1876,9 @@
       deks = keys.deks;
       if (!opts.slotToRecordType) slotToRecordType = keys.slotToRecordType;
     }
-    const rows = await downloadRecords();
+    const rows = Array.isArray(opts.prefetchedRows)
+      ? opts.prefetchedRows
+      : (await downloadRecordsAndServerTombstones()).records;
     await assertStillUnlocked(startedGen);
     const versions = await loadVersions();
     const bases = await loadBases();
@@ -2155,21 +2004,39 @@
   async function forgetRecordType(recordType) {
     const meta = await loadMeta();
     if (!meta || !meta.record_ids || !meta.record_ids[recordType]) return { ok: true };
-    const recordId = meta.record_ids[recordType];
-    const bases = await loadBases();
-    if (Object.prototype.hasOwnProperty.call(bases, recordId)) {
-      delete bases[recordId];
-      await saveBases(bases);
-    }
-    const versions = await loadVersions();
-    const nonces = await loadNonces();
-    const tombstones = await loadTombstones();
-    tombstones[recordId] = {
-      version: versions[recordId] != null ? versions[recordId] : 0,
-      nonce: nonces[recordId] || null
-    };
-    await saveTombstones(tombstones);
+    if (!meta.account_id) throw SyncClientError('not_configured');
+    // One account-scoped write records the tombstone and recreate intent together.
+    await stateStore.forgetLocalRecord(meta.account_id, meta.record_ids[recordType]);
     return { ok: true };
+  }
+
+  function forgetPendingHas(forgetPending, recordId, accountId) {
+    if (
+      !forgetPending ||
+      !Array.isArray(forgetPending.record_ids) ||
+      forgetPending.record_ids.indexOf(recordId) === -1
+    ) {
+      return false;
+    }
+    if (
+      accountId &&
+      forgetPending.account_id &&
+      forgetPending.account_id !== accountId
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  function forgetPendingMatchesTombstone(forgetPending, recordId, accountId, serverTomb) {
+    if (!forgetPendingHas(forgetPending, recordId, accountId) || !serverTomb) return false;
+    const versions = forgetPending && forgetPending.versions;
+    if (!versions || typeof versions[recordId] !== 'number') return false;
+    return versions[recordId] === serverTomb.version;
+  }
+
+  async function clearForgetPendingRecord(recordId) {
+    await stateStore.removeForgetPendingRecord(recordId);
   }
 
   function randomRecordId() {
@@ -2199,7 +2066,16 @@
     const meta = (await loadMeta()) || {};
     const accountId = meta.account_id;
     const recordIds = meta.record_ids && typeof meta.record_ids === 'object' ? meta.record_ids : {};
-    const remote = await downloadAndDecryptRecords({ persistVersions: false });
+    const listed = await downloadRecordsAndServerTombstones();
+    const serverTombstones = merge.serverTombstoneMap(listed.tombstones);
+    const metaAfterList = await loadMeta();
+    if (!metaAfterList || !accountId || metaAfterList.account_id !== accountId) {
+      throw SyncClientError('not_configured');
+    }
+    const remote = await downloadAndDecryptRecords({
+      persistVersions: false,
+      prefetchedRows: listed.records
+    });
     await assertStillUnlocked(startedGen);
     const remoteByType = {};
     for (let i = 0; i < remote.length; i++) {
@@ -2215,28 +2091,109 @@
       tombstonesAtStart[startTombstoneIds[s]] = tombstones[startTombstoneIds[s]];
     }
     const nonces = await loadNonces();
+    let forgetPending = await stateStore.loadForgetPending();
+    if (
+      forgetPending &&
+      forgetPending.account_id &&
+      accountId &&
+      forgetPending.account_id !== accountId
+    ) {
+      // Only clear the stale marker we observed; a concurrent forget for the
+      // live account must not be wiped by an unconditional clear.
+      await stateStore.clearForgetPendingIfAccount(forgetPending.account_id);
+      forgetPending = await stateStore.loadForgetPending();
+      if (
+        forgetPending &&
+        forgetPending.account_id &&
+        forgetPending.account_id !== accountId
+      ) {
+        forgetPending = null;
+      }
+    }
     const session = await requireBearer();
     async function persistStoreProgress() {
       const latest = await loadMeta();
       if (!latest || !accountId || latest.account_id !== accountId) {
         throw SyncClientError('not_configured');
       }
-      const liveTombstones = await loadTombstones();
-      const liveIds = Object.keys(liveTombstones);
-      for (let t = 0; t < liveIds.length; t++) {
-        const id = liveIds[t];
-        if (tombstones[id] != null) continue;
-        const started = tombstonesAtStart[id];
-        if (started != null && sameTombstone(started, liveTombstones[id])) continue;
-        tombstones[id] = liveTombstones[id];
-        delete bases[id];
+      const saved = await stateStore.persistAccountProgress({
+        accountId: accountId,
+        versions: versions,
+        bases: bases,
+        localTombstones: tombstones,
+        tombstonesAtStart: tombstonesAtStart,
+        nonces: nonces,
+        metaPatch: { record_ids: recordIds }
+      });
+      if (saved && saved.localTombstones) {
+        const savedIds = Object.keys(saved.localTombstones);
+        for (let t = 0; t < savedIds.length; t++) {
+          const id = savedIds[t];
+          if (tombstones[id] != null) continue;
+          tombstones[id] = saved.localTombstones[id];
+          delete bases[id];
+        }
       }
-      await saveAccountMap(LOCAL_VERSIONS_KEY, versions, accountId);
-      await saveAccountMap(LOCAL_BASES_KEY, bases, accountId);
-      await saveAccountMap(LOCAL_TOMBSTONES_KEY, tombstones, accountId);
-      await saveAccountMap(LOCAL_NONCES_KEY, nonces, accountId);
-      latest.record_ids = recordIds;
-      await saveMeta(latest);
+      // Drop recreate intent once a record is live again (base present, no local tomb).
+      if (forgetPending && Array.isArray(forgetPending.record_ids)) {
+        const pendingIds = forgetPending.record_ids.slice();
+        for (let f = 0; f < pendingIds.length; f++) {
+          const id = pendingIds[f];
+          if (bases[id] != null && tombstones[id] == null) {
+            await clearForgetPendingRecord(id);
+          }
+        }
+        forgetPending = await stateStore.loadForgetPending();
+      }
+    }
+    async function adoptRestoreUpload(store, recordId, localValue, uploaded) {
+      // Apply the winning payload locally before advancing merge metadata so a
+      // crash cannot pair the peer base with the losing local value. A crash
+      // between upload and this adopt leaves a conflict on the next sync.
+      // If the store changed during the restore PUT, merge the in-flight edit
+      // onto the accepted restore (same as the ordinary upload path) so sync
+      // does not stick on conflict with no merge base.
+      let uploadedPayload =
+        uploaded.payload !== undefined ? uploaded.payload : localValue;
+      let uploadedVersion = uploaded.recordVersion;
+      let uploadedNonce = recordNonce(uploaded.record) || nonces[recordId];
+      await assertStillUnlocked(startedGen);
+      const currentAfterUpload = await readLocalStore(store.key);
+      let expectedLocal = localValue;
+      if (currentAfterUpload == null || !payloadsEqual(currentAfterUpload, localValue)) {
+        if (currentAfterUpload == null) throw SyncClientError('conflict');
+        let mergedAgain;
+        try {
+          mergedAgain = mergePayloads(localValue, currentAfterUpload, uploadedPayload).payload;
+        } catch (e) {
+          throw SyncClientError('conflict');
+        }
+        mergedAgain = assertSyncedPayload(store.recordType, mergedAgain);
+        const rewritten = await uploadRecordWithConflictMerge({
+          recordId: recordId,
+          dekSlot: store.slot,
+          recordType: store.recordType,
+          schemaVersion: 1,
+          payload: mergedAgain,
+          localPayload: mergedAgain,
+          expectedRecordVersion: uploadedVersion,
+          persistBase: false,
+          mergeBase: uploadedPayload
+        });
+        uploadedPayload = rewritten.payload !== undefined ? rewritten.payload : mergedAgain;
+        uploadedVersion = rewritten.recordVersion;
+        uploadedNonce = recordNonce(rewritten.record) || uploadedNonce;
+        expectedLocal = currentAfterUpload;
+      }
+      await commitLocalStore(store.key, expectedLocal, uploadedPayload);
+      versions[recordId] = uploadedVersion;
+      bases[recordId] = uploadedPayload;
+      delete tombstones[recordId];
+      nonces[recordId] = uploadedNonce;
+      await clearForgetPendingRecord(recordId);
+      forgetPending = await stateStore.loadForgetPending();
+      await persistStoreProgress();
+      return uploadedPayload;
     }
     const stores = await syncStores();
     for (let i = 0; i < stores.length; i++) {
@@ -2254,28 +2211,97 @@
           delete versions[knownId];
           delete bases[knownId];
           delete tombstones[knownId];
+          delete nonces[knownId];
           await persistStoreProgress();
         }
         continue;
       }
       if (!remoteRow && localValue != null) {
-        if (previouslySynced) {
-          const base = knownId ? bases[knownId] : undefined;
-          if (base === undefined || !payloadsEqual(localValue, base)) {
-            throw SyncClientError('conflict');
-          }
-          await commitLocalStore(store.key, localValue, null);
-          delete versions[knownId];
-          delete bases[knownId];
-          delete tombstones[knownId];
-          delete nonces[knownId];
-          await persistStoreProgress();
-          continue;
-        }
         const recordId =
           recordIds[store.recordType] ||
+          knownId ||
           (accountId ? await recordIdForStore(accountId, store.recordType) : randomRecordId());
         recordIds[store.recordType] = recordId;
+        const serverTomb = serverTombstones[recordId];
+        if (previouslySynced) {
+          const base = bases[recordId];
+          // Stale local copy matching the deleted server version: honor the
+          // remote deletion. Do not resurrect another device's delete.
+          if (base !== undefined && payloadsEqual(localValue, base)) {
+            await commitLocalStore(store.key, localValue, null);
+            delete versions[recordId];
+            delete bases[recordId];
+            delete tombstones[recordId];
+            delete nonces[recordId];
+            // Keep recreate intent so a later local profile can restore_deleted
+            // against the server tombstone without an extra forgetRecordType.
+            await stateStore.addForgetPendingRecord(
+              accountId,
+              recordId,
+              serverTomb ? serverTomb.version : null
+            );
+            forgetPending = await stateStore.loadForgetPending();
+            await persistStoreProgress();
+            continue;
+          }
+          // Intentional recreate: forgetPending, or a local tombstone that still
+          // matches the current server tombstone version (not a newer peer delete).
+          const localTomb = tombstones[recordId];
+          const recreateIntent =
+            forgetPendingMatchesTombstone(forgetPending, recordId, accountId, serverTomb) ||
+            (localTomb != null &&
+              serverTomb != null &&
+              localTomb.version === serverTomb.version);
+          if (recreateIntent && serverTomb) {
+            const uploaded = await uploadRecordWithConflictMerge({
+              recordId: recordId,
+              dekSlot: store.slot,
+              recordType: store.recordType,
+              schemaVersion: 1,
+              payload: localValue,
+              expectedRecordVersion: serverTomb.version,
+              restoreDeleted: true,
+              persistBase: false
+            });
+            await assertStillUnlocked(startedGen);
+            // Drop recreate intent as soon as the server accepts restore_deleted
+            // so a crash before local adopt cannot resurrect a later peer delete.
+            await clearForgetPendingRecord(recordId);
+            delete tombstones[recordId];
+            forgetPending = await stateStore.loadForgetPending();
+            await adoptRestoreUpload(store, recordId, localValue, uploaded);
+            continue;
+          }
+          throw SyncClientError('conflict');
+        }
+        // Require explicit recreate intent even when this device has no local
+        // sync progress, so an interrupted restore cannot undo a newer delete.
+        const localTomb = tombstones[recordId];
+        if (
+          serverTomb &&
+          (forgetPendingMatchesTombstone(forgetPending, recordId, accountId, serverTomb) ||
+            (localTomb != null && localTomb.version === serverTomb.version))
+        ) {
+          const uploaded = await uploadRecordWithConflictMerge({
+            recordId: recordId,
+            dekSlot: store.slot,
+            recordType: store.recordType,
+            schemaVersion: 1,
+            payload: localValue,
+            expectedRecordVersion: serverTomb.version,
+            restoreDeleted: true,
+            persistBase: false
+          });
+          await assertStillUnlocked(startedGen);
+          await clearForgetPendingRecord(recordId);
+          delete tombstones[recordId];
+          forgetPending = await stateStore.loadForgetPending();
+          await adoptRestoreUpload(store, recordId, localValue, uploaded);
+          continue;
+        }
+        // A live tombstone can only be recreated by restore_deleted with the
+        // observed tombstone version. Do not fall through to a fresh create.
+        if (serverTomb) throw SyncClientError('conflict');
         const uploaded = await uploadRecordWithConflictMerge({
           recordId: recordId,
           dekSlot: store.slot,
@@ -2294,25 +2320,20 @@
       }
       if (remoteRow && localValue == null) {
         const tombstoned = tombstones[remoteRow.record_id] != null;
-        if (tombstoned && remoteRecreatedAfterDelete(tombstones[remoteRow.record_id], remoteRow)) {
-          const restored = assertSyncedPayload(store.recordType, remoteRow.payload);
-          await commitLocalStore(store.key, null, restored);
-          versions[remoteRow.record_id] = remoteRow.record_version;
-          bases[remoteRow.record_id] = restored;
-          nonces[remoteRow.record_id] = remoteRow.nonce;
-          delete tombstones[remoteRow.record_id];
-          await persistStoreProgress();
-          continue;
-        }
-        if (tombstoned && !remoteMatchesTombstone(tombstones[remoteRow.record_id], remoteRow)) {
-          throw SyncClientError('conflict');
-        }
-        if (previouslySynced || bases[remoteRow.record_id] != null || tombstoned) {
-          const base = bases[remoteRow.record_id];
-          const remoteUnchanged =
-            (base !== undefined && payloadsEqual(remoteRow.payload, base)) ||
-            (tombstoned && remoteMatchesTombstone(tombstones[remoteRow.record_id], remoteRow));
-          if (!remoteUnchanged) throw SyncClientError('conflict');
+        // DELETE only with explicit local delete intent: a local tombstone
+        // that still matches the live remote row. A missing local value and
+        // a saved base are not delete intent. Do not adopt a peer recreate.
+        if (tombstoned && remoteMatchesTombstone(tombstones[remoteRow.record_id], remoteRow)) {
+          // Bind recreate intent to the version this delete will tombstone
+          // before the request, so a crash after the delete still matches.
+          if (forgetPendingHas(forgetPending, remoteRow.record_id, accountId)) {
+            await stateStore.addForgetPendingRecord(
+              accountId,
+              remoteRow.record_id,
+              remoteRow.record_version
+            );
+            forgetPending = await stateStore.loadForgetPending();
+          }
           await deleteRemoteRecord(session, remoteRow.record_id, remoteRow.record_version);
           delete versions[remoteRow.record_id];
           delete bases[remoteRow.record_id];
@@ -2320,6 +2341,14 @@
           delete nonces[remoteRow.record_id];
           await persistStoreProgress();
           continue;
+        }
+        if (
+          tombstoned ||
+          forgetPendingHas(forgetPending, remoteRow.record_id, accountId) ||
+          previouslySynced ||
+          bases[remoteRow.record_id] != null
+        ) {
+          throw SyncClientError('conflict');
         }
         await assertStillUnlocked(startedGen);
         await commitLocalStore(
@@ -2339,10 +2368,14 @@
         bases[remoteRow.record_id] = remoteRow.payload;
         nonces[remoteRow.record_id] = remoteRow.nonce;
         delete tombstones[remoteRow.record_id];
+        await clearForgetPendingRecord(remoteRow.record_id);
+        forgetPending = await stateStore.loadForgetPending();
         await persistStoreProgress();
         continue;
       }
       const tombstoned = tombstones[remoteRow.record_id] != null;
+      // An unsynced local recreation must not be overwritten by a peer restore.
+      // Surface conflict and keep the local profile plus recreate intent.
       let nextPayload;
       if (tombstoned && bases[remoteRow.record_id] === undefined) {
         if (!remoteMatchesTombstone(tombstones[remoteRow.record_id], remoteRow)) {
@@ -2389,9 +2422,10 @@
           recordType: store.recordType,
           schemaVersion: remoteRow.schema_version || 1,
           payload: mergedAgain,
-          localPayload: currentAfterUpload,
+          localPayload: mergedAgain,
           expectedRecordVersion: uploadedVersion,
-          persistBase: false
+          persistBase: false,
+          mergeBase: uploadedPayload
         });
         uploadedPayload = rewritten.payload !== undefined ? rewritten.payload : mergedAgain;
         uploadedVersion = rewritten.recordVersion;
@@ -2434,24 +2468,141 @@
     };
   }
 
+  async function loadDeletePending() {
+    return stateStore.loadDeletePending();
+  }
+
+  async function saveDeletePending(accountId, opts) {
+    await stateStore.saveDeletePending(accountId, opts);
+  }
+
+  async function clearDeletePending() {
+    await stateStore.clearDeletePending();
+  }
+
+  async function finishConfirmedLocalPurge(note, accountId) {
+    await saveDeletePending(accountId, { confirmed: true });
+    await clearBearer();
+    let journalError = null;
+    try {
+      await clearRotationRollback();
+    } catch (e) {
+      journalError = e;
+    }
+    await clearMeta();
+    if (vault.rollbackRecoveryRotation) {
+      await vault.rollbackRecoveryRotation({});
+    }
+    if (journalError) throw journalError;
+    await clearDeletePending();
+    await stateStore.clearDeleteAttempt();
+    return {
+      ok: true,
+      note:
+        note ||
+        'Live synced ciphertext for this account was deleted. Server backups and point-in-time recovery history are not claimed erased.'
+    };
+  }
+
+  async function pendingDeleteApplies(pending) {
+    if (!pending) return false;
+    const meta = await loadMeta();
+    const current = meta && meta.account_id ? meta.account_id : null;
+    if (!current || !pending.account_id) return !current;
+    return current === pending.account_id;
+  }
+
+  async function settleInterruptedDeletePending() {
+    const pending = await loadDeletePending();
+    if (!pending) return null;
+    if (pending.confirmed && (await pendingDeleteApplies(pending))) {
+      return finishConfirmedLocalPurge(
+        'Local sync copy cleared. Server account was already gone.',
+        pending.account_id
+      );
+    }
+    await clearDeletePending();
+    return null;
+  }
+
+  /**
+   * After a lost DELETE response, confirm wipe with saved account_id + proof
+   * (sessionless probe path). Returns a finished purge result, or null when the
+   * server still has the account and a live session delete is still needed.
+   */
+  async function confirmSavedDeleteAttempt(opts) {
+    const attempt = await stateStore.loadDeleteAttempt();
+    if (!attempt || !attempt.account_id || !attempt.auth_subject) return null;
+    if (!opts || !opts.recoveryKey) throw SyncClientError('recovery_required');
+    const meta = await loadMeta();
+    const currentAccountId = meta && meta.account_id ? meta.account_id : null;
+    // A stale attempt for a previous account must not purge a newly registered
+    // account that shares the same recovery key.
+    if (currentAccountId && currentAccountId !== attempt.account_id) {
+      await stateStore.clearDeleteAttempt();
+      return null;
+    }
+    const authProof = await deriveProofB64(opts.recoveryKey);
+    let authSubject = attempt.auth_subject;
+    let res = await apiRequest('DELETE', '/api/sync/account', {
+      body: {
+        account_id: attempt.account_id,
+        auth_subject: authSubject,
+        auth_proof: authProof
+      }
+    });
+    if (!res.ok && res.status === 401) {
+      const derived = await deriveSubjectFromRecovery(opts.recoveryKey);
+      if (derived && derived !== authSubject) {
+        res = await apiRequest('DELETE', '/api/sync/account', {
+          body: {
+            account_id: attempt.account_id,
+            auth_subject: derived,
+            auth_proof: authProof
+          }
+        });
+        if (res.ok) authSubject = derived;
+      }
+    }
+    if (res.ok) {
+      return finishConfirmedLocalPurge(
+        'Local sync copy cleared. Server account was already gone.',
+        attempt.account_id
+      );
+    }
+    // Account still live or proof rejected - keep the attempt for a later
+    // authenticated wipe; caller may proceed with requireBearer().
+    if (res.status === 401 || res.status === 400) return null;
+    throw SyncClientError(res.status === 429 ? 'rate_limited' : 'delete_failed');
+  }
+
   /**
    * Delete synced data: bearer + auth_proof confirmation.
    * UI copy must NOT claim server backups/PITR are erased.
+   * After the server wipe succeeds, a confirmed marker covers a crash during
+   * the local purge so login/retry finishes idempotently.
    */
   async function deleteSyncedData(opts) {
     assertEnabled();
     opts = opts || {};
     if (!opts.recoveryKey) throw SyncClientError('recovery_required');
+    const settled = await settleInterruptedDeletePending();
+    if (settled) return settled;
+    const confirmedAttempt = await confirmSavedDeleteAttempt(opts);
+    if (confirmedAttempt) return confirmedAttempt;
     const session = await requireBearer();
     const meta = await loadMeta();
     if (!meta || !meta.auth_subject) throw SyncClientError('not_configured');
+    const accountId = meta.account_id;
+    await stateStore.saveDeleteAttempt(accountId, meta.auth_subject);
     const authProof = await deriveProofB64(opts.recoveryKey);
     let authSubject = meta.auth_subject;
     let res = await apiRequest('DELETE', '/api/sync/account', {
       bearer: session.token,
       body: {
         auth_subject: authSubject,
-        auth_proof: authProof
+        auth_proof: authProof,
+        account_id: accountId
       }
     });
     if (!res.ok && res.status === 401) {
@@ -2461,7 +2612,8 @@
           bearer: session.token,
           body: {
             auth_subject: derived,
-            auth_proof: authProof
+            auth_proof: authProof,
+            account_id: accountId
           }
         });
         if (retry.ok) {
@@ -2473,18 +2625,18 @@
       }
     }
     if (!res.ok) {
+      // Keep deleteAttempt when the outcome is ambiguous (network / 5xx). Only
+      // clear on a definitive client error so a lost success can still confirm.
+      if (res.status === 401 || res.status === 400 || res.status === 404) {
+        await stateStore.clearDeleteAttempt();
+      }
       throw SyncClientError(res.status === 401 ? 'unauthorized' : 'delete_failed');
     }
-    await clearBearer();
-    await clearMeta();
-    await clearRotationRollback();
-    if (vault.rollbackRecoveryRotation) {
-      await vault.rollbackRecoveryRotation({});
-    }
-    return {
-      ok: true,
-      note: 'Live synced ciphertext for this account was deleted. Server backups and point-in-time recovery history are not claimed erased.'
-    };
+    await saveDeletePending(accountId, { confirmed: true });
+    return finishConfirmedLocalPurge(
+      'Live synced ciphertext for this account was deleted. Server backups and point-in-time recovery history are not claimed erased.',
+      accountId
+    );
   }
 
   async function status() {
@@ -2812,6 +2964,7 @@
 
   CSI.syncClient = {
     META_KEY: META_KEY,
+    STATE_KEY: STATE_KEY,
     BEARER_SESSION_KEY: BEARER_SESSION_KEY,
     LOCAL_VERSIONS_KEY: LOCAL_VERSIONS_KEY,
     DEFAULT_API_BASE: DEFAULT_API_BASE,
@@ -2833,6 +2986,7 @@
     downloadKeyWraps: downloadKeyWraps,
     downloadDekWraps: downloadDekWraps,
     downloadRecords: downloadRecords,
+    downloadRecordsAndServerTombstones: downloadRecordsAndServerTombstones,
     downloadAndDecryptRecords: downloadAndDecryptRecords,
     exportPlaintextBundle: exportPlaintextBundle,
     deleteSyncedData: deleteSyncedData,
@@ -2855,11 +3009,29 @@
       },
       loadBearer: loadBearer,
       loadMeta: loadMeta,
+      loadState: function () {
+        return stateStore.loadState();
+      },
+      loadDeletePending: loadDeletePending,
+      saveDeletePending: saveDeletePending,
+      loadDeleteAttempt: function () {
+        return stateStore.loadDeleteAttempt();
+      },
+      saveDeleteAttempt: function (accountId, authSubject) {
+        return stateStore.saveDeleteAttempt(accountId, authSubject);
+      },
+      loadRotationRollback: loadRotationRollback,
+      saveRotationRollback: saveRotationRollback,
+      patchRotationRollback: patchRotationRollback,
+      rollbackFailedRotation: rollbackFailedRotation,
+      deleteUploadedRotationWraps: deleteUploadedRotationWraps,
+      restorePreRotationRecords: restorePreRotationRecords,
       mergePayloads: mergePayloads,
       clearBearer: clearBearer,
       clearMeta: clearMeta,
       deriveProofB64: deriveProofB64,
-      bytesToBase64Url: bytesToBase64Url
+      bytesToBase64Url: bytesToBase64Url,
+      downloadRecordsAndServerTombstones: downloadRecordsAndServerTombstones
     }
   };
 })(typeof globalThis !== 'undefined' ? globalThis : this);

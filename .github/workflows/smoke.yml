@@ -47,8 +47,11 @@ jobs:
           cache-dependency-path: web/package-lock.json
 
       # scripts/smoke-license-handoff.mjs loads typescript from web/node_modules.
+      # Smoke does not need Chromium; skip the Puppeteer browser download.
       - name: Install web dependencies
         working-directory: web
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: "true"
         run: npm ci
 
       - name: Apply sync migrations to CI Postgres
@@ -68,3 +71,59 @@ jobs:
             node "${script}"
           done
           echo "All ${#scripts[@]} smoke script(s) passed"
+
+  e2e-sync-chrome:
+    name: Chrome sync e2e
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SYNC_CI_ADMIN_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+      SYNC_DATABASE_URL: postgres://sync_app:sync_app_ci@127.0.0.1:5432/cannabissage_sync_ci
+      SYNC_CURSOR_HMAC_SECRET: ci-sync-cursor-hmac
+      # Puppeteer downloads Chromium; headed extensions need a display.
+      DISPLAY: ":99"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install web dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Apply sync migrations to CI Postgres
+        run: node web/scripts/apply-sync-schema-ci.mjs
+
+      - name: Start Xvfb
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb
+          # Redirect stdio so the background server does not keep this step open.
+          Xvfb :99 -screen 0 1280x800x24 >/tmp/xvfb.log 2>&1 &
+          sleep 1
+
+      - name: Run Chrome sync e2e
+        run: node scripts/e2e-sync-chrome.mjs
+

@@ -25,6 +25,8 @@ importScripts(
   'lib/csi-storage.js',
   'lib/csi-sync-crypto.js',
   'lib/csi-sync-vault.js',
+  'lib/csi-sync-client-state.js',
+  'lib/csi-sync-client-merge.js',
   'lib/csi-sync-client.js'
 );
 

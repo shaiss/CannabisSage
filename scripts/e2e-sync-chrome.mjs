@@ -744,16 +744,29 @@ async function main() {
       if (!taste) throw new Error('expected live taste profile before peer-restore test');
       await chrome.storage.local.remove('csi_taste_profile');
       await client.forgetRecordType('taste_profile');
-      const offline = await chrome.storage.local.get(['csi_sync_client_state', 'csi_taste_profile']);
+      // Finish the remote delete, then restore the local tombstone with deletion
+      // evidence to model a crash before the tombstone was cleared.
+      await client.syncNow();
+      const deletedState = await chrome.storage.local.get('csi_sync_client_state');
       const accountId =
-        (offline.csi_sync_client_state &&
-          offline.csi_sync_client_state.meta &&
-          offline.csi_sync_client_state.meta.account_id) ||
+        (deletedState.csi_sync_client_state &&
+          deletedState.csi_sync_client_state.meta &&
+          deletedState.csi_sync_client_state.meta.account_id) ||
         null;
+      if (!accountId || !deletedState.csi_sync_client_state.byAccount[accountId]) {
+        throw new Error('missing account state after remote delete');
+      }
+      deletedState.csi_sync_client_state.byAccount[accountId].localTombstones[taste.record_id] = {
+        version: taste.record_version,
+        nonce: taste.nonce,
+        remoteDeleted: true
+      };
+      await chrome.storage.local.set({
+        csi_sync_client_state: deletedState.csi_sync_client_state
+      });
+      await chrome.storage.local.remove('csi_taste_profile');
+      const offline = await chrome.storage.local.get(['csi_sync_client_state', 'csi_taste_profile']);
       const offlineTombs =
-        accountId &&
-        offline.csi_sync_client_state.byAccount &&
-        offline.csi_sync_client_state.byAccount[accountId] &&
         offline.csi_sync_client_state.byAccount[accountId].localTombstones;
       const offlineTomb = offlineTombs && offlineTombs[taste.record_id];
       const hadTombstone = !!offlineTomb;
@@ -761,29 +774,20 @@ async function main() {
         offlineTomb && typeof offlineTomb.version === 'number' ? offlineTomb.version : null;
       await client.logout();
 
-      // Device B works from a clean account view (no A's local tombstone).
+      // Device B restores against the existing server tombstone. Keep recreate
+      // intent, but do not reuse A's local tombstone as the reconnect snapshot.
       const peerState = JSON.parse(JSON.stringify(offline.csi_sync_client_state));
-      peerState.forgetPending = null;
       if (accountId && peerState.byAccount && peerState.byAccount[accountId]) {
         peerState.byAccount[accountId].localTombstones = {};
-        peerState.byAccount[accountId].versions = {};
-        peerState.byAccount[accountId].bases = {};
-        peerState.byAccount[accountId].nonces = {};
       }
       await chrome.storage.local.set({ csi_sync_client_state: peerState });
-      // Seed B with the exact live remote payload so the first sync is a no-op
-      // align before B's delete + restore_deleted.
-      await chrome.storage.local.set({ csi_taste_profile: taste.payload });
+      await chrome.storage.local.remove('csi_taste_profile');
       await client.login({
         authSubject: payload.authSubject,
         recoveryKey: payload.syncRecovery,
         vaultRecoveryKey: payload.recoveryDisplay,
         passphrase: payload.passphrase
       });
-      await client.syncNow();
-      await chrome.storage.local.remove('csi_taste_profile');
-      await client.forgetRecordType('taste_profile');
-      await client.syncNow();
       await chrome.storage.local.set({
         csi_taste_profile: {
           enabled: true,

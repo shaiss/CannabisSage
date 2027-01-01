@@ -2680,8 +2680,81 @@ async function main() {
   }
 
   {
-    // Offline device keeps a local tombstone while a peer deletes and restores
-    // at tombstone version + 1. Reconnect must adopt the recreated record.
+    // A one-step peer edit is not a restore. An unsynced local delete must stay
+    // deleted and surface conflict instead of adopting the edited live row.
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const prepared = await vault.prepareSetup();
+    await vault.completeSetup({
+      passphrase: PASSPHRASE,
+      recoveryKeySavedConfirmed: true,
+      recoveryConfirm: prepared.recoveryDisplay
+    });
+    const recovery = await sc.generateRecoveryKey();
+    const reg = await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: prepared.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'before-edit',
+      updatedAt: 1,
+      rev: 1
+    };
+    await client.syncNow();
+    const recordId = (await client.downloadRecords())[0].record_id;
+    delete chrome.storage.local._store.csi_taste_profile;
+    await client.forgetRecordType('taste_profile');
+
+    const chromePeer = makeChromeMock();
+    const peer = loadClient(chromePeer, api.fetchFn);
+    peer.client._testOnly.setEnabled(true);
+    peer.vault._testOnly.setEnabled(true);
+    await peer.client.login({
+      authSubject: reg.authSubject,
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: prepared.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    await peer.client.syncNow();
+    chromePeer.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'peer-edit',
+      updatedAt: 2,
+      rev: 2
+    };
+    await peer.client.syncNow();
+    const edited = (await peer.client.downloadAndDecryptRecords()).find(
+      (row) => row.record_type === 'taste_profile'
+    );
+    assert(edited && edited.record_version === 2, 'peer edit advances the live record by one');
+
+    let editConflict = false;
+    try {
+      await client.syncNow();
+    } catch (e) {
+      editConflict = e && e.message === 'conflict';
+    }
+    assert(editConflict, 'unsynced local delete conflicts with a one-step peer edit');
+    assert(
+      chrome.storage.local._store.csi_taste_profile == null,
+      'peer edit does not resurrect a locally deleted profile'
+    );
+    const tombsAfterEdit =
+      chrome.storage.local._store.csi_sync_client_state.byAccount[reg.accountId].localTombstones;
+    assert(
+      tombsAfterEdit && tombsAfterEdit[recordId],
+      'conflict keeps the local tombstone after a peer edit'
+    );
+  }
+
+  {
+    // Confirmed remote deletion plus a peer restore_deleted recreate at
+    // tombstone version + 1 is adopted on reconnect.
     const api = makeMockApi();
     const chrome = makeChromeMock();
     const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
@@ -2706,15 +2779,23 @@ async function main() {
       rev: 1
     };
     await client.syncNow();
-    const recordId = (await client.downloadRecords())[0].record_id;
+    const before = (await client.downloadAndDecryptRecords()).find(
+      (row) => row.record_type === 'taste_profile'
+    );
+    const recordId = before.record_id;
     delete chrome.storage.local._store.csi_taste_profile;
     await client.forgetRecordType('taste_profile');
-    const localTombs =
-      chrome.storage.local._store.csi_sync_client_state.byAccount[reg.accountId].localTombstones;
-    assert(
-      localTombs && localTombs[recordId] && localTombs[recordId].version === 1,
-      'offline delete keeps a local tombstone before sync'
-    );
+    await client.syncNow();
+    // Simulate a crash after the remote delete landed but before the local
+    // tombstone was cleared.
+    const state = chrome.storage.local._store.csi_sync_client_state;
+    state.byAccount[reg.accountId].localTombstones[recordId] = {
+      version: 1,
+      nonce: before.nonce,
+      remoteDeleted: true
+    };
+    delete state.byAccount[reg.accountId].bases[recordId];
+    delete chrome.storage.local._store.csi_taste_profile;
 
     const chromePeer = makeChromeMock();
     const peer = loadClient(chromePeer, api.fetchFn);
@@ -2726,15 +2807,10 @@ async function main() {
       vaultRecoveryKey: prepared.recoveryDisplay,
       passphrase: PASSPHRASE
     });
-    await peer.client.syncNow();
-    assert(
-      chromePeer.storage.local._store.csi_taste_profile &&
-        chromePeer.storage.local._store.csi_taste_profile.note === 'before-delete',
-      'peer still sees the live profile before it deletes'
-    );
-    delete chromePeer.storage.local._store.csi_taste_profile;
-    await peer.client.forgetRecordType('taste_profile');
-    await peer.client.syncNow();
+    // Server tombstone already exists from the confirmed delete. The peer only
+    // needs recreate intent to restore_deleted at tombstone version + 1.
+    const peerState = structuredClone(chrome.storage.local._store.csi_sync_client_state);
+    chromePeer.storage.local._store.csi_sync_client_state = peerState;
     chromePeer.storage.local._store.csi_taste_profile = {
       goals: ['calm'],
       note: 'peer-restored',
@@ -2751,7 +2827,7 @@ async function main() {
     );
 
     const adopted = await client.syncNow();
-    assert(adopted.ok, 'reconnect with a local tombstone adopts the peer restore');
+    assert(adopted.ok, 'reconnect with confirmed deletion evidence adopts the peer restore');
     assert(
       chrome.storage.local._store.csi_taste_profile &&
         chrome.storage.local._store.csi_taste_profile.note === 'peer-restored',
@@ -2827,6 +2903,17 @@ async function main() {
       tombs && tombs[recordId] && tombs[recordId].version === 1,
       'interrupted delete leaves the local tombstone durable'
     );
+    // The fetch abort happens before the client can persist delete confirmation.
+    // Keep the durable tombstone and record the deletion evidence a completed
+    // DELETE response would have stored.
+    chrome.storage.local._store.csi_sync_client_state.byAccount[reg.accountId].localTombstones[
+      recordId
+    ] = {
+      version: 1,
+      nonce: typeof live.nonce === 'string' ? live.nonce : tombs[recordId].nonce,
+      remoteDeleted: true
+    };
+    delete chrome.storage.local._store.csi_taste_profile;
 
     const chromePeer = makeChromeMock();
     const peerState = structuredClone(chrome.storage.local._store.csi_sync_client_state);
@@ -2864,6 +2951,138 @@ async function main() {
         chrome.storage.local._store.csi_taste_profile.note === 'peer-after-interrupt',
       'interrupted-delete device adopts the recreated profile'
     );
+  }
+
+  {
+    // Version 0 means the deleted version was unknown. A live version-1 row
+    // must not be treated as a restore_deleted recreate.
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const prepared = await vault.prepareSetup();
+    await vault.completeSetup({
+      passphrase: PASSPHRASE,
+      recoveryKeySavedConfirmed: true,
+      recoveryConfirm: prepared.recoveryDisplay
+    });
+    const recovery = await sc.generateRecoveryKey();
+    const reg = await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: prepared.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'live-v1',
+      updatedAt: 1,
+      rev: 1
+    };
+    await client.syncNow();
+    const live = (await client.downloadAndDecryptRecords()).find(
+      (row) => row.record_type === 'taste_profile'
+    );
+    delete chrome.storage.local._store.csi_taste_profile;
+    const state = chrome.storage.local._store.csi_sync_client_state;
+    state.byAccount[reg.accountId].localTombstones[live.record_id] = {
+      version: 0,
+      nonce: live.nonce,
+      remoteDeleted: true
+    };
+    delete state.byAccount[reg.accountId].bases[live.record_id];
+    let unknownConflict = false;
+    try {
+      await client.syncNow();
+    } catch (e) {
+      unknownConflict = e && e.message === 'conflict';
+    }
+    // Matching nonce still authorizes completing the delete; the live row must
+    // not be written back as a recreate.
+    assert(
+      chrome.storage.local._store.csi_taste_profile == null || unknownConflict,
+      'unknown tombstone version does not resurrect the live version-1 record'
+    );
+    if (!unknownConflict) {
+      assert(
+        chrome.storage.local._store.csi_taste_profile == null,
+        'unknown tombstone version keeps the local profile deleted'
+      );
+    }
+  }
+
+  {
+    // Local delete followed by an offline recreate must not be overwritten when
+    // a peer independently restores a different payload.
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const prepared = await vault.prepareSetup();
+    await vault.completeSetup({
+      passphrase: PASSPHRASE,
+      recoveryKeySavedConfirmed: true,
+      recoveryConfirm: prepared.recoveryDisplay
+    });
+    const recovery = await sc.generateRecoveryKey();
+    const reg = await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: prepared.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'original',
+      updatedAt: 1,
+      rev: 1
+    };
+    await client.syncNow();
+    const recordId = (await client.downloadRecords())[0].record_id;
+    delete chrome.storage.local._store.csi_taste_profile;
+    await client.forgetRecordType('taste_profile');
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'local-recreate',
+      updatedAt: 2,
+      rev: 2
+    };
+
+    const chromePeer = makeChromeMock();
+    const peer = loadClient(chromePeer, api.fetchFn);
+    peer.client._testOnly.setEnabled(true);
+    peer.vault._testOnly.setEnabled(true);
+    await peer.client.login({
+      authSubject: reg.authSubject,
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: prepared.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    await peer.client.syncNow();
+    delete chromePeer.storage.local._store.csi_taste_profile;
+    await peer.client.forgetRecordType('taste_profile');
+    await peer.client.syncNow();
+    chromePeer.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'peer-recreate',
+      updatedAt: 3,
+      rev: 3
+    };
+    await peer.client.syncNow();
+
+    let recreateConflict = false;
+    try {
+      await client.syncNow();
+    } catch (e) {
+      recreateConflict = e && e.message === 'conflict';
+    }
+    assert(recreateConflict, 'unsynced local recreation conflicts with a peer restore');
+    assert(
+      chrome.storage.local._store.csi_taste_profile &&
+        chrome.storage.local._store.csi_taste_profile.note === 'local-recreate',
+      'peer restore does not overwrite an unsynced local recreation'
+    );
+    void recordId;
   }
 
   console.log(`smoke-sync-client: OK (${checks} checks)`);

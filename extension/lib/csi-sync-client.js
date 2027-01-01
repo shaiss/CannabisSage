@@ -2196,63 +2196,94 @@
       return uploadedPayload;
     }
     const stores = await syncStores();
+    let storeConflict = false;
     for (let i = 0; i < stores.length; i++) {
       await assertStillUnlocked(startedGen);
-      const store = stores[i];
-      const localValue = await readLocalStore(store.key);
-      const remoteRow = remoteByType[store.recordType];
-      const knownId = recordIds[store.recordType];
-      const previouslySynced = !!(
-        knownId &&
-        (versions[knownId] != null || bases[knownId] != null || tombstones[knownId] != null)
-      );
-      if (!remoteRow && localValue == null) {
-        if (knownId) {
-          delete versions[knownId];
-          delete bases[knownId];
-          delete tombstones[knownId];
-          delete nonces[knownId];
-          await persistStoreProgress();
-        }
-        continue;
-      }
-      if (!remoteRow && localValue != null) {
-        const recordId =
-          recordIds[store.recordType] ||
-          knownId ||
-          (accountId ? await recordIdForStore(accountId, store.recordType) : randomRecordId());
-        recordIds[store.recordType] = recordId;
-        const serverTomb = serverTombstones[recordId];
-        if (previouslySynced) {
-          const base = bases[recordId];
-          // Stale local copy matching the deleted server version: honor the
-          // remote deletion. Do not resurrect another device's delete.
-          if (base !== undefined && payloadsEqual(localValue, base)) {
-            await commitLocalStore(store.key, localValue, null);
-            delete versions[recordId];
-            delete bases[recordId];
-            delete tombstones[recordId];
-            delete nonces[recordId];
-            // Keep recreate intent so a later local profile can restore_deleted
-            // against the server tombstone without an extra forgetRecordType.
-            await stateStore.addForgetPendingRecord(
-              accountId,
-              recordId,
-              serverTomb ? serverTomb.version : null
-            );
-            forgetPending = await stateStore.loadForgetPending();
+      try {
+        const store = stores[i];
+        const localValue = await readLocalStore(store.key);
+        const remoteRow = remoteByType[store.recordType];
+        const knownId = recordIds[store.recordType];
+        const previouslySynced = !!(
+          knownId &&
+          (versions[knownId] != null || bases[knownId] != null || tombstones[knownId] != null)
+        );
+        if (!remoteRow && localValue == null) {
+          if (knownId) {
+            delete versions[knownId];
+            delete bases[knownId];
+            delete tombstones[knownId];
+            delete nonces[knownId];
             await persistStoreProgress();
-            continue;
           }
-          // Intentional recreate: forgetPending, or a local tombstone that still
-          // matches the current server tombstone version (not a newer peer delete).
+          continue;
+        }
+        if (!remoteRow && localValue != null) {
+          const recordId =
+            recordIds[store.recordType] ||
+            knownId ||
+            (accountId ? await recordIdForStore(accountId, store.recordType) : randomRecordId());
+          recordIds[store.recordType] = recordId;
+          const serverTomb = serverTombstones[recordId];
+          if (previouslySynced) {
+            const base = bases[recordId];
+            // Stale local copy matching the deleted server version: honor the
+            // remote deletion. Do not resurrect another device's delete.
+            if (base !== undefined && payloadsEqual(localValue, base)) {
+              await commitLocalStore(store.key, localValue, null);
+              delete versions[recordId];
+              delete bases[recordId];
+              delete tombstones[recordId];
+              delete nonces[recordId];
+              // Keep recreate intent so a later local profile can restore_deleted
+              // against the server tombstone without an extra forgetRecordType.
+              await stateStore.addForgetPendingRecord(
+                accountId,
+                recordId,
+                serverTomb ? serverTomb.version : null
+              );
+              forgetPending = await stateStore.loadForgetPending();
+              await persistStoreProgress();
+              continue;
+            }
+            // Intentional recreate: forgetPending, or a local tombstone that still
+            // matches the current server tombstone version (not a newer peer delete).
+            const localTomb = tombstones[recordId];
+            const recreateIntent =
+              forgetPendingMatchesTombstone(forgetPending, recordId, accountId, serverTomb) ||
+              (localTomb != null &&
+                serverTomb != null &&
+                localTomb.version === serverTomb.version);
+            if (recreateIntent && serverTomb) {
+              const uploaded = await uploadRecordWithConflictMerge({
+                recordId: recordId,
+                dekSlot: store.slot,
+                recordType: store.recordType,
+                schemaVersion: 1,
+                payload: localValue,
+                expectedRecordVersion: serverTomb.version,
+                restoreDeleted: true,
+                persistBase: false
+              });
+              await assertStillUnlocked(startedGen);
+              // Drop recreate intent as soon as the server accepts restore_deleted
+              // so a crash before local adopt cannot resurrect a later peer delete.
+              await clearForgetPendingRecord(recordId);
+              delete tombstones[recordId];
+              forgetPending = await stateStore.loadForgetPending();
+              await adoptRestoreUpload(store, recordId, localValue, uploaded);
+              continue;
+            }
+            throw SyncClientError('conflict');
+          }
+          // Require explicit recreate intent even when this device has no local
+          // sync progress, so an interrupted restore cannot undo a newer delete.
           const localTomb = tombstones[recordId];
-          const recreateIntent =
-            forgetPendingMatchesTombstone(forgetPending, recordId, accountId, serverTomb) ||
-            (localTomb != null &&
-              serverTomb != null &&
-              localTomb.version === serverTomb.version);
-          if (recreateIntent && serverTomb) {
+          if (
+            serverTomb &&
+            (forgetPendingMatchesTombstone(forgetPending, recordId, accountId, serverTomb) ||
+              (localTomb != null && localTomb.version === serverTomb.version))
+          ) {
             const uploaded = await uploadRecordWithConflictMerge({
               recordId: recordId,
               dekSlot: store.slot,
@@ -2264,183 +2295,173 @@
               persistBase: false
             });
             await assertStillUnlocked(startedGen);
-            // Drop recreate intent as soon as the server accepts restore_deleted
-            // so a crash before local adopt cannot resurrect a later peer delete.
             await clearForgetPendingRecord(recordId);
             delete tombstones[recordId];
             forgetPending = await stateStore.loadForgetPending();
             await adoptRestoreUpload(store, recordId, localValue, uploaded);
             continue;
           }
-          throw SyncClientError('conflict');
-        }
-        // Require explicit recreate intent even when this device has no local
-        // sync progress, so an interrupted restore cannot undo a newer delete.
-        const localTomb = tombstones[recordId];
-        if (
-          serverTomb &&
-          (forgetPendingMatchesTombstone(forgetPending, recordId, accountId, serverTomb) ||
-            (localTomb != null && localTomb.version === serverTomb.version))
-        ) {
+          // A live tombstone can only be recreated by restore_deleted with the
+          // observed tombstone version. Do not fall through to a fresh create.
+          if (serverTomb) throw SyncClientError('conflict');
           const uploaded = await uploadRecordWithConflictMerge({
             recordId: recordId,
             dekSlot: store.slot,
             recordType: store.recordType,
             schemaVersion: 1,
             payload: localValue,
-            expectedRecordVersion: serverTomb.version,
-            restoreDeleted: true,
-            persistBase: false
+            expectedRecordVersion: 0
           });
           await assertStillUnlocked(startedGen);
-          await clearForgetPendingRecord(recordId);
+          versions[recordId] = uploaded.recordVersion;
+          bases[recordId] = uploaded.payload !== undefined ? uploaded.payload : localValue;
           delete tombstones[recordId];
-          forgetPending = await stateStore.loadForgetPending();
-          await adoptRestoreUpload(store, recordId, localValue, uploaded);
-          continue;
-        }
-        // A live tombstone can only be recreated by restore_deleted with the
-        // observed tombstone version. Do not fall through to a fresh create.
-        if (serverTomb) throw SyncClientError('conflict');
-        const uploaded = await uploadRecordWithConflictMerge({
-          recordId: recordId,
-          dekSlot: store.slot,
-          recordType: store.recordType,
-          schemaVersion: 1,
-          payload: localValue,
-          expectedRecordVersion: 0
-        });
-        await assertStillUnlocked(startedGen);
-        versions[recordId] = uploaded.recordVersion;
-        bases[recordId] = uploaded.payload !== undefined ? uploaded.payload : localValue;
-        delete tombstones[recordId];
-        nonces[recordId] = recordNonce(uploaded.record) || nonces[recordId];
-        await persistStoreProgress();
-        continue;
-      }
-      if (remoteRow && localValue == null) {
-        const tombstoned = tombstones[remoteRow.record_id] != null;
-        // A live remote row is deleted only when the local tombstone still
-        // matches it. Any other local deletion conflicts. Do not adopt a
-        // peer recreate: restore_deleted at version + 1 looks like an edit.
-        if (tombstoned && remoteMatchesTombstone(tombstones[remoteRow.record_id], remoteRow)) {
-          // Bind recreate intent to the version this delete will tombstone
-          // before the request, so a crash after the delete still matches.
-          if (forgetPendingHas(forgetPending, remoteRow.record_id, accountId)) {
-            await stateStore.addForgetPendingRecord(
-              accountId,
-              remoteRow.record_id,
-              remoteRow.record_version
-            );
-            forgetPending = await stateStore.loadForgetPending();
-          }
-          await deleteRemoteRecord(session, remoteRow.record_id, remoteRow.record_version);
-          delete versions[remoteRow.record_id];
-          delete bases[remoteRow.record_id];
-          delete tombstones[remoteRow.record_id];
-          delete nonces[remoteRow.record_id];
+          nonces[recordId] = recordNonce(uploaded.record) || nonces[recordId];
           await persistStoreProgress();
           continue;
         }
-        if (
-          tombstoned ||
-          forgetPendingHas(forgetPending, remoteRow.record_id, accountId) ||
-          previouslySynced ||
-          bases[remoteRow.record_id] != null
-        ) {
-          throw SyncClientError('conflict');
+        if (remoteRow && localValue == null) {
+          const tombstoned = tombstones[remoteRow.record_id] != null;
+          const tombstoneMatches =
+            tombstoned && remoteMatchesTombstone(tombstones[remoteRow.record_id], remoteRow);
+          const savedBase = bases[remoteRow.record_id];
+          // A store cleared without a tombstone still deletes the remote row
+          // when that row is unchanged from the saved base. A changed or
+          // recreated remote row conflicts. Do not adopt a peer recreate:
+          // restore_deleted at version + 1 looks like an edit.
+          const baseMatches =
+            !tombstoned &&
+            savedBase !== undefined &&
+            payloadsEqual(remoteRow.payload, savedBase);
+          if (tombstoned && !tombstoneMatches) {
+            throw SyncClientError('conflict');
+          }
+          if (tombstoneMatches || baseMatches) {
+            // Bind recreate intent to the version this delete will tombstone
+            // before the request, so a crash after the delete still matches.
+            if (
+              baseMatches ||
+              forgetPendingHas(forgetPending, remoteRow.record_id, accountId)
+            ) {
+              await stateStore.addForgetPendingRecord(
+                accountId,
+                remoteRow.record_id,
+                remoteRow.record_version
+              );
+              forgetPending = await stateStore.loadForgetPending();
+            }
+            await deleteRemoteRecord(session, remoteRow.record_id, remoteRow.record_version);
+            delete versions[remoteRow.record_id];
+            delete bases[remoteRow.record_id];
+            delete tombstones[remoteRow.record_id];
+            delete nonces[remoteRow.record_id];
+            await persistStoreProgress();
+            continue;
+          }
+          if (
+            tombstoned ||
+            forgetPendingHas(forgetPending, remoteRow.record_id, accountId) ||
+            previouslySynced ||
+            bases[remoteRow.record_id] != null
+          ) {
+            throw SyncClientError('conflict');
+          }
+          await assertStillUnlocked(startedGen);
+          await commitLocalStore(
+            store.key,
+            null,
+            assertSyncedPayload(store.recordType, remoteRow.payload)
+          );
+          versions[remoteRow.record_id] = remoteRow.record_version;
+          bases[remoteRow.record_id] = remoteRow.payload;
+          nonces[remoteRow.record_id] = remoteRow.nonce;
+          delete tombstones[remoteRow.record_id];
+          await persistStoreProgress();
+          continue;
         }
-        await assertStillUnlocked(startedGen);
-        await commitLocalStore(
-          store.key,
-          null,
-          assertSyncedPayload(store.recordType, remoteRow.payload)
-        );
-        versions[remoteRow.record_id] = remoteRow.record_version;
-        bases[remoteRow.record_id] = remoteRow.payload;
-        nonces[remoteRow.record_id] = remoteRow.nonce;
-        delete tombstones[remoteRow.record_id];
-        await persistStoreProgress();
-        continue;
-      }
-      if (payloadsEqual(localValue, remoteRow.payload)) {
-        versions[remoteRow.record_id] = remoteRow.record_version;
-        bases[remoteRow.record_id] = remoteRow.payload;
-        nonces[remoteRow.record_id] = remoteRow.nonce;
-        delete tombstones[remoteRow.record_id];
-        await clearForgetPendingRecord(remoteRow.record_id);
-        forgetPending = await stateStore.loadForgetPending();
-        await persistStoreProgress();
-        continue;
-      }
-      const tombstoned = tombstones[remoteRow.record_id] != null;
-      // An unsynced local recreation must not be overwritten by a peer restore.
-      // Surface conflict and keep the local profile plus recreate intent.
-      let nextPayload;
-      if (tombstoned && bases[remoteRow.record_id] === undefined) {
-        if (!remoteMatchesTombstone(tombstones[remoteRow.record_id], remoteRow)) {
-          throw SyncClientError('conflict');
+        if (payloadsEqual(localValue, remoteRow.payload)) {
+          versions[remoteRow.record_id] = remoteRow.record_version;
+          bases[remoteRow.record_id] = remoteRow.payload;
+          nonces[remoteRow.record_id] = remoteRow.nonce;
+          delete tombstones[remoteRow.record_id];
+          await clearForgetPendingRecord(remoteRow.record_id);
+          forgetPending = await stateStore.loadForgetPending();
+          await persistStoreProgress();
+          continue;
         }
-        nextPayload = localValue;
-      } else {
-        const base = bases[remoteRow.record_id];
-        try {
-          nextPayload = mergePayloads(base, localValue, remoteRow.payload).payload;
-        } catch (e) {
-          throw SyncClientError('conflict');
+        const tombstoned = tombstones[remoteRow.record_id] != null;
+        // An unsynced local recreation must not be overwritten by a peer restore.
+        // Surface conflict and keep the local profile plus recreate intent.
+        let nextPayload;
+        if (tombstoned && bases[remoteRow.record_id] === undefined) {
+          if (!remoteMatchesTombstone(tombstones[remoteRow.record_id], remoteRow)) {
+            throw SyncClientError('conflict');
+          }
+          nextPayload = localValue;
+        } else {
+          const base = bases[remoteRow.record_id];
+          try {
+            nextPayload = mergePayloads(base, localValue, remoteRow.payload).payload;
+          } catch (e) {
+            throw SyncClientError('conflict');
+          }
+          nextPayload = assertSyncedPayload(store.recordType, nextPayload);
         }
-        nextPayload = assertSyncedPayload(store.recordType, nextPayload);
-      }
-      const uploaded = await uploadRecordWithConflictMerge({
-        recordId: remoteRow.record_id,
-        dekSlot: store.slot,
-        recordType: store.recordType,
-        schemaVersion: remoteRow.schema_version || 1,
-        payload: nextPayload,
-        localPayload: tombstoned ? nextPayload : localValue,
-        expectedRecordVersion: remoteRow.record_version,
-        persistBase: false
-      });
-      let uploadedPayload = uploaded.payload !== undefined ? uploaded.payload : nextPayload;
-      let uploadedVersion = uploaded.recordVersion;
-      let uploadedNonce = recordNonce(uploaded.record) || remoteRow.nonce;
-      await assertStillUnlocked(startedGen);
-      const currentAfterUpload = await readLocalStore(store.key);
-      let expectedLocal = localValue;
-      if (currentAfterUpload == null || !payloadsEqual(currentAfterUpload, localValue)) {
-        if (currentAfterUpload == null) throw SyncClientError('conflict');
-        let mergedAgain;
-        try {
-          mergedAgain = mergePayloads(localValue, currentAfterUpload, uploadedPayload).payload;
-        } catch (e) {
-          throw SyncClientError('conflict');
-        }
-        mergedAgain = assertSyncedPayload(store.recordType, mergedAgain);
-        const rewritten = await uploadRecordWithConflictMerge({
+        const uploaded = await uploadRecordWithConflictMerge({
           recordId: remoteRow.record_id,
           dekSlot: store.slot,
           recordType: store.recordType,
           schemaVersion: remoteRow.schema_version || 1,
-          payload: mergedAgain,
-          localPayload: mergedAgain,
-          expectedRecordVersion: uploadedVersion,
-          persistBase: false,
-          mergeBase: uploadedPayload
+          payload: nextPayload,
+          localPayload: tombstoned ? nextPayload : localValue,
+          expectedRecordVersion: remoteRow.record_version,
+          persistBase: false
         });
-        uploadedPayload = rewritten.payload !== undefined ? rewritten.payload : mergedAgain;
-        uploadedVersion = rewritten.recordVersion;
-        uploadedNonce = recordNonce(rewritten.record) || uploadedNonce;
-        expectedLocal = currentAfterUpload;
+        let uploadedPayload = uploaded.payload !== undefined ? uploaded.payload : nextPayload;
+        let uploadedVersion = uploaded.recordVersion;
+        let uploadedNonce = recordNonce(uploaded.record) || remoteRow.nonce;
+        await assertStillUnlocked(startedGen);
+        const currentAfterUpload = await readLocalStore(store.key);
+        let expectedLocal = localValue;
+        if (currentAfterUpload == null || !payloadsEqual(currentAfterUpload, localValue)) {
+          if (currentAfterUpload == null) throw SyncClientError('conflict');
+          let mergedAgain;
+          try {
+            mergedAgain = mergePayloads(localValue, currentAfterUpload, uploadedPayload).payload;
+          } catch (e) {
+            throw SyncClientError('conflict');
+          }
+          mergedAgain = assertSyncedPayload(store.recordType, mergedAgain);
+          const rewritten = await uploadRecordWithConflictMerge({
+            recordId: remoteRow.record_id,
+            dekSlot: store.slot,
+            recordType: store.recordType,
+            schemaVersion: remoteRow.schema_version || 1,
+            payload: mergedAgain,
+            localPayload: mergedAgain,
+            expectedRecordVersion: uploadedVersion,
+            persistBase: false,
+            mergeBase: uploadedPayload
+          });
+          uploadedPayload = rewritten.payload !== undefined ? rewritten.payload : mergedAgain;
+          uploadedVersion = rewritten.recordVersion;
+          uploadedNonce = recordNonce(rewritten.record) || uploadedNonce;
+          expectedLocal = currentAfterUpload;
+        }
+        await commitLocalStore(store.key, expectedLocal, uploadedPayload);
+        versions[remoteRow.record_id] = uploadedVersion;
+        bases[remoteRow.record_id] = uploadedPayload;
+        nonces[remoteRow.record_id] = uploadedNonce;
+        delete tombstones[remoteRow.record_id];
+        await persistStoreProgress();
+      } catch (storeErr) {
+        if (!storeErr || storeErr.message !== 'conflict') throw storeErr;
+        storeConflict = true;
       }
-      await commitLocalStore(store.key, expectedLocal, uploadedPayload);
-      versions[remoteRow.record_id] = uploadedVersion;
-      bases[remoteRow.record_id] = uploadedPayload;
-      nonces[remoteRow.record_id] = uploadedNonce;
-      delete tombstones[remoteRow.record_id];
-      await persistStoreProgress();
     }
     await assertStillUnlocked(startedGen);
     await persistStoreProgress();
+    if (storeConflict) throw SyncClientError('conflict');
     return { ok: true, records: remote.length };
   }
 

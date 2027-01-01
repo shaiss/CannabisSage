@@ -3375,6 +3375,129 @@ async function main() {
     );
   }
 
+  {
+    // Popup delete can finish before forgetRecordType. The unchanged remote
+    // row still matches the saved base, so sync deletes it instead of
+    // conflicting forever.
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const prepared = await vault.prepareSetup();
+    await vault.completeSetup({
+      passphrase: PASSPHRASE,
+      recoveryKeySavedConfirmed: true,
+      recoveryConfirm: prepared.recoveryDisplay
+    });
+    const recovery = await sc.generateRecoveryKey();
+    await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: prepared.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'cleared-without-tombstone',
+      updatedAt: 1,
+      rev: 1
+    };
+    chrome.storage.local._store.csi_compare = ['https://example.com/a'];
+    await client.syncNow();
+    const uploaded = await client.downloadAndDecryptRecords();
+    const profileId = uploaded.find((row) => row.record_type === 'taste_profile').record_id;
+    const compareId = uploaded.find((row) => row.record_type === 'compare').record_id;
+    delete chrome.storage.local._store.csi_taste_profile;
+    delete chrome.storage.local._store.csi_compare;
+    await client.syncNow();
+    const remaining = await client.downloadRecords();
+    assert(
+      !remaining.some((row) => row.record_id === profileId),
+      'sync deletes a remote profile after a local clear that skipped forgetRecordType'
+    );
+    assert(
+      !remaining.some((row) => row.record_id === compareId),
+      'sync deletes a remote compare list after clearCompare skips a tombstone'
+    );
+    assert(
+      chrome.storage.local._store.csi_taste_profile == null,
+      'local clear without a tombstone stays deleted'
+    );
+  }
+
+  {
+    // A peer restore conflicts the deleted profile. Later stores still sync.
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const prepared = await vault.prepareSetup();
+    await vault.completeSetup({
+      passphrase: PASSPHRASE,
+      recoveryKeySavedConfirmed: true,
+      recoveryConfirm: prepared.recoveryDisplay
+    });
+    const recovery = await sc.generateRecoveryKey();
+    const reg = await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: prepared.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'profile-before-peer-restore',
+      updatedAt: 1,
+      rev: 1
+    };
+    chrome.storage.local._store.csi_taste_map = { preferred: ['calm'] };
+    await client.syncNow();
+
+    const chromePeer = makeChromeMock();
+    const peer = loadClient(chromePeer, api.fetchFn);
+    peer.client._testOnly.setEnabled(true);
+    peer.vault._testOnly.setEnabled(true);
+    await peer.client.login({
+      authSubject: reg.authSubject,
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: prepared.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    await peer.client.syncNow();
+
+    delete chrome.storage.local._store.csi_taste_profile;
+    await client.forgetRecordType('taste_profile');
+    await client.syncNow();
+    await peer.client.syncNow();
+    chromePeer.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'peer-restored-profile',
+      updatedAt: 2,
+      rev: 2
+    };
+    await peer.client.syncNow();
+
+    chrome.storage.local._store.csi_taste_map = { preferred: ['focus'] };
+    let profileConflict = false;
+    try {
+      await client.syncNow();
+    } catch (e) {
+      profileConflict = e && e.message === 'conflict';
+    }
+    assert(profileConflict, 'peer restore still conflicts the deleted profile');
+    assert(
+      chrome.storage.local._store.csi_taste_profile == null,
+      'peer restore does not resurrect the deleted profile'
+    );
+    const remoteMap = (await client.downloadAndDecryptRecords()).find(
+      (row) => row.record_type === 'taste_map'
+    );
+    assert(
+      remoteMap && remoteMap.payload && remoteMap.payload.preferred && remoteMap.payload.preferred[0] === 'focus',
+      'a profile conflict does not block syncing the taste map'
+    );
+  }
+
   console.log(`smoke-sync-client: OK (${checks} checks)`);
 }
 

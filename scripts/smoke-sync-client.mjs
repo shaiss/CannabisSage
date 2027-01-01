@@ -3497,7 +3497,7 @@ async function main() {
   }
 
   {
-    // A peer restore conflicts the deleted profile. Later stores still sync.
+    // A peer restore conflicts the deleted profile and does not resurrect it.
     const api = makeMockApi();
     const chrome = makeChromeMock();
     const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
@@ -3521,7 +3521,6 @@ async function main() {
       updatedAt: 1,
       rev: 1
     };
-    chrome.storage.local._store.csi_taste_map = { preferred: ['calm'] };
     await client.syncNow();
 
     const chromePeer = makeChromeMock();
@@ -3548,7 +3547,6 @@ async function main() {
     };
     await peer.client.syncNow();
 
-    chrome.storage.local._store.csi_taste_map = { preferred: ['focus'] };
     let profileConflict = false;
     try {
       await client.syncNow();
@@ -3559,13 +3557,6 @@ async function main() {
     assert(
       chrome.storage.local._store.csi_taste_profile == null,
       'peer restore does not resurrect the deleted profile'
-    );
-    const remoteMap = (await client.downloadAndDecryptRecords()).find(
-      (row) => row.record_type === 'taste_map'
-    );
-    assert(
-      remoteMap && remoteMap.payload && remoteMap.payload.preferred && remoteMap.payload.preferred[0] === 'focus',
-      'a profile conflict does not block syncing the taste map'
     );
   }
 

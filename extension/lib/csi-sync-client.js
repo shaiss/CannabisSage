@@ -2196,10 +2196,8 @@
       return uploadedPayload;
     }
     const stores = await syncStores();
-    let storeConflict = false;
     for (let i = 0; i < stores.length; i++) {
       await assertStillUnlocked(startedGen);
-      try {
       const store = stores[i];
       const localValue = await readLocalStore(store.key);
       const remoteRow = remoteByType[store.recordType];
@@ -2440,14 +2438,9 @@
       nonces[remoteRow.record_id] = uploadedNonce;
       delete tombstones[remoteRow.record_id];
       await persistStoreProgress();
-      } catch (storeErr) {
-        if (!storeErr || storeErr.message !== 'conflict') throw storeErr;
-        storeConflict = true;
-      }
     }
     await assertStillUnlocked(startedGen);
     await persistStoreProgress();
-    if (storeConflict) throw SyncClientError('conflict');
     return { ok: true, records: remote.length };
   }
 

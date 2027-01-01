@@ -2271,13 +2271,6 @@
         }
         forgetPending = await stateStore.loadForgetPending();
       }
-      const confirmedLiveIds = Object.keys(bases);
-      for (let b = 0; b < confirmedLiveIds.length; b++) {
-        const id = confirmedLiveIds[b];
-        if (bases[id] != null && tombstones[id] == null) {
-          await stateStore.clearConfirmedDelete(id, accountId);
-        }
-      }
     }
     async function adoptRestoreUpload(store, recordId, localValue, uploaded) {
       // Apply the winning payload locally before advancing merge metadata so a
@@ -2402,6 +2395,7 @@
             await clearForgetPendingRecord(recordId);
             delete tombstones[recordId];
             forgetPending = await stateStore.loadForgetPending();
+            await stateStore.clearConfirmedDelete(recordId, accountId, serverTomb.version);
             await adoptRestoreUpload(store, recordId, localValue, uploaded);
             continue;
           }
@@ -2465,7 +2459,11 @@
           bases[remoteRow.record_id] = restored;
           nonces[remoteRow.record_id] = remoteRow.nonce;
           delete tombstones[remoteRow.record_id];
-          await stateStore.clearConfirmedDelete(remoteRow.record_id, accountId);
+          await stateStore.clearConfirmedDelete(
+            remoteRow.record_id,
+            accountId,
+            tombstoneVersion(tombstonesAtStart[remoteRow.record_id])
+          );
           await persistStoreProgress();
           continue;
         }

@@ -3073,6 +3073,29 @@ async function main() {
   }
 
   {
+    // A stale live sync must not clear confirmation while a newer delete
+    // tombstone is stored for that record.
+    const chrome = makeChromeMock();
+    const api = makeMockApi();
+    const { state: store } = loadClient(chrome, api.fetchFn);
+    const accountId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const recordId = '11111111-1111-4111-8111-111111111111';
+    await store.updateState((s) => {
+      s.meta = { account_id: accountId, auth_subject: 'a'.repeat(32) };
+      s.byAccount[accountId] = {
+        versions: {},
+        bases: { [recordId]: { note: 'stale-live' } },
+        nonces: {},
+        confirmedDeletes: { [recordId]: 1 },
+        localTombstones: { [recordId]: { version: 1, nonce: 'abc', remoteDeleted: true } }
+      };
+    });
+    await store.clearConfirmedDelete(recordId, accountId, 1);
+    const kept = (await store.loadState()).byAccount[accountId].confirmedDeletes[recordId];
+    assert(kept === 1, 'stored delete tombstone keeps confirmed deletion evidence');
+  }
+
+  {
     // Version 0 means the deleted version was unknown. A live version-1 row
     // must not be treated as a restore_deleted recreate.
     const api = makeMockApi();

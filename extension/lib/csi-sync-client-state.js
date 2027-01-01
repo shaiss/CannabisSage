@@ -406,11 +406,15 @@
     return loadAccountMap('confirmedDeletes', accountId);
   }
 
-  async function clearConfirmedDelete(recordId, accountId) {
+  async function clearConfirmedDelete(recordId, accountId, expectedVersion) {
     await updateState(function (state) {
       const scopedId = accountId || currentAccountIdFrom(state);
       if (!scopedId || !recordId) return;
       const bucket = ensureAccountBucket(state, scopedId);
+      if (expectedVersion != null && bucket.confirmedDeletes[recordId] !== expectedVersion) return;
+      // A newer local delete may already have written a tombstone. Do not drop
+      // confirmation that delete still needs for a later peer restore.
+      if (bucket.localTombstones && bucket.localTombstones[recordId] != null) return;
       delete bucket.confirmedDeletes[recordId];
     });
   }

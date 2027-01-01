@@ -7,7 +7,7 @@ Next.js sync API and disposable Postgres. It covers:
 - delete-confirm marker recovery after an injected storage failure
 - delete then recreate of the taste profile via `restore_deleted`
 - stale matching local state must not resurrect a remote deletion
-- peer `restore_deleted` while another device holds a local tombstone is adopted
+- peer `restore_deleted` while another device holds a local tombstone conflicts
 - two-account isolation
 
 Source builds keep `SYNC_VAULT_ENABLED = false`. The harness opts in through

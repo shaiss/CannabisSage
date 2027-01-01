@@ -192,37 +192,8 @@
     return version != null && remoteRow && remoteRow.record_version === version;
   }
 
-  function tombstoneRemoteDeleted(entry) {
-    return !!(entry && typeof entry === 'object' && entry.remoteDeleted === true);
-  }
-
-  function remoteRecreatedAfterDelete(entry, remoteRow, bytesToBase64Url) {
-    const version = tombstoneVersion(entry);
-    // Version 0 means the deleted version was never observed. A live version-1
-    // row is then the original record, not a restore_deleted recreate.
-    if (version == null || version < 1 || !remoteRow) return false;
-    if (remoteRow.record_version < version) return true;
-    // restore_deleted recreates at the deleted tombstone version + 1, but only
-    // after this device has evidence the remote delete landed. A one-step peer
-    // edit produces the same version bump on a still-live row.
-    if (remoteRow.record_version === version + 1) {
-      if (!tombstoneRemoteDeleted(entry)) return false;
-      const nonce = tombstoneNonce(entry);
-      if (!nonce) return true;
-      return recordNonce(remoteRow, bytesToBase64Url) !== nonce;
-    }
-    // Legacy recreate-at-version-1 protocol: same version, different nonce.
-    if (remoteRow.record_version !== 1 || version !== 1) return false;
-    const nonce = tombstoneNonce(entry);
-    return !!(nonce && recordNonce(remoteRow, bytesToBase64Url) !== nonce);
-  }
-
   function sameTombstone(left, right) {
-    return (
-      tombstoneVersion(left) === tombstoneVersion(right) &&
-      tombstoneNonce(left) === tombstoneNonce(right) &&
-      tombstoneRemoteDeleted(left) === tombstoneRemoteDeleted(right)
-    );
+    return tombstoneVersion(left) === tombstoneVersion(right) && tombstoneNonce(left) === tombstoneNonce(right);
   }
 
   function serverTombstoneMap(rows) {
@@ -252,8 +223,6 @@
     tombstoneNonce: tombstoneNonce,
     recordNonce: recordNonce,
     remoteMatchesTombstone: remoteMatchesTombstone,
-    remoteRecreatedAfterDelete: remoteRecreatedAfterDelete,
-    tombstoneRemoteDeleted: tombstoneRemoteDeleted,
     sameTombstone: sameTombstone,
     serverTombstoneMap: serverTombstoneMap
   };

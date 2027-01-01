@@ -2753,8 +2753,8 @@ async function main() {
   }
 
   {
-    // Confirmed remote deletion plus a peer restore_deleted recreate at
-    // tombstone version + 1 is adopted on reconnect.
+    // A peer restore_deleted recreate at tombstone version + 1 conflicts on
+    // reconnect. The client cannot tell that recreate from a one-step edit.
     const api = makeMockApi();
     const chrome = makeChromeMock();
     const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
@@ -2791,8 +2791,7 @@ async function main() {
     const state = chrome.storage.local._store.csi_sync_client_state;
     state.byAccount[reg.accountId].localTombstones[recordId] = {
       version: 1,
-      nonce: before.nonce,
-      remoteDeleted: true
+      nonce: before.nonce
     };
     delete state.byAccount[reg.accountId].bases[recordId];
     delete chrome.storage.local._store.csi_taste_profile;
@@ -2826,24 +2825,28 @@ async function main() {
       'peer restore_deleted recreates at tombstone version + 1'
     );
 
-    const adopted = await client.syncNow();
-    assert(adopted.ok, 'reconnect with confirmed deletion evidence adopts the peer restore');
+    let peerRestoreConflict = false;
+    try {
+      await client.syncNow();
+    } catch (e) {
+      peerRestoreConflict = e && e.message === 'conflict';
+    }
+    assert(peerRestoreConflict, 'reconnect conflicts with a peer restore instead of adopting it');
     assert(
-      chrome.storage.local._store.csi_taste_profile &&
-        chrome.storage.local._store.csi_taste_profile.note === 'peer-restored',
-      'reconnecting device adopts the monotonic recreate payload'
+      chrome.storage.local._store.csi_taste_profile == null,
+      'reconnecting device does not adopt the peer recreate'
     );
     const tombsAfter =
       chrome.storage.local._store.csi_sync_client_state.byAccount[reg.accountId].localTombstones;
     assert(
-      !tombsAfter || !Object.prototype.hasOwnProperty.call(tombsAfter, recordId),
-      'adopted recreate clears the local tombstone'
+      tombsAfter && tombsAfter[recordId],
+      'conflict keeps the local tombstone after a peer restore'
     );
   }
 
   {
     // Interrupted local delete leaves a durable tombstone. After a peer restore
-    // at version + 1, the next sync adopts instead of conflicting.
+    // at version + 1, the next sync conflicts and leaves the profile deleted.
     const api = makeMockApi();
     const chrome = makeChromeMock();
     const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
@@ -2903,10 +2906,6 @@ async function main() {
       tombs && tombs[recordId] && tombs[recordId].version === 1,
       'interrupted delete leaves the local tombstone durable'
     );
-    assert(
-      tombs[recordId].remoteDeleted === true,
-      'lost DELETE response still records confirmed deletion evidence'
-    );
     delete chrome.storage.local._store.csi_taste_profile;
 
     const chromePeer = makeChromeMock();
@@ -2938,12 +2937,16 @@ async function main() {
       'peer restores the interrupted delete at version + 1'
     );
 
-    const adopted = await client.syncNow();
-    assert(adopted.ok, 'device with interrupted delete adopts the peer restore');
+    let interruptConflict = false;
+    try {
+      await client.syncNow();
+    } catch (e) {
+      interruptConflict = e && e.message === 'conflict';
+    }
+    assert(interruptConflict, 'device with interrupted delete conflicts with the peer restore');
     assert(
-      chrome.storage.local._store.csi_taste_profile &&
-        chrome.storage.local._store.csi_taste_profile.note === 'peer-after-interrupt',
-      'interrupted-delete device adopts the recreated profile'
+      chrome.storage.local._store.csi_taste_profile == null,
+      'interrupted-delete device does not adopt the recreated profile'
     );
   }
 
@@ -2994,10 +2997,7 @@ async function main() {
     assert(stopped, 'sync stops when the delete request never lands');
     const tombs =
       chrome.storage.local._store.csi_sync_client_state.byAccount[reg.accountId].localTombstones;
-    assert(
-      tombs && tombs[recordId] && tombs[recordId].remoteDeleted !== true,
-      'unconfirmed delete does not record remote deletion evidence'
-    );
+    assert(tombs && tombs[recordId], 'failed delete keeps the local tombstone');
 
     const chromePeer = makeChromeMock();
     const peer = loadClient(chromePeer, api.fetchFn);
@@ -3029,70 +3029,6 @@ async function main() {
       chrome.storage.local._store.csi_taste_profile == null,
       'failed delete does not adopt a peer edit'
     );
-  }
-
-  {
-    // Marking deletion evidence must merge into the latest tombstone map.
-    const chrome = makeChromeMock();
-    const api = makeMockApi();
-    const { state: store } = loadClient(chrome, api.fetchFn);
-    const accountId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
-    await store.updateState((s) => {
-      s.meta = { account_id: accountId, auth_subject: 'a'.repeat(32) };
-      s.byAccount[accountId] = {
-        versions: {},
-        bases: {},
-        nonces: {},
-        localTombstones: {
-          '11111111-1111-4111-8111-111111111111': { version: 1, nonce: 'abc', remoteDeleted: false }
-        }
-      };
-    });
-    await store.updateState((s) => {
-      s.byAccount[accountId].localTombstones['22222222-2222-4222-8222-222222222222'] = {
-        version: 4,
-        nonce: 'def'
-      };
-    });
-    const marked = await store.markLocalTombstoneRemoteDeleted(
-      '11111111-1111-4111-8111-111111111111',
-      1,
-      accountId
-    );
-    const tombs = (await store.loadState()).byAccount[accountId].localTombstones;
-    assert(marked === true, 'deletion evidence marks the matching tombstone');
-    assert(
-      tombs['11111111-1111-4111-8111-111111111111'].remoteDeleted === true,
-      'matching tombstone stores remoteDeleted'
-    );
-    assert(
-      tombs['22222222-2222-4222-8222-222222222222'] &&
-        tombs['22222222-2222-4222-8222-222222222222'].version === 4,
-      'evidence merge keeps a tombstone written after the earlier read'
-    );
-  }
-
-  {
-    // A stale live sync must not clear confirmation while a newer delete
-    // tombstone is stored for that record.
-    const chrome = makeChromeMock();
-    const api = makeMockApi();
-    const { state: store } = loadClient(chrome, api.fetchFn);
-    const accountId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
-    const recordId = '11111111-1111-4111-8111-111111111111';
-    await store.updateState((s) => {
-      s.meta = { account_id: accountId, auth_subject: 'a'.repeat(32) };
-      s.byAccount[accountId] = {
-        versions: {},
-        bases: { [recordId]: { note: 'stale-live' } },
-        nonces: {},
-        confirmedDeletes: { [recordId]: 1 },
-        localTombstones: { [recordId]: { version: 1, nonce: 'abc', remoteDeleted: true } }
-      };
-    });
-    await store.clearConfirmedDelete(recordId, accountId, 1);
-    const kept = (await store.loadState()).byAccount[accountId].confirmedDeletes[recordId];
-    assert(kept === 1, 'stored delete tombstone keeps confirmed deletion evidence');
   }
 
   {
@@ -3129,8 +3065,7 @@ async function main() {
     const state = chrome.storage.local._store.csi_sync_client_state;
     state.byAccount[reg.accountId].localTombstones[live.record_id] = {
       version: 0,
-      nonce: live.nonce,
-      remoteDeleted: true
+      nonce: live.nonce
     };
     delete state.byAccount[reg.accountId].bases[live.record_id];
     let unknownConflict = false;
@@ -3223,8 +3158,8 @@ async function main() {
   }
 
   {
-    // A confirmed remote delete must still be recognizable after the user
-    // recreates and deletes the replacement locally before the next sync.
+    // Recreating and deleting a replacement before the next sync must keep the
+    // observed tombstone version, then conflict with a later peer restore.
     const api = makeMockApi();
     const chrome = makeChromeMock();
     const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
@@ -3269,8 +3204,8 @@ async function main() {
         recordId
       ];
     assert(
-      repeated && repeated.version === 1 && repeated.remoteDeleted === true,
-      'repeated local delete keeps confirmation for the deleted version'
+      repeated && repeated.version === 1,
+      'repeated local delete keeps the observed tombstone version'
     );
 
     const chromePeer = makeChromeMock();
@@ -3293,19 +3228,22 @@ async function main() {
       rev: 3
     };
     await peer.client.syncNow();
-    const adopted = await client.syncNow();
-    assert(adopted.ok, 'repeated local delete adopts a later peer restore');
+    let repeatConflict = false;
+    try {
+      await client.syncNow();
+    } catch (e) {
+      repeatConflict = e && e.message === 'conflict';
+    }
+    assert(repeatConflict, 'repeated local delete conflicts with a later peer restore');
     assert(
-      chrome.storage.local._store.csi_taste_profile &&
-        chrome.storage.local._store.csi_taste_profile.note === 'peer-after-repeat-delete',
-      'repeated local delete does not stay stuck on the peer recreate'
+      chrome.storage.local._store.csi_taste_profile == null,
+      'repeated local delete does not adopt the peer recreate'
     );
   }
 
   {
     // A restore can land even when its response is lost. Deleting that
-    // replacement must not reuse the old delete confirmation and adopt the
-    // live restore back onto this device.
+    // replacement must stay deleted and conflict with the live restore.
     const api = makeMockApi();
     const chrome = makeChromeMock();
     const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
@@ -3373,10 +3311,7 @@ async function main() {
       chrome.storage.local._store.csi_sync_client_state.byAccount[
         chrome.storage.local._store.csi_sync_client_state.meta.account_id
       ].localTombstones[recordId];
-    assert(
-      tomb && tomb.remoteDeleted !== true,
-      'delete after an unfinished local restore does not reuse old confirmation'
-    );
+    assert(tomb && tomb.version >= 1, 'delete after an unfinished local restore keeps a tombstone');
     let conflicted = false;
     try {
       await client.syncNow();
@@ -3391,7 +3326,7 @@ async function main() {
   }
 
   {
-    // Evidence for one account must not be written into another account bucket.
+    // forgetRecordType must not write account A's tombstone into account B.
     const chrome = makeChromeMock();
     const api = makeMockApi();
     const { state: store } = loadClient(chrome, api.fetchFn);
@@ -3399,31 +3334,44 @@ async function main() {
     const accountB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
     const recordId = '11111111-1111-4111-8111-111111111111';
     await store.updateState((s) => {
-      s.meta = { account_id: accountB, auth_subject: 'b'.repeat(32) };
+      s.meta = {
+        account_id: accountA,
+        auth_subject: 'a'.repeat(32),
+        record_ids: { taste_profile: recordId }
+      };
       s.byAccount[accountA] = {
-        versions: {},
-        bases: {},
-        nonces: {},
-        confirmedDeletes: {},
-        localTombstones: { [recordId]: { version: 1, nonce: 'aaa' } }
+        versions: { [recordId]: 1 },
+        bases: { [recordId]: { note: 'a' } },
+        nonces: { [recordId]: 'aaa' },
+        localTombstones: {}
       };
       s.byAccount[accountB] = {
         versions: {},
         bases: {},
         nonces: {},
-        confirmedDeletes: {},
-        localTombstones: { [recordId]: { version: 1, nonce: 'bbb' } }
+        localTombstones: {}
       };
     });
-    await store.markLocalTombstoneRemoteDeleted(recordId, 1, accountA);
+    await store.forgetLocalRecord(accountA, recordId);
+    await store.updateState((s) => {
+      s.meta.account_id = accountB;
+    });
+    let switched = false;
+    try {
+      await store.forgetLocalRecord(accountA, recordId);
+    } catch (e) {
+      switched = e && e.message === 'not_configured';
+    }
     const st = await store.loadState();
+    assert(switched, 'forget aborts when the active account changed');
     assert(
-      st.byAccount[accountA].localTombstones[recordId].remoteDeleted === true,
-      'scoped evidence marks the account that started the delete'
+      st.byAccount[accountA].localTombstones[recordId] &&
+        st.byAccount[accountA].localTombstones[recordId].version === 1,
+      'forget writes the tombstone on the account that started it'
     );
     assert(
-      st.byAccount[accountB].localTombstones[recordId].remoteDeleted !== true,
-      'scoped evidence does not mark the newly active account'
+      !st.byAccount[accountB].localTombstones[recordId],
+      'forget does not write a tombstone into the newly active account'
     );
   }
 

@@ -113,8 +113,6 @@
       versions: {},
       bases: {},
       localTombstones: {},
-      confirmedDeletes: {},
-      restoreAttempts: {},
       nonces: {}
     };
   }
@@ -148,12 +146,6 @@
     if (!bucket.bases || typeof bucket.bases !== 'object') bucket.bases = {};
     if (!bucket.localTombstones || typeof bucket.localTombstones !== 'object') {
       bucket.localTombstones = {};
-    }
-    if (!bucket.confirmedDeletes || typeof bucket.confirmedDeletes !== 'object') {
-      bucket.confirmedDeletes = {};
-    }
-    if (!bucket.restoreAttempts || typeof bucket.restoreAttempts !== 'object') {
-      bucket.restoreAttempts = {};
     }
     if (!bucket.nonces || typeof bucket.nonces !== 'object') bucket.nonces = {};
     return bucket;
@@ -406,85 +398,57 @@
     return loadAccountMap('localTombstones', accountId);
   }
 
-  async function loadConfirmedDeletes(accountId) {
-    return loadAccountMap('confirmedDeletes', accountId);
-  }
-
-  async function clearConfirmedDelete(recordId, accountId, expectedVersion) {
-    await updateState(function (state) {
-      const scopedId = accountId || currentAccountIdFrom(state);
-      if (!scopedId || !recordId) return;
-      const bucket = ensureAccountBucket(state, scopedId);
-      if (expectedVersion != null && bucket.confirmedDeletes[recordId] !== expectedVersion) return;
-      // A newer local delete may already have written a tombstone. Do not drop
-      // confirmation that delete still needs for a later peer restore.
-      if (bucket.localTombstones && bucket.localTombstones[recordId] != null) return;
-      delete bucket.confirmedDeletes[recordId];
-    });
-  }
-
   async function saveLocalTombstones(map, accountId) {
     return saveAccountMap('localTombstones', map, accountId);
   }
 
   /**
-   * Mark one local tombstone as remotely deleted without replacing the map.
-   * A concurrent forgetRecordType write must keep any tombstone added after
-   * the caller last read the map.
+   * Record a local delete in one account-scoped write: drop the merge base,
+   * store the tombstone, and bind recreate intent to the observed version.
    */
-  async function markLocalTombstoneRemoteDeleted(recordId, expectedVersion, accountId) {
-    let marked = false;
+  async function forgetLocalRecord(accountId, recordId) {
+    if (!accountId || !recordId) throw SyncStateError('not_configured');
     await updateState(function (state) {
-      marked = false;
-      if (!recordId) return;
-      const scopedId = accountId || currentAccountIdFrom(state);
-      if (!scopedId) return;
-      const bucket = ensureAccountBucket(state, scopedId);
-      const map = bucket.localTombstones;
-      const entry = map[recordId];
-      if (entry == null) return;
-      const version =
-        entry && typeof entry === 'object'
-          ? entry.version
-          : typeof entry === 'number'
-            ? entry
-            : null;
-      if (expectedVersion != null && version !== expectedVersion) return;
-      if (entry && typeof entry === 'object') {
-        entry.remoteDeleted = true;
-        if (typeof version === 'number' && version >= 1) {
-          bucket.confirmedDeletes[recordId] = version;
-        }
-        marked = true;
-        return;
+      if (currentAccountIdFrom(state) !== accountId) throw SyncStateError('not_configured');
+      const bucket = ensureAccountBucket(state, accountId);
+      if (Object.prototype.hasOwnProperty.call(bucket.bases, recordId)) {
+        delete bucket.bases[recordId];
       }
-      map[recordId] = { version: entry, nonce: null, remoteDeleted: true };
-      if (typeof entry === 'number' && entry >= 1) bucket.confirmedDeletes[recordId] = entry;
-      marked = true;
-    });
-    return marked;
-  }
-
-  async function loadRestoreAttempts(accountId) {
-    return loadAccountMap('restoreAttempts', accountId);
-  }
-
-  async function saveRestoreAttempt(recordId, version, accountId) {
-    await updateState(function (state) {
-      const scopedId = accountId || currentAccountIdFrom(state);
-      if (!scopedId || !recordId || typeof version !== 'number') return;
-      const bucket = ensureAccountBucket(state, scopedId);
-      bucket.restoreAttempts[recordId] = version;
-    });
-  }
-
-  async function clearRestoreAttempt(recordId, accountId, expectedVersion) {
-    await updateState(function (state) {
-      const scopedId = accountId || currentAccountIdFrom(state);
-      if (!scopedId || !recordId) return;
-      const bucket = ensureAccountBucket(state, scopedId);
-      if (expectedVersion != null && bucket.restoreAttempts[recordId] !== expectedVersion) return;
-      delete bucket.restoreAttempts[recordId];
+      let observedVersion =
+        typeof bucket.versions[recordId] === 'number' ? bucket.versions[recordId] : null;
+      const pending = state.forgetPending;
+      if (
+        observedVersion == null &&
+        pending &&
+        pending.account_id === accountId &&
+        pending.versions &&
+        typeof pending.versions[recordId] === 'number' &&
+        pending.versions[recordId] > 0
+      ) {
+        // A completed delete clears the local version but keeps the tombstone
+        // version on recreate intent. A second local delete must not replace it
+        // with 0, or a later recreate can never match the server tombstone.
+        observedVersion = pending.versions[recordId];
+      }
+      bucket.localTombstones[recordId] = {
+        version: observedVersion != null ? observedVersion : 0,
+        nonce: bucket.nonces[recordId] || null
+      };
+      const row =
+        pending &&
+        typeof pending === 'object' &&
+        (!pending.account_id || pending.account_id === accountId)
+          ? pending
+          : { account_id: accountId, record_ids: [], versions: {} };
+      const ids = Array.isArray(row.record_ids) ? row.record_ids.slice() : [];
+      if (ids.indexOf(recordId) === -1) ids.push(recordId);
+      const versions = forgetVersionMap(row);
+      versions[recordId] = observedVersion != null ? observedVersion : 0;
+      state.forgetPending = {
+        account_id: accountId,
+        record_ids: ids,
+        versions: versions
+      };
     });
   }
 
@@ -884,12 +848,7 @@
     saveBases: saveBases,
     loadLocalTombstones: loadLocalTombstones,
     saveLocalTombstones: saveLocalTombstones,
-    markLocalTombstoneRemoteDeleted: markLocalTombstoneRemoteDeleted,
-    loadConfirmedDeletes: loadConfirmedDeletes,
-    clearConfirmedDelete: clearConfirmedDelete,
-    loadRestoreAttempts: loadRestoreAttempts,
-    saveRestoreAttempt: saveRestoreAttempt,
-    clearRestoreAttempt: clearRestoreAttempt,
+    forgetLocalRecord: forgetLocalRecord,
     loadNonces: loadNonces,
     saveNonces: saveNonces,
     persistAccountProgress: persistAccountProgress,

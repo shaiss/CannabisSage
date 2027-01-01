@@ -4,7 +4,7 @@
  *
  * Starts a local Next sync API, loads an unpacked extension copy in Chrome,
  * and drives the service worker through opt-in, sync, delete/recreate via
- * restore_deleted, peer-restore adoption, signed-out non-resurrection, delete-confirm recovery,
+ * restore_deleted, peer-restore conflict, signed-out non-resurrection, delete-confirm recovery,
  * two-account isolation, and a worker restart. Source SYNC_VAULT_ENABLED stays
  * false; this harness opts in through _testOnly hooks.
  *
@@ -696,8 +696,8 @@ async function main() {
     assert(noResurrect.localCleared, 'matching stale local is cleared');
 
     // Device A deletes locally (keeps tombstone), device B restores via
-    // restore_deleted, then A reconnects and adopts the monotonic recreate.
-    console.log('e2e: peer-restore adopt');
+    // restore_deleted, then A reconnects and conflicts instead of adopting.
+    console.log('e2e: peer-restore conflict');
     const peerAdopt = await sw2(async (payload) => {
       const vault = self.CSI.syncVault;
       const client = self.CSI.syncClient;
@@ -744,8 +744,8 @@ async function main() {
       if (!taste) throw new Error('expected live taste profile before peer-restore test');
       await chrome.storage.local.remove('csi_taste_profile');
       await client.forgetRecordType('taste_profile');
-      // Lose the DELETE response after the server applies it. The client must
-      // confirm the tombstone itself and keep that evidence for reconnect.
+      // Lose the DELETE response after the server applies it. The local
+      // tombstone must stay durable for the reconnect.
       const realFetch = globalThis.fetch.bind(globalThis);
       let deletedThenStopped = false;
       if (client._testOnly) {
@@ -787,8 +787,8 @@ async function main() {
       const interruptedTomb =
         deletedState.csi_sync_client_state.byAccount[accountId].localTombstones &&
         deletedState.csi_sync_client_state.byAccount[accountId].localTombstones[taste.record_id];
-      if (!interruptedTomb || interruptedTomb.remoteDeleted !== true) {
-        throw new Error('interrupted delete did not persist remote deletion evidence');
+      if (!interruptedTomb) {
+        throw new Error('interrupted delete did not keep the local tombstone');
       }
       await chrome.storage.local.remove('csi_taste_profile');
       const offline = await chrome.storage.local.get(['csi_sync_client_state', 'csi_taste_profile']);
@@ -829,7 +829,7 @@ async function main() {
       const peerTaste = peerRows.find((row) => row.record_type === 'taste_profile');
       await client.logout();
 
-      // Device A reconnects with its offline tombstone and must adopt B's recreate.
+      // Device A reconnects with its offline tombstone and must conflict.
       await chrome.storage.local.set({
         csi_sync_client_state: offline.csi_sync_client_state
       });
@@ -840,7 +840,12 @@ async function main() {
         vaultRecoveryKey: payload.recoveryDisplay,
         passphrase: payload.passphrase
       });
-      await client.syncNow();
+      let conflicted = false;
+      try {
+        await client.syncNow();
+      } catch (e) {
+        conflicted = !!(e && e.message === 'conflict');
+      }
       const after = await chrome.storage.local.get('csi_taste_profile');
       const remote = await client.downloadAndDecryptRecords();
       const remoteTaste = remote.find((row) => row.record_type === 'taste_profile');
@@ -850,10 +855,8 @@ async function main() {
         tombstoneVersion: tombstoneVersion,
         peerVersion: peerTaste && peerTaste.record_version,
         peerGoal: peerTaste && peerTaste.payload && peerTaste.payload.goals && peerTaste.payload.goals[0],
-        adoptedGoal:
-          after.csi_taste_profile &&
-          after.csi_taste_profile.goals &&
-          after.csi_taste_profile.goals[0],
+        conflicted: conflicted,
+        localMissing: after.csi_taste_profile == null,
         remoteGoal:
           remoteTaste && remoteTaste.payload && remoteTaste.payload.goals && remoteTaste.payload.goals[0],
         recoveryDisplay: payload.recoveryDisplay
@@ -872,8 +875,9 @@ async function main() {
       'device B restore_deleted recreates at tombstone version + 1'
     );
     assert(peerAdopt.peerGoal === 'mood-creative', 'device B restored the new profile');
-    assert(peerAdopt.adoptedGoal === 'mood-creative', 'device A adopts the peer recreate locally');
-    assert(peerAdopt.remoteGoal === 'mood-creative', 'adopted recreate stays live on the server');
+    assert(peerAdopt.conflicted, 'device A conflicts with the peer recreate');
+    assert(peerAdopt.localMissing, 'device A does not adopt the peer recreate locally');
+    assert(peerAdopt.remoteGoal === 'mood-creative', 'peer recreate stays live on the server');
 
     // Two-account isolation: A and B cannot read each other's wraps via the API.
     const isolation = await sw2(async (payload) => {

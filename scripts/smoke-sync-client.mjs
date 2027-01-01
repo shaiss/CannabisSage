@@ -3303,6 +3303,94 @@ async function main() {
   }
 
   {
+    // A restore can land even when its response is lost. Deleting that
+    // replacement must not reuse the old delete confirmation and adopt the
+    // live restore back onto this device.
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const prepared = await vault.prepareSetup();
+    await vault.completeSetup({
+      passphrase: PASSPHRASE,
+      recoveryKeySavedConfirmed: true,
+      recoveryConfirm: prepared.recoveryDisplay
+    });
+    const recovery = await sc.generateRecoveryKey();
+    await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: prepared.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'before-lost-restore',
+      updatedAt: 1,
+      rev: 1
+    };
+    await client.syncNow();
+    delete chrome.storage.local._store.csi_taste_profile;
+    await client.forgetRecordType('taste_profile');
+    await client.syncNow();
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'replacement-before-lost-restore',
+      updatedAt: 2,
+      rev: 2
+    };
+    const realFetch = api.fetchFn;
+    let restoredThenStopped = false;
+    client._testOnly.setFetch(async (url, init) => {
+      const res = await realFetch(url, init);
+      if (
+        !restoredThenStopped &&
+        init &&
+        init.method === 'PUT' &&
+        new URL(url).pathname === '/api/sync/records' &&
+        init.body &&
+        String(init.body).includes('"restore_deleted":true') &&
+        res &&
+        res.ok
+      ) {
+        restoredThenStopped = true;
+        throw new Error('stop_after_restore');
+      }
+      return res;
+    });
+    let stopped = false;
+    try {
+      await client.syncNow();
+    } catch (e) {
+      stopped = e && e.message === 'stop_after_restore';
+    }
+    client._testOnly.setFetch(realFetch);
+    assert(stopped && restoredThenStopped, 'restore interrupt stops after the server accepts restore');
+    delete chrome.storage.local._store.csi_taste_profile;
+    await client.forgetRecordType('taste_profile');
+    const recordId = (await client.downloadRecords())[0].record_id;
+    const tomb =
+      chrome.storage.local._store.csi_sync_client_state.byAccount[
+        chrome.storage.local._store.csi_sync_client_state.meta.account_id
+      ].localTombstones[recordId];
+    assert(
+      tomb && tomb.remoteDeleted !== true,
+      'delete after an unfinished local restore does not reuse old confirmation'
+    );
+    let conflicted = false;
+    try {
+      await client.syncNow();
+    } catch (e) {
+      conflicted = e && e.message === 'conflict';
+    }
+    assert(conflicted, 'deleting an unfinished local restore conflicts instead of adopting it');
+    assert(
+      chrome.storage.local._store.csi_taste_profile == null,
+      'unfinished local restore stays deleted after the later local delete'
+    );
+  }
+
+  {
     // Evidence for one account must not be written into another account bucket.
     const chrome = makeChromeMock();
     const api = makeMockApi();

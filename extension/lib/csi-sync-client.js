@@ -261,11 +261,33 @@
     await stateStore.markLocalTombstoneRemoteDeleted(recordId, expectedVersion, accountId);
   }
 
+  const DELETE_CONFIRM_TIMEOUT_MS = 8000;
+
   async function serverTombstoneConfirmsDelete(session, recordId, expectedVersion) {
-    const listed = await listRecordsAndTombstones(session);
-    const tombs = merge.serverTombstoneMap(listed.tombstones);
-    const serverTomb = tombs[recordId];
-    return !!(serverTomb && serverTomb.version === expectedVersion);
+    // Page tombstones only, and stop as soon as this record is confirmed.
+    // Each GET has a deadline so a stalled confirmation cannot hide the DELETE error.
+    let tombstoneCursor = null;
+    let firstPage = true;
+    while (true) {
+      const params = ['limit=' + RECORD_PAGE_LIMIT];
+      if (!firstPage && tombstoneCursor) {
+        params.push('tombstone_cursor=' + encodeURIComponent(tombstoneCursor));
+      }
+      const res = await apiRequest('GET', '/api/sync/records?' + params.join('&'), {
+        bearer: session.token,
+        timeoutMs: DELETE_CONFIRM_TIMEOUT_MS
+      });
+      if (!res.ok || !res.body) throw SyncClientError('download_failed');
+      const page = Array.isArray(res.body.tombstones) ? res.body.tombstones : [];
+      for (let i = 0; i < page.length; i++) {
+        const row = page[i];
+        if (row && row.record_id === recordId && row.record_version === expectedVersion) return true;
+      }
+      if (!res.body.tombstone_next_cursor) return false;
+      assertCursorAdvanced(tombstoneCursor, res.body.tombstone_next_cursor);
+      tombstoneCursor = res.body.tombstone_next_cursor;
+      firstPage = false;
+    }
   }
 
   function sameTombstone(left, right) {
@@ -2055,25 +2077,31 @@
     else await writeLocalStore(key, nextValue);
   }
 
+  async function accountStillCurrent(accountId) {
+    const latest = await loadMeta();
+    return !!(latest && accountId && latest.account_id === accountId);
+  }
+
   async function forgetRecordType(recordType) {
     const meta = await loadMeta();
     if (!meta || !meta.record_ids || !meta.record_ids[recordType]) return { ok: true };
+    const accountId = meta.account_id || null;
     const recordId = meta.record_ids[recordType];
-    const bases = await loadBases();
+    const bases = await stateStore.loadBases(accountId);
     if (Object.prototype.hasOwnProperty.call(bases, recordId)) {
       delete bases[recordId];
-      await saveBases(bases);
+      if (!(await accountStillCurrent(accountId))) throw SyncClientError('not_configured');
+      await stateStore.saveBases(bases, accountId);
     }
-    const versions = await loadVersions();
-    const nonces = await loadNonces();
-    const tombstones = await loadTombstones();
+    const versions = await stateStore.loadVersions(accountId);
+    const nonces = await stateStore.loadNonces(accountId);
+    const tombstones = await loadTombstones(accountId);
     let observedVersion = versions[recordId] != null ? versions[recordId] : null;
     if (observedVersion == null) {
       // A completed delete clears the local version but keeps the tombstone
       // version on recreate intent. A second local delete must not replace it
       // with 0, or a later recreate can never match the server tombstone.
       const pending = await stateStore.loadForgetPending();
-      const accountId = meta.account_id || null;
       const pendingAccount = pending && pending.account_id ? pending.account_id : null;
       if (
         pending &&
@@ -2092,8 +2120,14 @@
     };
     // A completed remote delete may already have cleared the local tombstone.
     // Keep that confirmation when the same deleted version is forgotten again.
-    const confirmed = await stateStore.loadConfirmedDeletes(meta.account_id || null);
+    // An unfinished restore of that version may already be live, so do not
+    // treat a later local delete as confirmation that only a peer recreated it.
+    const confirmed = await stateStore.loadConfirmedDeletes(accountId);
+    const restoreAttempts = await stateStore.loadRestoreAttempts(accountId);
+    const restorePending =
+      observedVersion != null && restoreAttempts && restoreAttempts[recordId] === observedVersion;
     if (
+      !restorePending &&
       observedVersion != null &&
       observedVersion >= 1 &&
       confirmed &&
@@ -2102,11 +2136,13 @@
       nextTombstone.remoteDeleted = true;
     }
     tombstones[recordId] = nextTombstone;
-    await saveTombstones(tombstones);
+    if (!(await accountStillCurrent(accountId))) throw SyncClientError('not_configured');
+    await stateStore.saveLocalTombstones(tombstones, accountId);
     // Survive the sync that clears the local tombstone so a later recreate can
     // call restore_deleted without treating any missing base as intent.
+    if (!(await accountStillCurrent(accountId))) throw SyncClientError('not_configured');
     await stateStore.addForgetPendingRecord(
-      meta.account_id || null,
+      accountId,
       recordId,
       observedVersion != null ? observedVersion : 0
     );
@@ -2171,6 +2207,15 @@
     const recordIds = meta.record_ids && typeof meta.record_ids === 'object' ? meta.record_ids : {};
     const listed = await downloadRecordsAndServerTombstones();
     const serverTombstones = merge.serverTombstoneMap(listed.tombstones);
+    const restoreAttempts = await stateStore.loadRestoreAttempts(accountId);
+    const restoreAttemptIds = Object.keys(restoreAttempts || {});
+    for (let r = 0; r < restoreAttemptIds.length; r++) {
+      const id = restoreAttemptIds[r];
+      const serverTomb = serverTombstones[id];
+      if (serverTomb && serverTomb.version === restoreAttempts[id]) {
+        await stateStore.clearRestoreAttempt(id, accountId, restoreAttempts[id]);
+      }
+    }
     const metaAfterList = await loadMeta();
     if (!metaAfterList || !accountId || metaAfterList.account_id !== accountId) {
       throw SyncClientError('not_configured');
@@ -2379,16 +2424,27 @@
               serverTomb != null &&
               localTomb.version === serverTomb.version);
           if (recreateIntent && serverTomb) {
-            const uploaded = await uploadRecordWithConflictMerge({
-              recordId: recordId,
-              dekSlot: store.slot,
-              recordType: store.recordType,
-              schemaVersion: 1,
-              payload: localValue,
-              expectedRecordVersion: serverTomb.version,
-              restoreDeleted: true,
-              persistBase: false
-            });
+            await stateStore.saveRestoreAttempt(recordId, serverTomb.version, accountId);
+            let uploaded;
+            try {
+              uploaded = await uploadRecordWithConflictMerge({
+                recordId: recordId,
+                dekSlot: store.slot,
+                recordType: store.recordType,
+                schemaVersion: 1,
+                payload: localValue,
+                expectedRecordVersion: serverTomb.version,
+                restoreDeleted: true,
+                persistBase: false
+              });
+            } catch (restoreErr) {
+              // Leave the attempt marker if the response may have been lost.
+              // A definite conflict means the restore did not create this row.
+              if (restoreErr && restoreErr.message === 'conflict') {
+                await stateStore.clearRestoreAttempt(recordId, accountId, serverTomb.version);
+              }
+              throw restoreErr;
+            }
             await assertStillUnlocked(startedGen);
             // Drop recreate intent as soon as the server accepts restore_deleted
             // so a crash before local adopt cannot resurrect a later peer delete.
@@ -2396,6 +2452,7 @@
             delete tombstones[recordId];
             forgetPending = await stateStore.loadForgetPending();
             await stateStore.clearConfirmedDelete(recordId, accountId, serverTomb.version);
+            await stateStore.clearRestoreAttempt(recordId, accountId, serverTomb.version);
             await adoptRestoreUpload(store, recordId, localValue, uploaded);
             continue;
           }
@@ -2409,20 +2466,30 @@
           (forgetPendingMatchesTombstone(forgetPending, recordId, accountId, serverTomb) ||
             (localTomb != null && localTomb.version === serverTomb.version))
         ) {
-          const uploaded = await uploadRecordWithConflictMerge({
-            recordId: recordId,
-            dekSlot: store.slot,
-            recordType: store.recordType,
-            schemaVersion: 1,
-            payload: localValue,
-            expectedRecordVersion: serverTomb.version,
-            restoreDeleted: true,
-            persistBase: false
-          });
+          await stateStore.saveRestoreAttempt(recordId, serverTomb.version, accountId);
+          let uploaded;
+          try {
+            uploaded = await uploadRecordWithConflictMerge({
+              recordId: recordId,
+              dekSlot: store.slot,
+              recordType: store.recordType,
+              schemaVersion: 1,
+              payload: localValue,
+              expectedRecordVersion: serverTomb.version,
+              restoreDeleted: true,
+              persistBase: false
+            });
+          } catch (restoreErr) {
+            if (restoreErr && restoreErr.message === 'conflict') {
+              await stateStore.clearRestoreAttempt(recordId, accountId, serverTomb.version);
+            }
+            throw restoreErr;
+          }
           await assertStillUnlocked(startedGen);
           await clearForgetPendingRecord(recordId);
           delete tombstones[recordId];
           forgetPending = await stateStore.loadForgetPending();
+          await stateStore.clearRestoreAttempt(recordId, accountId, serverTomb.version);
           await adoptRestoreUpload(store, recordId, localValue, uploaded);
           continue;
         }

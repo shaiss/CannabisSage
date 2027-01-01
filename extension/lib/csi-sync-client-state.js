@@ -114,6 +114,7 @@
       bases: {},
       localTombstones: {},
       confirmedDeletes: {},
+      restoreAttempts: {},
       nonces: {}
     };
   }
@@ -150,6 +151,9 @@
     }
     if (!bucket.confirmedDeletes || typeof bucket.confirmedDeletes !== 'object') {
       bucket.confirmedDeletes = {};
+    }
+    if (!bucket.restoreAttempts || typeof bucket.restoreAttempts !== 'object') {
+      bucket.restoreAttempts = {};
     }
     if (!bucket.nonces || typeof bucket.nonces !== 'object') bucket.nonces = {};
     return bucket;
@@ -382,16 +386,16 @@
     });
   }
 
-  async function loadVersions() {
-    return loadAccountMap('versions');
+  async function loadVersions(accountId) {
+    return loadAccountMap('versions', accountId);
   }
 
   async function saveVersions(map, accountId) {
     return saveAccountMap('versions', map, accountId);
   }
 
-  async function loadBases() {
-    return loadAccountMap('bases');
+  async function loadBases(accountId) {
+    return loadAccountMap('bases', accountId);
   }
 
   async function saveBases(map, accountId) {
@@ -461,8 +465,31 @@
     return marked;
   }
 
-  async function loadNonces() {
-    return loadAccountMap('nonces');
+  async function loadRestoreAttempts(accountId) {
+    return loadAccountMap('restoreAttempts', accountId);
+  }
+
+  async function saveRestoreAttempt(recordId, version, accountId) {
+    await updateState(function (state) {
+      const scopedId = accountId || currentAccountIdFrom(state);
+      if (!scopedId || !recordId || typeof version !== 'number') return;
+      const bucket = ensureAccountBucket(state, scopedId);
+      bucket.restoreAttempts[recordId] = version;
+    });
+  }
+
+  async function clearRestoreAttempt(recordId, accountId, expectedVersion) {
+    await updateState(function (state) {
+      const scopedId = accountId || currentAccountIdFrom(state);
+      if (!scopedId || !recordId) return;
+      const bucket = ensureAccountBucket(state, scopedId);
+      if (expectedVersion != null && bucket.restoreAttempts[recordId] !== expectedVersion) return;
+      delete bucket.restoreAttempts[recordId];
+    });
+  }
+
+  async function loadNonces(accountId) {
+    return loadAccountMap('nonces', accountId);
   }
 
   async function saveNonces(map, accountId) {
@@ -860,6 +887,9 @@
     markLocalTombstoneRemoteDeleted: markLocalTombstoneRemoteDeleted,
     loadConfirmedDeletes: loadConfirmedDeletes,
     clearConfirmedDelete: clearConfirmedDelete,
+    loadRestoreAttempts: loadRestoreAttempts,
+    saveRestoreAttempt: saveRestoreAttempt,
+    clearRestoreAttempt: clearRestoreAttempt,
     loadNonces: loadNonces,
     saveNonces: saveNonces,
     persistAccountProgress: persistAccountProgress,

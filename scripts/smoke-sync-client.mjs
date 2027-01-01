@@ -3376,9 +3376,8 @@ async function main() {
   }
 
   {
-    // Popup delete can finish before forgetRecordType. The unchanged remote
-    // row still matches the saved base, so sync deletes it instead of
-    // conflicting forever.
+    // A local clear with no tombstone is not delete intent. A matching saved
+    // base must not delete the remote row.
     const api = makeMockApi();
     const chrome = makeChromeMock();
     const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
@@ -3409,19 +3408,91 @@ async function main() {
     const compareId = uploaded.find((row) => row.record_type === 'compare').record_id;
     delete chrome.storage.local._store.csi_taste_profile;
     delete chrome.storage.local._store.csi_compare;
-    await client.syncNow();
+    let clearConflict = false;
+    try {
+      await client.syncNow();
+    } catch (e) {
+      clearConflict = e && e.message === 'conflict';
+    }
     const remaining = await client.downloadRecords();
+    assert(clearConflict, 'a local clear without a tombstone conflicts');
     assert(
-      !remaining.some((row) => row.record_id === profileId),
-      'sync deletes a remote profile after a local clear that skipped forgetRecordType'
+      remaining.some((row) => row.record_id === profileId),
+      'a matching saved base does not delete the remote profile'
     );
     assert(
-      !remaining.some((row) => row.record_id === compareId),
-      'sync deletes a remote compare list after clearCompare skips a tombstone'
+      remaining.some((row) => row.record_id === compareId),
+      'a matching saved base does not delete the remote compare list'
     );
     assert(
       chrome.storage.local._store.csi_taste_profile == null,
-      'local clear without a tombstone stays deleted'
+      'a local clear without a tombstone does not resurrect the profile'
+    );
+  }
+
+  {
+    // A new device with an empty local store and no sync progress must not
+    // delete remote rows. It downloads them instead.
+    const api = makeMockApi();
+    const chrome = makeChromeMock();
+    const { client, vault, crypto: sc } = loadClient(chrome, api.fetchFn);
+    client._testOnly.setEnabled(true);
+    vault._testOnly.setEnabled(true);
+    const prepared = await vault.prepareSetup();
+    await vault.completeSetup({
+      passphrase: PASSPHRASE,
+      recoveryKeySavedConfirmed: true,
+      recoveryConfirm: prepared.recoveryDisplay
+    });
+    const recovery = await sc.generateRecoveryKey();
+    const reg = await client.enableAndRegister({
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: prepared.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    chrome.storage.local._store.csi_taste_profile = {
+      goals: ['calm'],
+      note: 'kept-for-new-device',
+      updatedAt: 1,
+      rev: 1
+    };
+    await client.syncNow();
+    const recordId = (await client.downloadRecords())[0].record_id;
+
+    const chromeFresh = makeChromeMock();
+    const fresh = loadClient(chromeFresh, api.fetchFn);
+    fresh.client._testOnly.setEnabled(true);
+    fresh.vault._testOnly.setEnabled(true);
+    await fresh.client.login({
+      authSubject: reg.authSubject,
+      recoveryKey: recovery.display,
+      vaultRecoveryKey: prepared.recoveryDisplay,
+      passphrase: PASSPHRASE
+    });
+    const freshState = chromeFresh.storage.local._store.csi_sync_client_state;
+    const freshBucket =
+      freshState && freshState.byAccount && freshState.byAccount[reg.accountId];
+    assert(
+      !freshBucket ||
+        ((!freshBucket.bases || !Object.keys(freshBucket.bases).length) &&
+          (!freshBucket.versions || !Object.keys(freshBucket.versions).length) &&
+          (!freshBucket.localTombstones || !Object.keys(freshBucket.localTombstones).length)),
+      'new device starts with no sync progress for the account'
+    );
+    assert(
+      chromeFresh.storage.local._store.csi_taste_profile == null,
+      'new device starts with an empty local store'
+    );
+    await fresh.client.syncNow();
+    const stillRemote = await fresh.client.downloadRecords();
+    assert(
+      stillRemote.some((row) => row.record_id === recordId),
+      'new device with no sync progress does not delete remote rows'
+    );
+    assert(
+      chromeFresh.storage.local._store.csi_taste_profile &&
+        chromeFresh.storage.local._store.csi_taste_profile.note === 'kept-for-new-device',
+      'new device downloads the remote profile instead of deleting it'
     );
   }
 

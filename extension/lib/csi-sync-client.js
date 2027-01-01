@@ -2322,27 +2322,13 @@
       }
       if (remoteRow && localValue == null) {
         const tombstoned = tombstones[remoteRow.record_id] != null;
-        const tombstoneMatches =
-          tombstoned && remoteMatchesTombstone(tombstones[remoteRow.record_id], remoteRow);
-        const savedBase = bases[remoteRow.record_id];
-        // A store cleared without a tombstone still deletes the remote row
-        // when that row is unchanged from the saved base. A changed or
-        // recreated remote row conflicts. Do not adopt a peer recreate:
-        // restore_deleted at version + 1 looks like an edit.
-        const baseMatches =
-          !tombstoned &&
-          savedBase !== undefined &&
-          payloadsEqual(remoteRow.payload, savedBase);
-        if (tombstoned && !tombstoneMatches) {
-          throw SyncClientError('conflict');
-        }
-        if (tombstoneMatches || baseMatches) {
+        // DELETE only with explicit local delete intent: a local tombstone
+        // that still matches the live remote row. A missing local value and
+        // a saved base are not delete intent. Do not adopt a peer recreate.
+        if (tombstoned && remoteMatchesTombstone(tombstones[remoteRow.record_id], remoteRow)) {
           // Bind recreate intent to the version this delete will tombstone
           // before the request, so a crash after the delete still matches.
-          if (
-            baseMatches ||
-            forgetPendingHas(forgetPending, remoteRow.record_id, accountId)
-          ) {
+          if (forgetPendingHas(forgetPending, remoteRow.record_id, accountId)) {
             await stateStore.addForgetPendingRecord(
               accountId,
               remoteRow.record_id,

@@ -113,6 +113,7 @@
       versions: {},
       bases: {},
       localTombstones: {},
+      confirmedDeletes: {},
       nonces: {}
     };
   }
@@ -146,6 +147,9 @@
     if (!bucket.bases || typeof bucket.bases !== 'object') bucket.bases = {};
     if (!bucket.localTombstones || typeof bucket.localTombstones !== 'object') {
       bucket.localTombstones = {};
+    }
+    if (!bucket.confirmedDeletes || typeof bucket.confirmedDeletes !== 'object') {
+      bucket.confirmedDeletes = {};
     }
     if (!bucket.nonces || typeof bucket.nonces !== 'object') bucket.nonces = {};
     return bucket;
@@ -360,11 +364,11 @@
     });
   }
 
-  async function loadAccountMap(field) {
+  async function loadAccountMap(field, accountId) {
     const state = await loadState();
-    const accountId = currentAccountIdFrom(state);
-    if (!accountId) return {};
-    const bucket = state.byAccount[accountId];
+    const scopedId = accountId || currentAccountIdFrom(state);
+    if (!scopedId) return {};
+    const bucket = state.byAccount[scopedId];
     if (!bucket || typeof bucket !== 'object') return {};
     const map = bucket[field];
     return map && typeof map === 'object' ? cloneJson(map) : {};
@@ -394,12 +398,63 @@
     return saveAccountMap('bases', map, accountId);
   }
 
-  async function loadLocalTombstones() {
-    return loadAccountMap('localTombstones');
+  async function loadLocalTombstones(accountId) {
+    return loadAccountMap('localTombstones', accountId);
+  }
+
+  async function loadConfirmedDeletes(accountId) {
+    return loadAccountMap('confirmedDeletes', accountId);
+  }
+
+  async function clearConfirmedDelete(recordId, accountId) {
+    await updateState(function (state) {
+      const scopedId = accountId || currentAccountIdFrom(state);
+      if (!scopedId || !recordId) return;
+      const bucket = ensureAccountBucket(state, scopedId);
+      delete bucket.confirmedDeletes[recordId];
+    });
   }
 
   async function saveLocalTombstones(map, accountId) {
     return saveAccountMap('localTombstones', map, accountId);
+  }
+
+  /**
+   * Mark one local tombstone as remotely deleted without replacing the map.
+   * A concurrent forgetRecordType write must keep any tombstone added after
+   * the caller last read the map.
+   */
+  async function markLocalTombstoneRemoteDeleted(recordId, expectedVersion, accountId) {
+    let marked = false;
+    await updateState(function (state) {
+      marked = false;
+      if (!recordId) return;
+      const scopedId = accountId || currentAccountIdFrom(state);
+      if (!scopedId) return;
+      const bucket = ensureAccountBucket(state, scopedId);
+      const map = bucket.localTombstones;
+      const entry = map[recordId];
+      if (entry == null) return;
+      const version =
+        entry && typeof entry === 'object'
+          ? entry.version
+          : typeof entry === 'number'
+            ? entry
+            : null;
+      if (expectedVersion != null && version !== expectedVersion) return;
+      if (entry && typeof entry === 'object') {
+        entry.remoteDeleted = true;
+        if (typeof version === 'number' && version >= 1) {
+          bucket.confirmedDeletes[recordId] = version;
+        }
+        marked = true;
+        return;
+      }
+      map[recordId] = { version: entry, nonce: null, remoteDeleted: true };
+      if (typeof entry === 'number' && entry >= 1) bucket.confirmedDeletes[recordId] = entry;
+      marked = true;
+    });
+    return marked;
   }
 
   async function loadNonces() {
@@ -798,6 +853,9 @@
     saveBases: saveBases,
     loadLocalTombstones: loadLocalTombstones,
     saveLocalTombstones: saveLocalTombstones,
+    markLocalTombstoneRemoteDeleted: markLocalTombstoneRemoteDeleted,
+    loadConfirmedDeletes: loadConfirmedDeletes,
+    clearConfirmedDelete: clearConfirmedDelete,
     loadNonces: loadNonces,
     saveNonces: saveNonces,
     persistAccountProgress: persistAccountProgress,

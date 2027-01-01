@@ -175,8 +175,8 @@
     await stateStore.saveBases(map);
   }
 
-  async function loadTombstones() {
-    return stateStore.loadLocalTombstones();
+  async function loadTombstones(accountId) {
+    return stateStore.loadLocalTombstones(accountId);
   }
 
   async function saveTombstones(map) {
@@ -232,6 +232,40 @@
     }
     tombstones[recordId] = { version: entry, nonce: null, remoteDeleted: true };
     return true;
+  }
+
+  function snapshotTombstone(entry) {
+    if (entry && typeof entry === 'object') {
+      return {
+        version: entry.version,
+        nonce: entry.nonce || null,
+        remoteDeleted: entry.remoteDeleted === true
+      };
+    }
+    return entry;
+  }
+
+  async function persistRemoteDeletedEvidence(accountId, recordId, expectedVersion, tombstones, tombstonesAtStart) {
+    if (tombstones && tombstones[recordId] != null) {
+      markTombstoneRemoteDeleted(tombstones, recordId);
+    }
+    // Keep the start snapshot aligned so clearing this tombstone later is not
+    // treated as a concurrent forget just because remoteDeleted changed.
+    if (tombstonesAtStart && tombstones && tombstones[recordId] != null) {
+      tombstonesAtStart[recordId] = snapshotTombstone(tombstones[recordId]);
+    } else if (tombstonesAtStart && tombstonesAtStart[recordId] != null) {
+      const started = snapshotTombstone(tombstonesAtStart[recordId]);
+      if (started && typeof started === 'object') started.remoteDeleted = true;
+      tombstonesAtStart[recordId] = started;
+    }
+    await stateStore.markLocalTombstoneRemoteDeleted(recordId, expectedVersion, accountId);
+  }
+
+  async function serverTombstoneConfirmsDelete(session, recordId, expectedVersion) {
+    const listed = await listRecordsAndTombstones(session);
+    const tombs = merge.serverTombstoneMap(listed.tombstones);
+    const serverTomb = tombs[recordId];
+    return !!(serverTomb && serverTomb.version === expectedVersion);
   }
 
   function sameTombstone(left, right) {
@@ -2052,10 +2086,22 @@
         observedVersion = pending.versions[recordId];
       }
     }
-    tombstones[recordId] = {
+    const nextTombstone = {
       version: observedVersion != null ? observedVersion : 0,
       nonce: nonces[recordId] || null
     };
+    // A completed remote delete may already have cleared the local tombstone.
+    // Keep that confirmation when the same deleted version is forgotten again.
+    const confirmed = await stateStore.loadConfirmedDeletes(meta.account_id || null);
+    if (
+      observedVersion != null &&
+      observedVersion >= 1 &&
+      confirmed &&
+      confirmed[recordId] === observedVersion
+    ) {
+      nextTombstone.remoteDeleted = true;
+    }
+    tombstones[recordId] = nextTombstone;
     await saveTombstones(tombstones);
     // Survive the sync that clears the local tombstone so a later recreate can
     // call restore_deleted without treating any missing base as intent.
@@ -2125,8 +2171,11 @@
     const recordIds = meta.record_ids && typeof meta.record_ids === 'object' ? meta.record_ids : {};
     const listed = await downloadRecordsAndServerTombstones();
     const serverTombstones = merge.serverTombstoneMap(listed.tombstones);
-    const tombstonesForEvidence = await loadTombstones();
-    let markedRemoteDeleted = false;
+    const metaAfterList = await loadMeta();
+    if (!metaAfterList || !accountId || metaAfterList.account_id !== accountId) {
+      throw SyncClientError('not_configured');
+    }
+    const tombstonesForEvidence = await loadTombstones(accountId);
     const evidenceIds = Object.keys(tombstonesForEvidence);
     for (let e = 0; e < evidenceIds.length; e++) {
       const id = evidenceIds[e];
@@ -2142,13 +2191,13 @@
         serverTomb &&
         localVersion != null &&
         localVersion >= 1 &&
-        serverTomb.version === localVersion &&
-        markTombstoneRemoteDeleted(tombstonesForEvidence, id)
+        serverTomb.version === localVersion
       ) {
-        markedRemoteDeleted = true;
+        // Merge into the latest map. Replacing the whole map would drop a
+        // tombstone written by forgetRecordType after this read.
+        await stateStore.markLocalTombstoneRemoteDeleted(id, localVersion, accountId);
       }
     }
-    if (markedRemoteDeleted) await saveTombstones(tombstonesForEvidence);
     const remote = await downloadAndDecryptRecords({
       persistVersions: false,
       prefetchedRows: listed.records
@@ -2221,6 +2270,13 @@
           }
         }
         forgetPending = await stateStore.loadForgetPending();
+      }
+      const confirmedLiveIds = Object.keys(bases);
+      for (let b = 0; b < confirmedLiveIds.length; b++) {
+        const id = confirmedLiveIds[b];
+        if (bases[id] != null && tombstones[id] == null) {
+          await stateStore.clearConfirmedDelete(id, accountId);
+        }
       }
     }
     async function adoptRestoreUpload(store, recordId, localValue, uploaded) {
@@ -2409,6 +2465,7 @@
           bases[remoteRow.record_id] = restored;
           nonces[remoteRow.record_id] = remoteRow.nonce;
           delete tombstones[remoteRow.record_id];
+          await stateStore.clearConfirmedDelete(remoteRow.record_id, accountId);
           await persistStoreProgress();
           continue;
         }
@@ -2431,12 +2488,44 @@
             );
             forgetPending = await stateStore.loadForgetPending();
           }
-          await deleteRemoteRecord(session, remoteRow.record_id, remoteRow.record_version);
+          try {
+            await deleteRemoteRecord(session, remoteRow.record_id, remoteRow.record_version);
+          } catch (deleteErr) {
+            // A lost DELETE response can still have landed. Confirm from the
+            // server tombstone before rethrowing so a later peer restore can
+            // be adopted even if this sync never saw the DELETE response.
+            if (tombstones[remoteRow.record_id] != null) {
+              try {
+                const landed = await serverTombstoneConfirmsDelete(
+                  session,
+                  remoteRow.record_id,
+                  remoteRow.record_version
+                );
+                if (landed) {
+                  await persistRemoteDeletedEvidence(
+                    accountId,
+                    remoteRow.record_id,
+                    tombstoneVersion(tombstones[remoteRow.record_id]),
+                    tombstones,
+                    tombstonesAtStart
+                  );
+                }
+              } catch (confirmErr) {
+                // Keep the original delete failure if confirmation cannot run.
+              }
+            }
+            throw deleteErr;
+          }
           // Persist deletion evidence before clearing the local tombstone so a
           // crash can still recognize a later peer restore_deleted recreate.
           if (tombstones[remoteRow.record_id] != null) {
-            markTombstoneRemoteDeleted(tombstones, remoteRow.record_id);
-            await saveTombstones(tombstones);
+            await persistRemoteDeletedEvidence(
+              accountId,
+              remoteRow.record_id,
+              tombstoneVersion(tombstones[remoteRow.record_id]),
+              tombstones,
+              tombstonesAtStart
+            );
           }
           delete versions[remoteRow.record_id];
           delete bases[remoteRow.record_id];

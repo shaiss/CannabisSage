@@ -744,9 +744,37 @@ async function main() {
       if (!taste) throw new Error('expected live taste profile before peer-restore test');
       await chrome.storage.local.remove('csi_taste_profile');
       await client.forgetRecordType('taste_profile');
-      // Finish the remote delete, then restore the local tombstone with deletion
-      // evidence to model a crash before the tombstone was cleared.
-      await client.syncNow();
+      // Lose the DELETE response after the server applies it. The client must
+      // confirm the tombstone itself and keep that evidence for reconnect.
+      const realFetch = globalThis.fetch.bind(globalThis);
+      let deletedThenStopped = false;
+      if (client._testOnly) {
+        client._testOnly.setFetch(async (url, init) => {
+          const res = await realFetch(url, init);
+          if (
+            !deletedThenStopped &&
+            init &&
+            init.method === 'DELETE' &&
+            String(url).includes('/api/sync/records') &&
+            res &&
+            res.ok
+          ) {
+            deletedThenStopped = true;
+            throw new Error('stop_after_delete');
+          }
+          return res;
+        });
+      }
+      let stopped = false;
+      try {
+        await client.syncNow();
+      } catch (e) {
+        stopped = !!(e && e.message === 'stop_after_delete');
+      }
+      if (client._testOnly) client._testOnly.setFetch(null);
+      if (!stopped || !deletedThenStopped) {
+        throw new Error('expected delete interrupt after the remote delete');
+      }
       const deletedState = await chrome.storage.local.get('csi_sync_client_state');
       const accountId =
         (deletedState.csi_sync_client_state &&
@@ -756,14 +784,12 @@ async function main() {
       if (!accountId || !deletedState.csi_sync_client_state.byAccount[accountId]) {
         throw new Error('missing account state after remote delete');
       }
-      deletedState.csi_sync_client_state.byAccount[accountId].localTombstones[taste.record_id] = {
-        version: taste.record_version,
-        nonce: taste.nonce,
-        remoteDeleted: true
-      };
-      await chrome.storage.local.set({
-        csi_sync_client_state: deletedState.csi_sync_client_state
-      });
+      const interruptedTomb =
+        deletedState.csi_sync_client_state.byAccount[accountId].localTombstones &&
+        deletedState.csi_sync_client_state.byAccount[accountId].localTombstones[taste.record_id];
+      if (!interruptedTomb || interruptedTomb.remoteDeleted !== true) {
+        throw new Error('interrupted delete did not persist remote deletion evidence');
+      }
       await chrome.storage.local.remove('csi_taste_profile');
       const offline = await chrome.storage.local.get(['csi_sync_client_state', 'csi_taste_profile']);
       const offlineTombs =
